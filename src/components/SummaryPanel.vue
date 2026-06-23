@@ -9,6 +9,9 @@ const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 const fmtPct = (n: number | null) =>
     n == null ? '—' : (n >= 0 ? '+' : '') + n.toFixed(2) + '%'
+
+const dexLabel = (dex: string) => (dex === 'pharaoh-cl' ? 'Pharaoh CL' : dex === 'uniswap-v3' ? 'Uniswap V3' : dex)
+const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : chain === 'ethereum' ? 'Ethereum' : chain)
 </script>
 
 <template>
@@ -51,6 +54,41 @@ const fmtPct = (n: number | null) =>
                 <span class="note num">{{ fmtUsd(t.inRangeUsd) }} in · {{ fmtUsd(t.outRangeUsd) }} out</span>
             </div>
         </div>
+        <!-- Tier 2: by dex (chain noted) -->
+        <div class="tier2">
+            <div v-for="g in positions.totalsByDex" :key="g.dex + g.chain" class="dex-group">
+                <div class="dex-head">
+                    <strong>{{ dexLabel(g.dex) }}</strong>
+                    <span class="dex-chain">{{ chainLabel(g.chain) }}</span>
+                    <span class="dex-count num">{{ g.positionCount }} pos</span>
+                </div>
+                <div class="dex-metrics num">
+                    <div>
+                        <span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}
+                        <span class="sub">{{ fmtPct(g.allocationPct) }} of portfolio</span>
+                    </div>
+                    <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
+                    <div>
+                        <span class="label">P&amp;L</span>
+                        <span :class="{ pos: g.pnlUsd > 0, neg: g.pnlUsd < 0 }">{{ fmtUsd(g.pnlUsd) }} {{
+                            fmtPct(g.pnlPct) }}</span>
+                    </div>
+                    <div>
+                        <span class="label">Total return</span>
+                        <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
+                            fmtPct(g.totalReturnPct) }}</span>
+                    </div>
+                    <div>
+                        <span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}
+                        <span class="sub">{{ fmtUsd(g.unclaimedUsd) }} uncl · {{ fmtUsd(g.claimedUsd) }} cl</span>
+                    </div>
+                    <div>
+                        <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
+                        <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
+                    </div>
+                </div>
+            </div>
+        </div>
     </section>
 </template>
 
@@ -65,6 +103,76 @@ const fmtPct = (n: number | null) =>
     gap: 32px;
     flex-wrap: wrap;
     align-items: flex-start;
+}
+
+.tier2 {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+}
+
+.dex-group {
+    flex: 1;
+    min-width: 260px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+}
+
+.dex-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.dex-head strong {
+    font-size: 14px;
+}
+
+.dex-chain {
+    font-size: 11px;
+    color: var(--gold);
+}
+
+.dex-count {
+    font-size: 11px;
+    color: var(--muted);
+    margin-left: auto;
+}
+
+.dex-metrics {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px 16px;
+    font-size: 13px;
+}
+
+.dex-metrics .label {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.dex-metrics .sub {
+    display: block;
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 1px;
+}
+
+.dex-metrics .pos {
+    color: var(--green);
+}
+
+.dex-metrics .neg {
+    color: var(--red);
 }
 
 .metric {

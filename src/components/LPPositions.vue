@@ -6,7 +6,8 @@ import SummaryPanel from './SummaryPanel.vue'
 
 const positions = usePositionsStore()
 const wallet = useWalletStore()
-
+const chainLabel = (chain: string) =>
+  chain === 'avalanche' ? 'Avalanche' : chain === 'ethereum' ? 'Ethereum' : chain
 const fmtUsd = (n: number) =>
   n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 </script>
@@ -31,7 +32,7 @@ const fmtUsd = (n: number) =>
     Enter a wallet address above and refresh to load LP positions.
   </div>
   <div v-else-if="!positions.positions.length && positions.lastRefresh" class="panel empty">
-    No Uniswap V3 or Pharaoh CL positions found for this wallet on {{ wallet.chain }}.
+    No Uniswap V3 or Pharaoh CL positions found for this wallet on {{ wallet.chains.map(chainLabel).join(', ') }}.
     <span class="subtle">Note: positions staked in Pharaoh gauges are owned by the gauge contract and aren't
       returned by an owner query yet — see the TODO in subgraphService.ts.</span>
   </div>

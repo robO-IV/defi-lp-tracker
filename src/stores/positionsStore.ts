@@ -80,6 +80,60 @@ export const usePositionsStore = defineStore('positions', {
         pctInRange,
       }
     },
+    totalsByDex: (s) => {
+      const claims = useClaimsStore()
+
+      // group positions by dex+chain (combined, per your design — chain is a label on the dex)
+      const groups = new Map<string, typeof s.positions>()
+      for (const p of s.positions) {
+        const key = `${p.dex}:${p.chain}`
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key)!.push(p)
+      }
+
+      // same aggregation as grandTotals, scoped to a group
+      const aggregate = (ps: typeof s.positions) => {
+        const withPrincipal = ps.filter((p) => p.principalUsd != null)
+        const comparable = ps.filter((p) => p.principalUsd != null && p.currentValueUsd != null)
+        const pnlBaseValue = comparable.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const pnlBasePrincipal = comparable.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+        const pnlUsd = pnlBaseValue - pnlBasePrincipal
+        const inRangeUsd = ps.filter((p) => p.status === 'in-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const outRangeUsd = ps.filter((p) => p.status === 'out-of-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const rangeDenom = inRangeUsd + outRangeUsd
+        const unclaimedUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
+        const claimedUsd = ps.reduce((sum, p) => sum + claims.totalFor(p.chain, p.id), 0)
+        // total return = (fees earned + capital P&L) ÷ principal, over comparable positions
+        const totalReturnPct =
+          pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + pnlUsd) / pnlBasePrincipal) * 100 : null
+        return {
+          dex: ps[0].dex,
+          chain: ps[0].chain,
+          positionCount: ps.length,
+          principalCount: withPrincipal.length,
+          currentValueUsd: ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
+          principalUsd: withPrincipal.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0),
+          pnlUsd,
+          pnlPct: pnlBasePrincipal > 0 ? (pnlUsd / pnlBasePrincipal) * 100 : null,
+          totalReturnPct,
+          unclaimedUsd,
+          claimedUsd,
+          totalFeesUsd: unclaimedUsd + claimedUsd,
+          inRangeUsd,
+          outRangeUsd,
+          pctInRange: rangeDenom > 0 ? (inRangeUsd / rangeDenom) * 100 : null,
+          allocationPct: null as number | null, // filled in after grouping
+        }
+      }
+
+      // one row per dex-group, sorted by value desc
+      const rows = [...groups.values()].map(aggregate)
+      const portfolioValue = rows.reduce((sum, r) => sum + r.currentValueUsd, 0)
+      rows.forEach((r) => {
+        r.allocationPct = portfolioValue > 0 ? (r.currentValueUsd / portfolioValue) * 100 : null
+      })
+      return rows.sort((a, b) => b.currentValueUsd - a.currentValueUsd)
+    },
   },
   actions: {
     async refresh() {

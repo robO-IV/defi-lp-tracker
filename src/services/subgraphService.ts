@@ -13,6 +13,7 @@ import type { Dex, SubgraphPosition } from '../types/positions'
  * and confirm field names match 1:1. Ramses forks occasionally rename
  * `feeTier` (dynamic fees) or add gauge fields. Adjust POSITIONS_QUERY
  * per-dex if introspection shows differences.
+ * positions staked in gauges aren't shown — see roadmap
  */
 
 // Exact query for "all positions owned by wallet" (deliverable: documented query)
