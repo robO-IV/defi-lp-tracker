@@ -185,6 +185,7 @@ export const usePositionsStore = defineStore('positions', {
     async refresh() {
       const wallet = useWalletStore()
       const prices = usePriceStore()
+
       if (!wallet.isValid) {
         this.errors = ['Enter a valid 0x wallet address.']
         return

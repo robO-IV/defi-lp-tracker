@@ -4,9 +4,11 @@ import { CHAINS, type ChainKey } from '../config/contracts'
 import { isValidAddress } from '../services/blockchainService'
 import { useWalletStore } from '../stores/walletStore'
 import { usePositionsStore } from '../stores/positionsStore'
+import { useLendingStore } from '../stores/lendingStore'
 
 const wallet = useWalletStore()
 const positions = usePositionsStore()
+const lending = useLendingStore()
 
 const address = ref('')           // the editable input (starts empty)
 const selectedChains = ref<ChainKey[]>([...wallet.chains])
@@ -39,6 +41,12 @@ async function refresh() {
   if (!canRefresh.value) return
   wallet.setWallet(address.value, selectedChains.value) // persists to localStorage
   await positions.refresh()
+  // Benqi lending is Avalanche-only — refresh it when Avalanche is selected
+  if (selectedChains.value.includes('avalanche')) {
+    await lending.refresh(address.value)
+  } else {
+    lending.clear()
+  }
   // Option A: only move to the saved chip + clear input once a refresh actually ran.
   // (positions.refresh sets errors but still "succeeds" as a run; the wallet is saved either way.)
   address.value = ''
@@ -46,11 +54,12 @@ async function refresh() {
 }
 
 function clearWallet() {
-  wallet.clear()          // wipes saved address + localStorage
-  positions.$reset?.()    // clear loaded positions if the store supports it
+  wallet.clear()
+  positions.$reset?.()
   positions.positions = []
   positions.errors = []
   positions.lastRefresh = null
+  lending.clear()
   address.value = ''
   touched.value = false
 }
@@ -60,6 +69,7 @@ onMounted(() => {
   if (hasSaved.value) {
     selectedChains.value = [...wallet.chains]
     positions.refresh()
+    if (wallet.chains.includes('avalanche')) lending.refresh(wallet.address)
   }
 })
 </script>
