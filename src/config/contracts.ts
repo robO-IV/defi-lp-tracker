@@ -148,7 +148,8 @@ export const CHAINS: Record<
   ethereum: {
     id: 1,
     label: 'Ethereum',
-    rpc: 'https://eth.public-rpc.com', // public Ankr-backed endpoint; swap for your own for production
+    // rpc: 'https://eth.public-rpc.com', // public Ankr-backed endpoint; swap for your own for production
+    rpc: 'https://eth-mainnet.g.alchemy.com/v2/CY6Vo7uwerrftlYgqqwQz', // Alchemy endpoint (free tier: 300k req/month)
     nativeSymbol: 'ETH',
     coingeckoPlatform: 'ethereum',
     explorer: 'https://etherscan.io',

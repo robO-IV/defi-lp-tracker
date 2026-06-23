@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
+import { useClaimsStore } from '../stores/claimsStore'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 
@@ -28,55 +29,31 @@ const rangePct = computed(() => {
 const entryDate = computed(() =>
   new Date(p.value.createdAtTimestamp * 1000).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }),
 )
-// ── Manual claimed-fee ledger (persisted in localStorage, keyed per position) ──
-// Each entry is a dated USD amount the user claimed. Negatives allowed for adjustments.
-interface ClaimEntry { ts: number; usd: number }
 
-const storageKey = computed(() => `lp:claims:${p.value.chain}:${p.value.id}`)
-const claimEntries = ref<ClaimEntry[]>([])
+// ── Manual claimed-fee ledger (now centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
+const claims = useClaimsStore()
 const newClaimInput = ref<string>('')
 
-function loadClaims() {
-  try {
-    const raw = localStorage.getItem(storageKey.value)
-    claimEntries.value = raw ? (JSON.parse(raw) as ClaimEntry[]) : []
-  } catch {
-    claimEntries.value = []
-  }
-}
-// load on setup, and reload if the card is reused for a different position
-loadClaims()
-watch(storageKey, loadClaims)
+// label snapshot so an orphaned claim stays recognizable later
+const claimLabel = computed(() => `${p.value.pool.token0.symbol}/${p.value.pool.token1.symbol} #${p.value.id}`)
 
-function saveClaims() {
-  try {
-    localStorage.setItem(storageKey.value, JSON.stringify(claimEntries.value))
-  } catch {
-    /* localStorage full or unavailable — entries stay in memory for this session */
-  }
-}
+const claimEntries = computed(() => claims.entriesFor(p.value.chain, p.value.id))
+const totalClaimedUsd = computed(() => claims.totalFor(p.value.chain, p.value.id))
 
 function addClaim() {
   const usd = parseFloat(newClaimInput.value)
   if (Number.isNaN(usd)) return
-  claimEntries.value.push({ ts: Date.now(), usd })
+  claims.addEntry(p.value.chain, p.value.id, usd, claimLabel.value)
   newClaimInput.value = ''
-  saveClaims()
 }
 
 function deleteClaim(index: number) {
-  claimEntries.value.splice(index, 1)
-  saveClaims()
+  claims.deleteEntry(p.value.chain, p.value.id, index)
 }
-
-// sum of all manual claims (negatives reduce it)
-const totalClaimedUsd = computed(() =>
-  claimEntries.value.reduce((sum, e) => sum + e.usd, 0),
-)
 
 const fmtClaimDate = (ts: number) =>
   new Date(ts).toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-// Position P&L: how the deposited capital's value moved from entry to now (IL already baked in).
+
 const positionPnlUsd = computed(() => {
   if (p.value.principalUsd == null || p.value.currentValueUsd == null) return null
   return p.value.currentValueUsd - p.value.principalUsd
