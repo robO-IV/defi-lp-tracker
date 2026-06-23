@@ -1,0 +1,125 @@
+import axios, { AxiosError } from 'axios'
+import { COINGECKO_ID_FALLBACK, CHAINS, type ChainKey } from '../config/contracts'
+
+/**
+ * priceService — CoinGecko current + historical prices.
+ *
+ * Strategy (see research doc §5 in config/contracts.ts):
+ *   1. Current prices:    /simple/token_price/{platform}?contract_addresses=…
+ *   2. Historical prices: /coins/{platform}/contract/{addr}/market_chart/range
+ *      (timestamp-based; avoids the symbol→id mapping problem)
+ *   3. Fallback historical: /coins/{id}/history?date=DD-MM-YYYY via the
+ *      symbol→id map for majors.
+ *
+ * Cache: in-memory Map + localStorage (historical prices never change, so we
+ * persist them). Backoff: retries on HTTP 429 with exponential delay.
+ */
+
+const CG = 'https://api.coingecko.com/api/v3'
+const LS_KEY = 'lp-tracker:price-cache:v1'
+
+const mem = new Map<string, number>()
+// hydrate persisted historical prices
+try {
+  const stored = JSON.parse(localStorage.getItem(LS_KEY) ?? '{}') as Record<string, number>
+  Object.entries(stored).forEach(([k, v]) => mem.set(k, v))
+} catch {
+  /* corrupt cache — ignore */
+}
+
+function persist(key: string, value: number) {
+  mem.set(key, value)
+  if (!key.startsWith('hist:')) return // only persist immutable historical points
+  try {
+    const stored = JSON.parse(localStorage.getItem(LS_KEY) ?? '{}')
+    stored[key] = value
+    localStorage.setItem(LS_KEY, JSON.stringify(stored))
+  } catch {
+    /* quota — fine, memory cache still works */
+  }
+}
+
+async function cgGet<T>(path: string, params: Record<string, string>, attempt = 0): Promise<T> {
+  const key = import.meta.env.VITE_COINGECKO_API_KEY
+  try {
+    const res = await axios.get(`${CG}${path}`, {
+      params,
+      timeout: 15_000,
+      headers: key ? { 'x-cg-demo-api-key': key } : undefined,
+    })
+    return res.data as T
+  } catch (e) {
+    const err = e as AxiosError
+    if (err.response?.status === 429 && attempt < 4) {
+      const wait = 2 ** attempt * 1500 // 1.5s, 3s, 6s, 12s
+      await new Promise((r) => setTimeout(r, wait))
+      return cgGet<T>(path, params, attempt + 1)
+    }
+    throw e
+  }
+}
+
+/** Current USD price for a token by contract address. Returns null if unknown to CG. */
+export async function getCurrentPrice(chain: ChainKey, tokenAddress: string): Promise<number | null> {
+  const platform = CHAINS[chain].coingeckoPlatform
+  const addr = tokenAddress.toLowerCase()
+  const cacheKey = `cur:${platform}:${addr}`
+  if (mem.has(cacheKey)) return mem.get(cacheKey)!
+
+  try {
+    const data = await cgGet<Record<string, { usd?: number }>>(`/simple/token_price/${platform}`, {
+      contract_addresses: addr,
+      vs_currencies: 'usd',
+    })
+    const price = data[addr]?.usd ?? null
+    if (price != null) persist(cacheKey, price)
+    return price
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Historical USD price at a unix timestamp (seconds), by contract address.
+ * Uses market_chart/range with a ±2h window and takes the nearest point.
+ */
+export async function getHistoricalPrice(
+  chain: ChainKey,
+  tokenAddress: string,
+  timestamp: number,
+  symbolForFallback?: string,
+): Promise<number | null> {
+  const platform = CHAINS[chain].coingeckoPlatform
+  const addr = tokenAddress.toLowerCase()
+  const cacheKey = `hist:${platform}:${addr}:${Math.floor(timestamp / 3600)}` // hour bucket
+  if (mem.has(cacheKey)) return mem.get(cacheKey)!
+
+  try {
+    const data = await cgGet<{ prices: [number, number][] }>(
+      `/coins/${platform}/contract/${addr}/market_chart/range`,
+      { vs_currency: 'usd', from: String(timestamp - 7200), to: String(timestamp + 7200) },
+    )
+    if (data.prices?.length) {
+      const targetMs = timestamp * 1000
+      const nearest = data.prices.reduce((a, b) => (Math.abs(b[0] - targetMs) < Math.abs(a[0] - targetMs) ? b : a))
+      persist(cacheKey, nearest[1])
+      return nearest[1]
+    }
+  } catch {
+    /* fall through to symbol-id fallback */
+  }
+
+  // Fallback: /coins/{id}/history?date=DD-MM-YYYY (00:00 UTC snapshot)
+  const id = symbolForFallback ? COINGECKO_ID_FALLBACK[symbolForFallback.toUpperCase()] : undefined
+  if (!id) return null
+  try {
+    const d = new Date(timestamp * 1000)
+    const date = `${String(d.getUTCDate()).padStart(2, '0')}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${d.getUTCFullYear()}`
+    const data = await cgGet<{ market_data?: { current_price?: { usd?: number } } }>(`/coins/${id}/history`, { date })
+    const price = data.market_data?.current_price?.usd ?? null
+    if (price != null) persist(cacheKey, price)
+    return price
+  } catch {
+    return null
+  }
+}

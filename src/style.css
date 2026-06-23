@@ -1,0 +1,54 @@
+/* ── LP Tracker: quiet dark desk, gold accent, data set in tabular figures ── */
+:root {
+  --bg: #0e1014;
+  --panel: #15181f;
+  --panel-2: #1b1f28;
+  --line: #262b36;
+  --text: #e8e6df;
+  --muted: #8b909c;
+  --gold: #d9a441;        /* Pharaoh accent */
+  --uni: #e76fc0;         /* Uniswap accent */
+  --green: #4cc38a;
+  --amber: #e5a13d;
+  --red: #e5534b;
+  --radius: 10px;
+  --mono: "SF Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 -apple-system, "Segoe UI", Inter, Roboto, sans-serif;
+}
+#app { max-width: 1040px; margin: 0 auto; padding: 32px 20px 80px; }
+
+h1 { font-size: 20px; font-weight: 600; letter-spacing: 0.01em; margin: 0; }
+.subtle { color: var(--muted); font-size: 13px; }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+button {
+  font: inherit; cursor: pointer; border-radius: var(--radius);
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  padding: 9px 16px; transition: border-color 120ms ease, background 120ms ease;
+}
+button:hover:not(:disabled) { border-color: var(--gold); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--gold); border-color: var(--gold); color: #16130a; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: #e6b357; }
+button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--gold); outline-offset: 1px;
+}
+
+input, select {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 12px;
+}
+input::placeholder { color: #5c6170; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
