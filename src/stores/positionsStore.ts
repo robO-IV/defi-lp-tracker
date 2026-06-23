@@ -134,7 +134,53 @@ export const usePositionsStore = defineStore('positions', {
       })
       return rows.sort((a, b) => b.currentValueUsd - a.currentValueUsd)
     },
+    totalsByPool: (s) => {
+      const claims = useClaimsStore()
+
+      const groups = new Map<string, typeof s.positions>()
+      for (const p of s.positions) {
+        const key = `${p.chain}:${p.pool.address.toLowerCase()}`
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key)!.push(p)
+      }
+
+      const aggregate = (ps: typeof s.positions) => {
+        const first = ps[0]
+        const withPrincipal = ps.filter((p) => p.principalUsd != null)
+        const comparable = ps.filter((p) => p.principalUsd != null && p.currentValueUsd != null)
+        const pnlBaseValue = comparable.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const pnlBasePrincipal = comparable.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+        const pnlUsd = pnlBaseValue - pnlBasePrincipal
+        const unclaimedUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
+        const claimedUsd = ps.reduce((sum, p) => sum + claims.totalFor(p.chain, p.id), 0)
+        const inRangeUsd = ps.filter((p) => p.status === 'in-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const outRangeUsd = ps.filter((p) => p.status === 'out-of-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const rangeDenom = inRangeUsd + outRangeUsd
+        return {
+          chain: first.chain,
+          dex: first.dex,
+          poolAddress: first.pool.address,
+          token0Symbol: first.pool.token0.symbol,
+          token1Symbol: first.pool.token1.symbol,
+          positionCount: ps.length,
+          currentValueUsd: ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
+          principalUsd: withPrincipal.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0),
+          pnlUsd,
+          totalReturnPct:
+            pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + pnlUsd) / pnlBasePrincipal) * 100 : null,
+          totalFeesUsd: unclaimedUsd + claimedUsd,
+          inRangeUsd,
+          outRangeUsd,
+          pctInRange: rangeDenom > 0 ? (inRangeUsd / rangeDenom) * 100 : null,
+        }
+      }
+
+      return [...groups.values()]
+        .map(aggregate)
+        .sort((a, b) => b.currentValueUsd - a.currentValueUsd)
+    },
   },
+
   actions: {
     async refresh() {
       const wallet = useWalletStore()

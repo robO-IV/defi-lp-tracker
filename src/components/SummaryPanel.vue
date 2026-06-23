@@ -1,9 +1,34 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 
 const positions = usePositionsStore()
 const t = computed(() => positions.grandTotals)
+
+// collapsible state for the per-pool tier
+const poolsExpanded = ref(false)
+
+// truncated pool address for display
+const truncateAddr = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`
+
+// explorer link per (chain, dex)
+function poolExplorerUrl(chain: string, dex: string, address: string): string {
+    if (dex === 'pharaoh-cl') return `https://phar.gg/liquidity/${address}` // Pharaoh pool page
+    if (chain === 'ethereum') return `https://info.uniswap.org/#/pools/${address}` // Uniswap info
+    return `https://snowtrace.io/address/${address}`
+}
+
+// copy-to-clipboard with brief "copied" feedback
+const copiedAddr = ref<string | null>(null)
+async function copyAddr(address: string) {
+    try {
+        await navigator.clipboard.writeText(address)
+        copiedAddr.value = address
+        setTimeout(() => { if (copiedAddr.value === address) copiedAddr.value = null }, 1500)
+    } catch {
+        /* clipboard blocked — no-op */
+    }
+}
 
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
@@ -53,7 +78,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <span class="value num">{{ fmtPct(t.pctInRange) }}</span>
                 <span class="note num">{{ fmtUsd(t.inRangeUsd) }} in · {{ fmtUsd(t.outRangeUsd) }} out</span>
             </div>
-        </div>
+        </div><!-- /tier1 -->
         <!-- Tier 2: by dex (chain noted) -->
         <div class="tier2">
             <div v-for="g in positions.totalsByDex" :key="g.dex + g.chain" class="dex-group">
@@ -87,6 +112,45 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
                     </div>
                 </div>
+            </div><!---->
+        </div><!-- /tier2 -->
+        <!-- Tier 3: by pool (collapsible) -->
+        <div class="tier3">
+            <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
+                <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
+                By pool ({{ positions.totalsByPool.length }})
+            </button>
+
+            <div v-if="poolsExpanded" class="pool-list">
+                <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
+                    <div class="pool-head">
+                        <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
+                        <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
+                        <span class="pool-count num">{{ g.positionCount }} pos</span>
+                    </div>
+                    <div class="pool-addr">
+                        <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
+                            {{ truncateAddr(g.poolAddress) }}
+                            <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
+                        </button>
+                        <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
+                            rel="noopener">↗</a>
+                    </div>
+                    <div class="pool-metrics num">
+                        <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
+                        <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
+                        <div>
+                            <span class="label">Total return</span>
+                            <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
+                                fmtPct(g.totalReturnPct) }}</span>
+                        </div>
+                        <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
+                        <div>
+                            <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
+                            <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
     </section>
@@ -112,6 +176,132 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     margin-top: 18px;
     padding-top: 16px;
     border-top: 1px solid var(--line);
+}
+
+.tier3 {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+}
+
+.tier3-toggle {
+    border: none;
+    background: none;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 2px 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.tier3-toggle span {
+    color: var(--muted);
+}
+
+.pool-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.pool-row {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+}
+
+.pool-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.pool-head strong {
+    font-size: 14px;
+}
+
+.pool-dex {
+    font-size: 11px;
+    color: var(--gold);
+}
+
+.pool-count {
+    font-size: 11px;
+    color: var(--muted);
+    margin-left: auto;
+}
+
+.pool-addr {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 10px;
+}
+
+.addr-copy {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 8px;
+    cursor: pointer;
+    font-size: 11.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.addr-copy:hover {
+    border-color: var(--gold);
+    color: var(--text);
+}
+
+.copy-hint {
+    font-size: 10px;
+    color: var(--gold);
+}
+
+.addr-link {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+}
+
+.addr-link:hover {
+    color: var(--gold);
+}
+
+.pool-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px 16px;
+    font-size: 13px;
+}
+
+.pool-metrics .label {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.pool-metrics .sub {
+    display: block;
+    font-size: 10.5px;
+    color: var(--muted);
+}
+
+.pool-metrics .pos {
+    color: var(--green);
+}
+
+.pool-metrics .neg {
+    color: var(--red);
 }
 
 .dex-group {
