@@ -7,6 +7,7 @@ import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
 import { buildPharaohPosition } from '../services/positionCalculator'
+import { useClaimsStore } from './claimsStore'
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -30,6 +31,55 @@ export const usePositionsStore = defineStore('positions', {
     closed: (s) => s.positions.filter((p) => p.status === 'closed'),
     totalValueUsd: (s) => s.positions.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
     totalFeesUsd: (s) => s.positions.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0),
+    grandTotals: (s) => {
+      const claims = useClaimsStore()
+      const ps = s.positions
+
+      // positions WITH a known principal (others excluded from principal-based sums)
+      const withPrincipal = ps.filter((p) => p.principalUsd != null)
+      const principalUsd = withPrincipal.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+
+      const currentValueUsd = ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+      // P&L only over positions where we can compare (have both principal and current value)
+      const comparable = ps.filter((p) => p.principalUsd != null && p.currentValueUsd != null)
+      const pnlBaseValue = comparable.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+      const pnlBasePrincipal = comparable.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+      const pnlUsd = pnlBaseValue - pnlBasePrincipal
+      const pnlPct = pnlBasePrincipal > 0 ? (pnlUsd / pnlBasePrincipal) * 100 : null
+
+      // fees
+      const unclaimedUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
+      const claimedUsd = ps.reduce(
+        (sum, p) => sum + claims.totalFor(p.chain, p.id),
+        0,
+      )
+      const totalFeesUsd = unclaimedUsd + claimedUsd
+
+      // range split (by current value)
+      const inRangeUsd = ps
+        .filter((p) => p.status === 'in-range')
+        .reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+      const outRangeUsd = ps
+        .filter((p) => p.status === 'out-of-range')
+        .reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+      const rangeDenom = inRangeUsd + outRangeUsd
+      const pctInRange = rangeDenom > 0 ? (inRangeUsd / rangeDenom) * 100 : null
+
+      return {
+        positionCount: ps.length,
+        principalCount: withPrincipal.length, // for "N of M"
+        currentValueUsd,
+        principalUsd,
+        pnlUsd,
+        pnlPct,
+        unclaimedUsd,
+        claimedUsd,
+        totalFeesUsd,
+        inRangeUsd,
+        outRangeUsd,
+        pctInRange,
+      }
+    },
   },
   actions: {
     async refresh() {

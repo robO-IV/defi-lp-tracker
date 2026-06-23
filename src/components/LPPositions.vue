@@ -2,6 +2,7 @@
 import LPPositionCard from './LPPositionCard.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useWalletStore } from '../stores/walletStore'
+import SummaryPanel from './SummaryPanel.vue'
 
 const positions = usePositionsStore()
 const wallet = useWalletStore()
@@ -12,12 +13,8 @@ const fmtUsd = (n: number) =>
 
 <template>
   <!-- Summary strip -->
-  <div v-if="positions.positions.length" class="summary num">
-    <div><span class="subtle">Positions</span> {{ positions.active.length }} active · {{ positions.closed.length }}
-      closed</div>
-    <div><span class="subtle">Liquidity value</span> {{ fmtUsd(positions.totalValueUsd) }}</div>
-    <div><span class="subtle">Lifetime fees</span> {{ fmtUsd(positions.totalFeesUsd) }}</div>
-  </div>
+  <SummaryPanel />
+
   <p v-if="positions.positions.length" class="accuracy-note">
     ⚠ Principal reflects each position's initial deposit only. For accurate P&amp;L, handle size
     changes by fully exiting and re-entering (a fresh mint) rather than adding to or partially
@@ -51,19 +48,6 @@ const fmtUsd = (n: number) =>
   font-size: 12px;
   line-height: 1.45;
   color: var(--amber);
-}
-
-.summary {
-  display: flex;
-  gap: 28px;
-  flex-wrap: wrap;
-  font-size: 14px;
-  margin-bottom: 14px;
-  padding: 0 2px;
-}
-
-.summary .subtle {
-  margin-right: 6px;
 }
 
 .skeleton,
