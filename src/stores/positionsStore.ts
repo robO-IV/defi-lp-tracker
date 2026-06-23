@@ -39,39 +39,51 @@ export const usePositionsStore = defineStore('positions', {
         this.errors = ['Enter a valid 0x wallet address.']
         return
       }
+      if (!wallet.hasChains) {
+        this.errors = ['Select at least one chain.']
+        return
+      }
 
       this.loading = true
       this.errors = []
       try {
-        // 1) subgraphs
-        // 1) fetch positions — Avalanche reads Pharaoh from chain; Ethereum uses the Uniswap subgraph
+        // 1) fetch positions per selected chain, merging results.
+        //    Partial success: a chain that fails is flagged but doesn't sink the others.
         let built: LPPosition[] = []
-        if (wallet.chain === 'avalanche') {
-          const { positions: rawPharaoh, errors: pErrors } = await fetchPharaohPositions(wallet.address)
-          this.errors.push(...pErrors)
-          console.info(`[refresh] Pharaoh chain-read returned ${rawPharaoh.length} position(s)`, rawPharaoh)
-          built = rawPharaoh.map((r) => buildPharaohPosition(r))
-        } else {
-          const { positions: raws, errors } = await fetchAllPositions(wallet.chain, wallet.address)
-          this.errors.push(...errors)
-          console.info(`[refresh] subgraph returned ${raws.length} position(s)`, raws)
-          built = raws.map(({ target, raw }) => buildPosition(target, raw))
+        for (const chain of wallet.chains) {
+          try {
+            if (chain === 'avalanche') {
+              const { positions: rawPharaoh, errors: pErrors } = await fetchPharaohPositions(wallet.address)
+              this.errors.push(...pErrors)
+              console.info(`[refresh] (avalanche) Pharaoh chain-read returned ${rawPharaoh.length} position(s)`, rawPharaoh)
+              built.push(...rawPharaoh.map((r) => buildPharaohPosition(r)))
+            } else {
+              const { positions: raws, errors } = await fetchAllPositions(chain, wallet.address)
+              this.errors.push(...errors)
+              console.info(`[refresh] (${chain}) subgraph returned ${raws.length} position(s)`, raws)
+              built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
+            }
+          } catch (e) {
+            // chain-level failure — flag it, keep going with other chains
+            this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
+          }
         }
-        // const { positions: raws, errors } = await fetchAllPositions(wallet.chain, wallet.address)
-        // this.errors.push(...errors)
-        // console.info(`[refresh] subgraph returned ${raws.length} position(s)`, raws)
 
-        // const built = raws.map(({ target, raw }) => buildPosition(target, raw))
-
-        // 2) live pool state for active positions (dedupe per pool)
-        const activePools = [...new Set(built.filter((p) => p.liquidity > 0n).map((p) => p.pool.address))]
+        // 2) live pool state for active positions (dedupe per chain+pool)
+        const activePools = [
+          ...new Map(
+            built
+              .filter((p) => p.liquidity > 0n)
+              .map((p) => [`${p.chain}:${p.pool.address}`, { chain: p.chain, address: p.pool.address }]),
+          ).values(),
+        ]
         const liveByPool = new Map<string, LivePoolState>()
         await Promise.all(
-          activePools.map(async (addr) => {
+          activePools.map(async ({ chain, address }) => {
             try {
-              liveByPool.set(addr, await getLivePoolState(wallet.chain, addr))
+              liveByPool.set(`${chain}:${address}`, await getLivePoolState(chain, address))
             } catch (e) {
-              this.errors.push(`RPC pool read failed (${addr.slice(0, 10)}…): ${(e as Error).message}`)
+              this.errors.push(`RPC pool read failed (${chain} ${address.slice(0, 10)}…): ${(e as Error).message}`)
             }
           }),
         )
@@ -79,15 +91,15 @@ export const usePositionsStore = defineStore('positions', {
         // 3 + 4) per-position enrichment
         const enriched = await Promise.all(
           built.map(async (p) => {
-            const live = liveByPool.get(p.pool.address) ?? null
+            const live = liveByPool.get(`${p.chain}:${p.pool.address}`) ?? null
 
             let lowerFG: TickFeeGrowth | null = null
             let upperFG: TickFeeGrowth | null = null
             if (live && p.liquidity > 0n) {
               try {
                 ;[lowerFG, upperFG] = await Promise.all([
-                  getTickFeeGrowth(wallet.chain, p.pool.address, p.tickLower),
-                  getTickFeeGrowth(wallet.chain, p.pool.address, p.tickUpper),
+                  getTickFeeGrowth(p.chain, p.pool.address, p.tickLower),
+                  getTickFeeGrowth(p.chain, p.pool.address, p.tickUpper),
                 ])
               } catch {
                 this.errors.push(`Tick read failed for position #${p.id}; uncollected fees omitted.`)
@@ -108,8 +120,6 @@ export const usePositionsStore = defineStore('positions', {
           }),
         )
 
-        // Allows closed positions
-        // this.positions = enriched.sort((a, b) => (b.currentValueUsd ?? 0) - (a.currentValueUsd ?? 0))
         // 5) commit (closed positions filtered out — liquidity burned to zero)
         this.positions = enriched
           .filter((p) => p.status !== 'closed')

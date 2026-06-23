@@ -6,7 +6,7 @@ const STORAGE_KEY = 'lp:wallet:v1'
 
 interface PersistedWallet {
   address: string
-  chains: ChainKey[] // array now, for future multichain; UI is still single-select in step 1
+  chains: ChainKey[]
 }
 
 function loadPersisted(): PersistedWallet | null {
@@ -23,26 +23,31 @@ const persisted = loadPersisted()
 export const useWalletStore = defineStore('wallet', {
   state: () => ({
     address: persisted?.address ?? '',
-    // keep a single `chain` for now (UI is single-select); seed from persisted array
-    chain: (persisted?.chains?.[0] ?? 'avalanche') as ChainKey,
+    // now a SET of chains; default to Avalanche if nothing persisted
+    chains: (persisted?.chains?.length ? persisted.chains : ['avalanche']) as ChainKey[],
   }),
   getters: {
     isValid: (s) => isValidAddress(s.address),
-    // true if we loaded a usable wallet from storage on startup
     hasPersisted: () => persisted != null && !!persisted.address,
+    hasChains: (s) => s.chains.length > 0,
   },
   actions: {
-    setWallet(address: string, chain: ChainKey) {
+    setWallet(address: string, chains: ChainKey[]) {
       this.address = address.trim()
-      this.chain = chain
+      this.chains = [...chains]
       this.persist()
+    },
+    toggleChain(chain: ChainKey) {
+      const i = this.chains.indexOf(chain)
+      if (i === -1) this.chains.push(chain)
+      else if (this.chains.length > 1) this.chains.splice(i, 1) // keep at least one
+      // (if it's the last one, refuse to remove — at-least-one rule)
     },
     persist() {
       try {
-        const data: PersistedWallet = { address: this.address, chains: [this.chain] }
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ address: this.address, chains: this.chains }))
       } catch {
-        /* storage unavailable — in-memory state still works for this session */
+        /* storage unavailable */
       }
     },
     clear() {

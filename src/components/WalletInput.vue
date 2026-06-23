@@ -9,7 +9,13 @@ const wallet = useWalletStore()
 const positions = usePositionsStore()
 
 const address = ref('')           // the editable input (starts empty)
-const chain = ref<ChainKey>(wallet.chain)
+const selectedChains = ref<ChainKey[]>([...wallet.chains])
+
+function toggleChain(key: ChainKey) {
+  const i = selectedChains.value.indexOf(key)
+  if (i === -1) selectedChains.value.push(key)
+  else if (selectedChains.value.length > 1) selectedChains.value.splice(i, 1) // keep ≥1
+}
 const touched = ref(false)
 
 // The "active" saved wallet (shown as a chip below). Empty string = none saved.
@@ -26,12 +32,12 @@ const addressError = computed(() => {
   return isValidAddress(address.value.trim()) ? '' : 'Not a valid 0x address — check for typos or missing characters.'
 })
 
-const canRefresh = computed(() => isValidAddress(address.value.trim()) && !positions.loading)
+const canRefresh = computed(() => isValidAddress(address.value.trim()) && selectedChains.value.length > 0 && !positions.loading,)
 
 async function refresh() {
   touched.value = true
   if (!canRefresh.value) return
-  wallet.setWallet(address.value, chain.value) // persists to localStorage
+  wallet.setWallet(address.value, selectedChains.value) // persists to localStorage
   await positions.refresh()
   // Option A: only move to the saved chip + clear input once a refresh actually ran.
   // (positions.refresh sets errors but still "succeeds" as a run; the wallet is saved either way.)
@@ -52,7 +58,7 @@ function clearWallet() {
 // Auto-refresh on page load if a valid wallet was restored from storage.
 onMounted(() => {
   if (hasSaved.value) {
-    chain.value = wallet.chain
+    selectedChains.value = [...wallet.chains]
     positions.refresh()
   }
 })
@@ -60,9 +66,12 @@ onMounted(() => {
 
 <template>
   <div class="panel wallet">
-    <select v-model="chain" aria-label="Blockchain">
-      <option v-for="(c, key) in CHAINS" :key="key" :value="key">{{ c.label }}</option>
-    </select>
+    <div class="chain-picker">
+      <label v-for="(c, key) in CHAINS" :key="key" class="chain-opt">
+        <input type="checkbox" :checked="selectedChains.includes(key as any)" @change="toggleChain(key as any)" />
+        {{ c.label }}
+      </label>
+    </div>
     <input v-model="address" class="num addr" type="text" spellcheck="false" placeholder="0x… wallet address"
       aria-label="Wallet address" @blur="touched = true" @keydown.enter="refresh" />
     <button class="primary" :disabled="!canRefresh" @click="refresh">
@@ -87,6 +96,26 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.chain-picker {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.chain-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.chain-opt input {
+  cursor: pointer;
+}
+
 .wallet {
   display: flex;
   gap: 10px;
