@@ -15,41 +15,58 @@
  * Planned metrics per protocol: supplied assets + APY, borrowed assets + APR,
  * health factor / borrow limit usage, net APY.
  */
-import { useWalletStore } from '../stores/walletStore'
-const wallet = useWalletStore()
+import BenqiPanel from './BenqiPanel.vue'
 
-const protocols = [
-  { name: 'Aave V3', chains: ['Ethereum', 'Avalanche'] },
-  { name: 'Benqi', chains: ['Avalanche'] },
-]
+
 </script>
 
 <template>
   <div class="grid">
-    <section v-for="proto in protocols" :key="proto.name" class="panel proto">
+    <BenqiPanel />
+    <!-- Aave still scaffold — keep the placeholder for it only -->
+    <section class="panel proto">
       <header>
-        <strong>{{ proto.name }}</strong>
-        <span class="subtle">{{ proto.chains.join(' · ') }}</span>
+        <strong>Aave V3</strong>
+        <span class="subtle">Avalanche · Ethereum</span>
       </header>
-      <p class="subtle">
-        Coming soon — supplied &amp; borrowed balances, rates, and health factor
-        {{ wallet.address ? `for ${wallet.address.slice(0, 6)}…${wallet.address.slice(-4)}` : '' }}.
-      </p>
-      <dl class="placeholder num">
-        <div><dt>Supplied</dt><dd>—</dd></div>
-        <div><dt>Borrowed</dt><dd>—</dd></div>
-        <div><dt>Net APY</dt><dd>—</dd></div>
-        <div><dt>Health factor</dt><dd>—</dd></div>
-      </dl>
+      <p class="subtle">Coming soon — next lending integration after Benqi.</p>
     </section>
   </div>
 </template>
 
 <style scoped>
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
-.proto { padding: 16px 18px; }
-.proto header { display: flex; justify-content: space-between; align-items: baseline; }
-.placeholder { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 8px 0 0; }
-.placeholder dt { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-.placeholder dd { margin: 2px 0 0; color: var(--muted); }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.proto {
+  padding: 16px 18px;
+}
+
+.proto header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.placeholder {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin: 8px 0 0;
+}
+
+.placeholder dt {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.placeholder dd {
+  margin: 2px 0 0;
+  color: var(--muted);
+}
 </style>
