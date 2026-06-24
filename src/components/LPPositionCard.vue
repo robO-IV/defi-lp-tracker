@@ -33,6 +33,7 @@ const entryDate = computed(() =>
 // ── Manual claimed-fee ledger (now centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
 const claims = useClaimsStore()
 const newClaimInput = ref<string>('')
+const ledgerOpen = ref(false)
 
 // label snapshot so an orphaned claim stays recognizable later
 const claimLabel = computed(() => `${p.value.pool.token0.symbol}/${p.value.pool.token1.symbol} #${p.value.id}`)
@@ -136,13 +137,20 @@ const statusMeta = computed(() => {
           }}
         </dd>
       </div>
-      <div class="claims">
-        <dt>Claimed fees (manual log)</dt>
-        <dd v-if="totalClaimedUsd !== 0" :class="{ pos: totalClaimedUsd > 0, neg: totalClaimedUsd < 0 }">
-          {{ fmtUsd(totalClaimedUsd) }} total
+      <div>
+        <dt>Claimed (manual)</dt>
+        <dd>
+          <button class="claimed-toggle" @click="ledgerOpen = !ledgerOpen">
+            {{ fmtUsd(totalClaimedUsd) }} <span class="caret">{{ ledgerOpen ? '▾' : '▸' }}</span>
+          </button>
         </dd>
-        <dd v-else class="subtle">none logged</dd>
+        <dd v-if="claimEntries.length" class="subtle">{{ claimEntries.length }} {{ claimEntries.length === 1 ? 'entry' :
+          'entries' }}</dd>
+      </div>
 
+      <div v-if="ledgerOpen" class="claims-ledger">
+        <p class="subtle claim-note">Manual ledger — not fetched. Negatives allowed for adjustments.
+        </p>
         <ul v-if="claimEntries.length" class="claim-list num">
           <li v-for="(entry, i) in claimEntries" :key="entry.ts">
             <span class="subtle">{{ fmtClaimDate(entry.ts) }}</span>
@@ -150,14 +158,12 @@ const statusMeta = computed(() => {
             <button class="claim-del" @click="deleteClaim(i)" title="Delete this entry">×</button>
           </li>
         </ul>
-
         <div class="claim-add">
           <input v-model="newClaimInput" type="number" step="any" inputmode="decimal" placeholder="$ claimed"
             class="num" @keydown.enter="addClaim" />
           <button class="claim-save" @click="addClaim">Save</button>
         </div>
-        <p class="subtle claim-note">Manual ledger — values you enter, not fetched. Negatives allowed for adjustments.
-        </p>
+
       </div>
       <div>
         <dt>Fee yield</dt>
@@ -313,8 +319,8 @@ header {
 
 .metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px 18px;
   margin: 14px 0 0;
 }
 
@@ -342,18 +348,43 @@ header {
   color: var(--red);
 }
 
-.claims {
-  grid-column: 1 / -1;
+.claimed-toggle {
+  border: none;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
-/* span full width of the metrics grid */
+.claimed-toggle:hover {
+  color: var(--gold);
+}
+
+.claimed-toggle .caret {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.claims-ledger {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+/* right-align the ledger contents */
 .claim-list {
   list-style: none;
-  margin: 8px 0 0;
+  margin: 0 0 8px;
   padding: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  align-items: flex-end;
 }
 
 .claim-list li {
@@ -361,10 +392,34 @@ header {
   align-items: center;
   gap: 10px;
   font-size: 12.5px;
+  justify-content: flex-end;
+}
+
+.claim-add {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.claim-note {
+  text-align: right;
+  margin: 6px 0 0;
+  font-size: 11px;
 }
 
 .claim-list li span:nth-child(2) {
   margin-left: auto;
+}
+
+.claim-add input {
+  width: 120px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.claim-save {
+  padding: 6px 14px;
+  font-size: 13px;
 }
 
 .claim-del {
@@ -380,27 +435,5 @@ header {
 
 .claim-del:hover {
   color: var(--red);
-}
-
-.claim-add {
-  display: flex;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.claim-add input {
-  width: 120px;
-  padding: 6px 10px;
-  font-size: 13px;
-}
-
-.claim-save {
-  padding: 6px 14px;
-  font-size: 13px;
-}
-
-.claim-note {
-  margin: 6px 0 0;
-  font-size: 11px;
 }
 </style>
