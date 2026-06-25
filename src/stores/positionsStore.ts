@@ -8,6 +8,7 @@ import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
 import { buildPharaohPosition } from '../services/positionCalculator'
 import { useClaimsStore } from './claimsStore'
+import { useLendingStore } from './lendingStore'
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -178,6 +179,59 @@ export const usePositionsStore = defineStore('positions', {
       return [...groups.values()]
         .map(aggregate)
         .sort((a, b) => b.currentValueUsd - a.currentValueUsd)
+    },
+    defiTotals(): {
+      lpValueUsd: number
+      lendingSuppliedUsd: number
+      grossValueUsd: number
+      totalDebtUsd: number
+      netValueUsd: number
+      lpAllocationPct: number | null
+      lendingAllocationPct: number | null
+      weightedLtvPct: number | null
+      coverageRatio: number | null
+      excludedSuppliedUsd: number      // collateral excluded from coverage (>90% util)
+      borrowHeadroomUsd: number | null // suggested safe additional borrow (if LTV < 30%)
+    } {
+      const lending = useLendingStore()
+      const g = this.grandTotals
+
+      const lpValueUsd = g.currentValueUsd
+      const unclaimedUsd = g.unclaimedUsd
+      const lendingSuppliedUsd = lending.totalSuppliedUsd
+      const totalDebtUsd = lending.totalBorrowedUsd
+
+      const grossValueUsd = lpValueUsd + lendingSuppliedUsd
+      const netValueUsd = grossValueUsd - totalDebtUsd
+
+      // allocation: LP vs lending, by gross value
+      const allocDenom = lpValueUsd + lendingSuppliedUsd
+      const lpAllocationPct = allocDenom > 0 ? (lpValueUsd / allocDenom) * 100 : null
+      const lendingAllocationPct = allocDenom > 0 ? (lendingSuppliedUsd / allocDenom) * 100 : null
+
+      // weighted-avg LTV across lending protocols (Benqi only for now)
+      const weightedLtvPct = lendingSuppliedUsd > 0 ? (totalDebtUsd / lendingSuppliedUsd) * 100 : null
+
+      // coverage: exclude collateral in markets at >90% utilization (can't reliably withdraw)
+      const excludedSuppliedUsd = lending.benqi
+        .filter((m) => m.utilizationPct > 90)
+        .reduce((sum, m) => sum + (m.suppliedUsd ?? 0), 0)
+      const eligibleSuppliedUsd = lendingSuppliedUsd - excludedSuppliedUsd
+      const coverageNumerator = lpValueUsd + unclaimedUsd + eligibleSuppliedUsd
+      const coverageRatio = totalDebtUsd > 0 ? coverageNumerator / totalDebtUsd : null
+
+      // borrow headroom: if LTV < 30%, how much more to reach a 45% safe ceiling
+      const SAFE_LTV = 0.45
+      let borrowHeadroomUsd: number | null = null
+      if (lendingSuppliedUsd > 0 && weightedLtvPct != null && weightedLtvPct < 30) {
+        borrowHeadroomUsd = Math.max(0, SAFE_LTV * lendingSuppliedUsd - totalDebtUsd)
+      }
+
+      return {
+        lpValueUsd, lendingSuppliedUsd, grossValueUsd, totalDebtUsd, netValueUsd,
+        lpAllocationPct, lendingAllocationPct, weightedLtvPct, coverageRatio,
+        excludedSuppliedUsd, borrowHeadroomUsd,
+      }
     },
   },
 
