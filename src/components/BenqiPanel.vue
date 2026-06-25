@@ -7,7 +7,9 @@ const lending = useLendingStore()
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 const fmtPct = (n: number | null) => (n == null ? '—' : n.toFixed(2) + '%')
-const fmtAmt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 6 })
+// ≥100 → 2 decimals (precision is just noise at that size); smaller → up to 6
+const fmtAmt = (n: number) =>
+    n.toLocaleString('en-US', { maximumFractionDigits: Math.abs(n) >= 100 ? 2 : 6 })
 
 // Protocol LTV = total borrowed ÷ total supplied (collateral). Your custom metric.
 const ltvPct = computed(() => {
@@ -23,6 +25,9 @@ const ltvClass = computed(() => {
     if (v <= 65) return 'ltv-yellow'
     return 'ltv-red'
 })
+
+// utilization flag: green <80, yellow 80–95, red >95
+const utilClass = (u: number) => (u > 95 ? 'ltv-red' : u >= 80 ? 'ltv-yellow' : 'ltv-green')
 </script>
 
 <template>
@@ -66,7 +71,11 @@ const ltvClass = computed(() => {
             <!-- Per-market rows -->
             <div class="market-list">
                 <div v-for="m in lending.benqi" :key="m.qiToken" class="market-row num">
-                    <div class="market-sym"><strong>{{ m.symbol }}</strong></div>
+                    <div class="market-sym">
+                        <strong>{{ m.symbol }}</strong>
+                        <span class="util" :class="utilClass(m.utilizationPct)">{{ fmtPct(m.utilizationPct) }}
+                            util</span>
+                    </div>
                     <div class="market-cell">
                         <span class="label">Supplied</span>
                         {{ fmtAmt(m.suppliedUnderlying) }} {{ m.symbol }}
@@ -76,10 +85,6 @@ const ltvClass = computed(() => {
                         <span class="label">Borrowed</span>
                         {{ fmtAmt(m.borrowedUnderlying) }} {{ m.symbol }}
                         <span class="sub">{{ fmtUsd(m.borrowedUsd) }} · {{ fmtPct(m.borrowAprPct) }} APR</span>
-                    </div>
-                    <div v-else class="market-cell muted">
-                        <span class="label">Borrowed</span>
-                        <span class="sub">—</span>
                     </div>
                 </div>
             </div>
@@ -102,6 +107,12 @@ const ltvClass = computed(() => {
 .benqi-head strong {
     font-size: 15px;
     margin-right: 8px;
+}
+
+.util {
+    display: block;
+    font-size: 10.5px;
+    margin-top: 2px;
 }
 
 .empty {
