@@ -13,9 +13,7 @@ const fmtUsd = (n: number) =>
 </script>
 
 <template>
-  <!-- Summary strip -->
   <SummaryPanel />
-
   <p v-if="positions.positions.length" class="accuracy-note">
     ⚠ Principal reflects each position's initial deposit only. For accurate P&amp;L, handle size
     changes by fully exiting and re-entering (a fresh mint) rather than adding to or partially

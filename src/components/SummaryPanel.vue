@@ -45,41 +45,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 
 <template>
     <section v-if="positions.positions.length" class="summary-panel panel">
-        <header>
-            <strong>Portfolio summary</strong>
-        </header>
-        <!-- DeFi-wide band (LP + lending) — floats above the LP-only metrics -->
-        <div class="defi-band num">
-            <div class="db-metric">
-                <span class="db-label">Gross value</span>
-                <span class="db-value">{{ fmtUsd(d.grossValueUsd) }}</span>
-                <span class="db-sub">LP {{ fmtPct(d.lpAllocationPct) }} · Lending {{ fmtPct(d.lendingAllocationPct)
-                    }}</span>
-            </div>
-            <div class="db-metric">
-                <span class="db-label">Total debt</span>
-                <span class="db-value">{{ fmtUsd(d.totalDebtUsd) }}</span>
-            </div>
-            <div class="db-metric">
-                <span class="db-label">Net value</span>
-                <span class="db-value">{{ fmtUsd(d.netValueUsd) }}</span>
-            </div>
-            <div class="db-metric">
-                <span class="db-label">Wt Avg LTV</span>
-                <span class="db-value" :class="ltvBandClass(d.weightedLtvPct)">{{ fmtPct(d.weightedLtvPct) }}</span>
-                <span v-if="d.borrowHeadroomUsd != null && d.borrowHeadroomUsd > 0" class="db-sub hint">
-                    ~{{ fmtUsd(d.borrowHeadroomUsd) }} more borrowable safely
-                </span>
-            </div>
-            <div class="db-metric">
-                <span class="db-label">Coverage</span>
-                <span class="db-value">{{ fmtCoverage(d.coverageRatio) }}</span>
-                <span v-if="d.excludedSuppliedUsd > 0" class="db-sub hint">
-                    {{ fmtUsd(d.excludedSuppliedUsd) }} excluded:
-                    {{d.excludedMarkets.map((m) => `${m.label} (${m.util.toFixed(0)}% util)`).join(', ')}}
-                </span>
-            </div>
-        </div>
+
         <!-- Tier 1: holistic totals -->
         <div class="tier1">
             <div class="metric">
