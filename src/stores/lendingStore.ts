@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { fetchBenqiPositions, type BenqiPosition } from '../services/benqiService'
 import { getCurrentPrice } from '../services/priceService'
+import { fetchAaveAccount, type AaveAccount } from '../services/aaveService'
 
 /**
  * lendingStore — Benqi (Avalanche) supplied/borrowed positions, valued in USD.
@@ -25,15 +26,18 @@ export const useLendingStore = defineStore('lending', {
         loading: false,
         errors: [] as string[],
         lastRefresh: null as Date | null,
+        aave: null as AaveAccount | null,
     }),
     getters: {
-        totalSuppliedUsd: (s) => s.benqi.reduce((sum, p) => sum + (p.suppliedUsd ?? 0), 0),
-        totalBorrowedUsd: (s) => s.benqi.reduce((sum, p) => sum + (p.borrowedUsd ?? 0), 0),
+        totalSuppliedUsd: (s) =>
+            s.benqi.reduce((sum, p) => sum + (p.suppliedUsd ?? 0), 0) + (s.aave?.suppliedUsd ?? 0),
+        totalBorrowedUsd: (s) =>
+            s.benqi.reduce((sum, p) => sum + (p.borrowedUsd ?? 0), 0) + (s.aave?.borrowedUsd ?? 0),
         // net = supplied − borrowed (your equity in the lending protocol)
         netUsd(): number {
             return this.totalSuppliedUsd - this.totalBorrowedUsd
         },
-        hasPositions: (s) => s.benqi.length > 0,
+        hasPositions: (s) => s.benqi.length > 0 || s.aave != null,
     },
     actions: {
         async refresh(wallet: string) {
@@ -42,6 +46,10 @@ export const useLendingStore = defineStore('lending', {
             try {
                 const { positions, errors } = await fetchBenqiPositions(wallet)
                 this.errors.push(...errors)
+                // Aave V3 (Avalanche) — totals in one call
+                const { account: aaveAccount, errors: aaveErrors } = await fetchAaveAccount(wallet)
+                this.errors.push(...aaveErrors)
+                this.aave = aaveAccount
 
                 // value each position in USD (current prices, Avalanche)
                 const valued = await Promise.all(
@@ -65,6 +73,7 @@ export const useLendingStore = defineStore('lending', {
         },
         clear() {
             this.benqi = []
+            this.aave = null
             this.errors = []
             this.lastRefresh = null
         },

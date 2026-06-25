@@ -16,20 +16,44 @@
  * health factor / borrow limit usage, net APY.
  */
 import BenqiPanel from './BenqiPanel.vue'
-
+import { useLendingStore } from '../stores/lendingStore'
+import { computed } from 'vue'
+const lending = useLendingStore()
+const fmtUsd = (n: number | null) =>
+  n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
+const aaveLtv = computed(() => {
+  const a = lending.aave
+  return a && a.suppliedUsd > 0 ? (a.borrowedUsd / a.suppliedUsd) * 100 : null
+})
+const aaveLtvClass = computed(() => {
+  const v = aaveLtv.value
+  if (v == null) return ''
+  return v < 45 ? 'ltv-green' : v <= 65 ? 'ltv-yellow' : 'ltv-red'
+})
 
 </script>
 
 <template>
   <div class="grid">
     <BenqiPanel />
-    <!-- Aave still scaffold — keep the placeholder for it only -->
-    <section class="panel proto">
-      <header>
+    <!-- Aave -->
+    <section class="panel proto" v-if="lending.aave">
+      <header class="proto-head">
         <strong>Aave V3</strong>
-        <span class="subtle">Avalanche · Ethereum</span>
+        <span class="subtle">Avalanche</span>
       </header>
-      <p class="subtle">Coming soon — next lending integration after Benqi.</p>
+      <div class="aave-totals num">
+        <div><span class="label">Supplied</span><span class="value">{{ fmtUsd(lending.aave.suppliedUsd) }}</span></div>
+        <div><span class="label">Borrowed</span><span class="value">{{ fmtUsd(lending.aave.borrowedUsd) }}</span></div>
+        <div><span class="label">Net</span><span class="value">{{ fmtUsd(lending.aave.suppliedUsd -
+          lending.aave.borrowedUsd) }}</span></div>
+        <div><span class="label">LTV</span><span class="value" :class="aaveLtvClass">{{ aaveLtv == null ? '—' :
+          aaveLtv.toFixed(2) + '%' }}</span></div>
+      </div>
+    </section>
+    <section class="panel proto" v-else>
+      <header><strong>Aave V3</strong><span class="subtle">Avalanche</span></header>
+      <p class="subtle">No Aave position found.</p>
     </section>
   </div>
 </template>
@@ -49,6 +73,37 @@ import BenqiPanel from './BenqiPanel.vue'
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+}
+
+.aave-totals {
+  display: flex;
+  gap: 28px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.aave-totals .label {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.aave-totals .value {
+  font-size: 17px;
+}
+
+.ltv-green {
+  color: var(--green);
+}
+
+.ltv-yellow {
+  color: var(--amber);
+}
+
+.ltv-red {
+  color: var(--red);
 }
 
 .placeholder {
