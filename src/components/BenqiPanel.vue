@@ -26,8 +26,9 @@ const ltvClass = computed(() => {
     return 'ltv-red'
 })
 
-// utilization flag: green <80, yellow 80–95, red >95
-const utilClass = (u: number) => (u > 95 ? 'ltv-red' : u >= 80 ? 'ltv-yellow' : 'ltv-green')
+// utilization flag: green <80, yellow 80–89, red >90
+const utilClass = (u: number) => (u >= 90 ? 'ltv-red' : u >= 80 ? 'ltv-yellow' : 'ltv-green')
+
 </script>
 
 <template>

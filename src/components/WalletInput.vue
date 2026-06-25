@@ -5,11 +5,12 @@ import { isValidAddress } from '../services/blockchainService'
 import { useWalletStore } from '../stores/walletStore'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useLendingStore } from '../stores/lendingStore'
+import { useMarketStore } from '../stores/marketStore'
 
 const wallet = useWalletStore()
 const positions = usePositionsStore()
 const lending = useLendingStore()
-
+const market = useMarketStore()
 const address = ref('')           // the editable input (starts empty)
 const selectedChains = ref<ChainKey[]>([...wallet.chains])
 
@@ -49,6 +50,7 @@ async function refresh() {
   }
   // Option A: only move to the saved chip + clear input once a refresh actually ran.
   // (positions.refresh sets errors but still "succeeds" as a run; the wallet is saved either way.)
+  market.refresh()
   address.value = ''
   touched.value = false
 }
@@ -70,6 +72,7 @@ onMounted(() => {
     selectedChains.value = [...wallet.chains]
     positions.refresh()
     if (wallet.chains.includes('avalanche')) lending.refresh(wallet.address)
+    market.refresh()
   }
 })
 </script>

@@ -75,7 +75,8 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <span class="db-label">Coverage</span>
                 <span class="db-value">{{ fmtCoverage(d.coverageRatio) }}</span>
                 <span v-if="d.excludedSuppliedUsd > 0" class="db-sub hint">
-                    {{ fmtUsd(d.excludedSuppliedUsd) }} excluded (high util)
+                    {{ fmtUsd(d.excludedSuppliedUsd) }} excluded:
+                    {{d.excludedMarkets.map((m) => `${m.label} (${m.util.toFixed(0)}% util)`).join(', ')}}
                 </span>
             </div>
         </div>

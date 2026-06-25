@@ -191,6 +191,7 @@ export const usePositionsStore = defineStore('positions', {
       weightedLtvPct: number | null
       coverageRatio: number | null
       excludedSuppliedUsd: number      // collateral excluded from coverage (>90% util)
+      excludedMarkets: { label: string; util: number; usd: number }[] // for display
       borrowHeadroomUsd: number | null // suggested safe additional borrow (if LTV < 30%)
     } {
       const lending = useLendingStore()
@@ -213,9 +214,10 @@ export const usePositionsStore = defineStore('positions', {
       const weightedLtvPct = lendingSuppliedUsd > 0 ? (totalDebtUsd / lendingSuppliedUsd) * 100 : null
 
       // coverage: exclude collateral in markets at >90% utilization (can't reliably withdraw)
-      const excludedSuppliedUsd = lending.benqi
-        .filter((m) => m.utilizationPct > 90)
-        .reduce((sum, m) => sum + (m.suppliedUsd ?? 0), 0)
+      const excludedMarkets = lending.benqi
+        .filter((m) => m.utilizationPct >= 90)
+        .map((m) => ({ label: `Benqi ${m.symbol}`, util: m.utilizationPct, usd: m.suppliedUsd ?? 0 }))
+      const excludedSuppliedUsd = excludedMarkets.reduce((sum, m) => sum + m.usd, 0)
       const eligibleSuppliedUsd = lendingSuppliedUsd - excludedSuppliedUsd
       const coverageNumerator = lpValueUsd + unclaimedUsd + eligibleSuppliedUsd
       const coverageRatio = totalDebtUsd > 0 ? coverageNumerator / totalDebtUsd : null
@@ -230,7 +232,7 @@ export const usePositionsStore = defineStore('positions', {
       return {
         lpValueUsd, lendingSuppliedUsd, grossValueUsd, totalDebtUsd, netValueUsd,
         lpAllocationPct, lendingAllocationPct, weightedLtvPct, coverageRatio,
-        excludedSuppliedUsd, borrowHeadroomUsd,
+        excludedSuppliedUsd, borrowHeadroomUsd, excludedMarkets,
       }
     },
   },
