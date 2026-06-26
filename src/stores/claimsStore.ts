@@ -50,6 +50,21 @@ export const useClaimsStore = defineStore('claims', {
                 (sum, ledger) => sum + ledger.entries.reduce((a, e) => a + e.usd, 0),
                 0,
             ),
+        /**
+ * Orphaned ledgers: claim entries whose chain:tokenId no longer matches any
+ * live position. Pass the current positions' keys to compare against.
+ * Returns flat entries with their month + label, for grouped display/cleanup.
+ */
+        orphanedEntries: (s) => (livePositionKeys: Set<string>) => {
+            const out: { key: string; index: number; ts: number; usd: number; label: string }[] = []
+            for (const [key, ledger] of Object.entries(s.claims)) {
+                if (livePositionKeys.has(key)) continue // position still live — not orphaned
+                ledger.entries.forEach((e, index) => {
+                    out.push({ key, index, ts: e.ts, usd: e.usd, label: ledger.label })
+                })
+            }
+            return out
+        },
     },
     actions: {
         addEntry(chain: ChainKey, tokenId: string, usd: number, label: string) {

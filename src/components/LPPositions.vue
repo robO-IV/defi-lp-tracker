@@ -3,6 +3,46 @@ import LPPositionCard from './LPPositionCard.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useWalletStore } from '../stores/walletStore'
 import SummaryPanel from './SummaryPanel.vue'
+import { ref, computed } from 'vue'  // ensure ref + computed imported
+
+type SortKey = 'value' | 'fees'
+const sortKey = ref<SortKey>('value')
+const sortDesc = ref(true)
+
+// which dexes are checked (empty set = show all). Built from whatever dexes are present.
+const dexFilter = ref<Set<string>>(new Set())
+
+// the distinct dexes currently loaded, for building checkboxes
+const availableDexes = computed(() => {
+  const set = new Set(positions.positions.map((p) => p.dex))
+  return [...set]
+})
+
+const dexLabel = (dex: string) =>
+  dex === 'pharaoh-cl' ? 'Pharaoh CL' : dex === 'uniswap-v3' ? 'Uniswap V3' : dex
+
+function toggleDex(dex: string) {
+  const s = new Set(dexFilter.value)
+  if (s.has(dex)) s.delete(dex)
+  else s.add(dex)
+  dexFilter.value = s
+}
+
+// the cards to render: filtered by dex, then sorted
+const visiblePositions = computed(() => {
+  let list = positions.positions
+  // dex filter — empty set means "show all"
+  if (dexFilter.value.size > 0) {
+    list = list.filter((p) => dexFilter.value.has(p.dex))
+  }
+  // sort
+  const dir = sortDesc.value ? -1 : 1
+  return [...list].sort((a, b) => {
+    const av = sortKey.value === 'value' ? (a.currentValueUsd ?? 0) : (a.fees.totalUsd ?? 0)
+    const bv = sortKey.value === 'value' ? (b.currentValueUsd ?? 0) : (b.fees.totalUsd ?? 0)
+    return (av - bv) * dir
+  })
+})
 
 const positions = usePositionsStore()
 const wallet = useWalletStore()
@@ -37,11 +77,89 @@ const fmtUsd = (n: number) =>
 
   <!-- Cards -->
   <template v-else>
-    <LPPositionCard v-for="p in positions.positions" :key="p.dex + p.id" :position="p" />
+    <div v-if="positions.positions.length" class="sort-filter-bar">
+      <div class="sf-group">
+        <span class="sf-label">Sort</span>
+        <button :class="{ active: sortKey === 'value' }" @click="sortKey = 'value'">Value</button>
+        <button :class="{ active: sortKey === 'fees' }" @click="sortKey = 'fees'">Unclaimed fees</button>
+        <button class="sf-dir" @click="sortDesc = !sortDesc" :title="sortDesc ? 'Descending' : 'Ascending'">
+          {{ sortDesc ? '↓' : '↑' }}
+        </button>
+      </div>
+      <div class="sf-group" v-if="availableDexes.length > 1">
+        <span class="sf-label">Dex</span>
+        <label v-for="dex in availableDexes" :key="dex" class="sf-check">
+          <input type="checkbox" :checked="dexFilter.has(dex)" @change="toggleDex(dex)" />
+          {{ dexLabel(dex) }}
+        </label>
+      </div>
+    </div>
+
+    <LPPositionCard v-for="p in visiblePositions" :key="`${p.chain}:${p.id}`" :position="p" />
   </template>
 </template>
 
 <style scoped>
+.sort-filter-bar {
+  display: flex;
+  gap: 24px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 4px 2px 14px;
+}
+
+.sf-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sf-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.sf-group button {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.sf-group button:hover {
+  color: var(--text);
+  border-color: var(--gold);
+}
+
+.sf-group button.active {
+  color: var(--text);
+  border-color: var(--gold);
+  background: var(--panel);
+}
+
+.sf-dir {
+  font-size: 14px;
+  min-width: 30px;
+}
+
+.sf-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.sf-check input {
+  cursor: pointer;
+}
+
 .accuracy-note {
   margin: 4px 2px 16px;
   font-size: 12px;
