@@ -86,6 +86,27 @@ const statusMeta = computed(() => {
     default: return { label: 'Closed', cls: 'off' }
   }
 })
+
+// entry composition split (% of principal per token)
+const entrySplit = computed(() => {
+  const v0 = p.value.entryValue0Usd
+  const v1 = p.value.entryValue1Usd
+  if (v0 == null || v1 == null) return null
+  const total = v0 + v1
+  if (total <= 0) return null
+  return { v0, v1, pct0: (v0 / total) * 100, pct1: (v1 / total) * 100 }
+})
+
+// current composition split (% of current value per token)
+const currentSplit = computed(() => {
+  const v0 = p.value.currentValue0Usd
+  const v1 = p.value.currentValue1Usd
+  if (v0 == null || v1 == null) return null
+  const total = v0 + v1
+  if (total <= 0) return null
+  return { v0, v1, pct0: (v0 / total) * 100, pct1: (v1 / total) * 100 }
+})
+
 </script>
 
 <template>
@@ -118,14 +139,18 @@ const statusMeta = computed(() => {
         <dt>Principal at entry</dt>
         <dd>{{ fmtUsd(p.principalUsd) }}</dd>
         <dd class="subtle">{{ entryDate }}</dd>
-        <dd class="subtle">
-          {{ p.depositedToken0.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{ p.pool.token0.symbol }} ·
-          {{ p.depositedToken1.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{ p.pool.token1.symbol }}
+        <dd v-if="entrySplit" class="subtle">
+          {{ fmtUsd(entrySplit.v0) }} {{ p.pool.token0.symbol }} ({{ entrySplit.pct0.toFixed(0) }}%) ·
+          {{ fmtUsd(entrySplit.v1) }} {{ p.pool.token1.symbol }} ({{ entrySplit.pct1.toFixed(0) }}%)
         </dd>
       </div>
       <div>
         <dt>Current value</dt>
         <dd>{{ fmtUsd(p.currentValueUsd) }}</dd>
+        <dd v-if="currentSplit" class="subtle">
+          {{ fmtUsd(currentSplit.v0) }} {{ p.pool.token0.symbol }} ({{ currentSplit.pct0.toFixed(0) }}%) ·
+          {{ fmtUsd(currentSplit.v1) }} {{ p.pool.token1.symbol }} ({{ currentSplit.pct1.toFixed(0) }}%)
+        </dd>
       </div>
       <div>
         <dt>Unclaimed fees</dt>

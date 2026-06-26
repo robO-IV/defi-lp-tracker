@@ -52,6 +52,13 @@ export interface LPPosition {
   depositedToken0: number
   depositedToken1: number
 
+  /** Per-token USD value at entry (depositedTokenN × priceNEntry). Null until prices resolve. */
+  entryValue0Usd: number | null
+  entryValue1Usd: number | null
+  /** Per-token USD value of current liquidity (current amountN × priceNNow). */
+  currentValue0Usd: number | null
+  currentValue1Usd: number | null
+
   /** Position creation */
   createdAtTimestamp: number // unix seconds
   createdAtBlock: number

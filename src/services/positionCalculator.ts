@@ -126,6 +126,10 @@ export function buildPosition(target: SubgraphTarget, raw: SubgraphPosition): LP
     },
     principalUsd: null,
     currentValueUsd: null,
+    entryValue0Usd: null,
+    entryValue1Usd: null,
+    currentValue0Usd: null,
+    currentValue1Usd: null,
     fees: {
       collectedToken0: Number(raw.collectedFeesToken0),
       collectedToken1: Number(raw.collectedFeesToken1),
@@ -170,7 +174,9 @@ export function enrichPosition(
   const amt0 = amount0Raw / 10 ** d0
   const amt1 = amount1Raw / 10 ** d1
   if (price0Now != null && price1Now != null) {
-    p.currentValueUsd = amt0 * price0Now + amt1 * price1Now
+    p.currentValue0Usd = amt0 * price0Now
+    p.currentValue1Usd = amt1 * price1Now
+    p.currentValueUsd = p.currentValue0Usd + p.currentValue1Usd
   }
 
   // Uncollected fees (needs live fee growth + tick outside values)
@@ -201,7 +207,9 @@ export function enrichPosition(
 
   // Principal at entry
   if (price0Entry != null && price1Entry != null) {
-    p.principalUsd = p.depositedToken0 * price0Entry + p.depositedToken1 * price1Entry
+    p.entryValue0Usd = p.depositedToken0 * price0Entry
+    p.entryValue1Usd = p.depositedToken1 * price1Entry
+    p.principalUsd = p.entryValue0Usd + p.entryValue1Usd
     // TODO(accuracy): depositedToken0/1 are LIFETIME deposits; if the user added
     // liquidity multiple times, each tranche should be priced at its own date
     // (query Mint/IncreaseLiquidity entities). MVP prices everything at creation.
@@ -270,6 +278,10 @@ export function buildPharaohPosition(raw: PharaohRawPosition): LPPosition {
     },
     principalUsd: null,
     currentValueUsd: null,
+    entryValue0Usd: null,
+    entryValue1Usd: null,
+    currentValue0Usd: null,
+    currentValue1Usd: null,
     fees: {
       // collected fees disabled (free-tier RPC can't index Collect history) — always 0 for now
       collectedToken0: 0,

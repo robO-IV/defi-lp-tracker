@@ -90,7 +90,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <div class="dex-head">
                     <strong>{{ dexLabel(g.dex) }}</strong>
                     <span class="dex-chain">{{ chainLabel(g.chain) }}</span>
-                    <span class="dex-count num">{{ g.positionCount }} pos</span>
+                    <span class="dex-count num">{{ g.positionCount }} positions</span>
                 </div>
                 <div class="dex-metrics num">
                     <div>
@@ -131,7 +131,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                     <div class="pool-head">
                         <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
                         <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
-                        <span class="pool-count num">{{ g.positionCount }} pos</span>
+                        <span class="pool-count num">{{ g.positionCount }} positions</span>
                     </div>
                     <div class="pool-addr">
                         <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
