@@ -37,7 +37,7 @@ const ltvBandClass = (v: number | null) =>
                 <span class="db-label">Avg LTV</span>
                 <span class="db-value" :class="ltvBandClass(d.weightedLtvPct)">{{ fmtPct(d.weightedLtvPct) }}</span>
                 <span v-if="d.borrowHeadroomUsd != null && d.borrowHeadroomUsd > 0" class="db-sub hint">
-                    ~{{ fmtUsd(d.borrowHeadroomUsd) }} more borrowable safely
+                    ~{{ fmtUsd(d.borrowHeadroomUsd) }} more borrowable to 45% LTV 
                 </span>
             </div>
             <div class="db-metric">

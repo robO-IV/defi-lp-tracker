@@ -24,7 +24,7 @@ const needle = computed(() => {
 
 <template>
     <div class="fg-gauge" :title="`Fear & Greed: ${value} (${label})`">
-        <svg viewBox="0 0 60 38" width="56" height="36">
+        <svg viewBox="0 0 60 38" width="73" height="47">
             <!-- arc track -->
             <path d="M 6 30 A 24 24 0 0 1 54 30" fill="none" stroke="var(--line)" stroke-width="4"
                 stroke-linecap="round" />

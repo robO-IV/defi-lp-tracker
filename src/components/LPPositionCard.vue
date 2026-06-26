@@ -104,11 +104,11 @@ const statusMeta = computed(() => {
 
     <!-- Price range bar: ticks at the edges, live price marker between them -->
     <div class="range" v-if="p.status !== 'closed'">
-      <span class="num edge">{{ fmtPrice(priceLower) }}<small> tick {{ p.tickLower }}</small></span>
+      <span class="num edge">{{ fmtPrice(priceLower) }}</span>
       <div class="bar" role="img" :aria-label="`Current price ${fmtPrice(priceNow)} within range`">
         <i class="marker" :class="statusMeta.cls" :style="{ left: rangePct * 100 + '%' }" />
       </div>
-      <span class="num edge right">{{ fmtPrice(priceUpper) }}<small> tick {{ p.tickUpper }}</small></span>
+      <span class="num edge right">{{ fmtPrice(priceUpper) }}</span>
     </div>
     <p v-else class="subtle closed-range num">Range: {{ fmtPrice(priceLower) }} – {{ fmtPrice(priceUpper) }} (ticks {{
       p.tickLower }} → {{ p.tickUpper }})</p>
