@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
+import PoolCoverageBar from './PoolCoverageBar.vue'
 
 const claims = useClaimsStore()
 const orphansOpen = ref(false)
@@ -116,9 +117,9 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </span>
             </div>
             <div class="metric">
-                <span class="label">Fees (unclaimed + claimed)</span>
-                <span class="value num">{{ fmtUsd(t.totalFeesUsd) }}</span>
-                <span class="note num">{{ fmtUsd(t.unclaimedUsd) }} unclaimed · {{ fmtUsd(t.claimedUsd) }}
+                <span class="label">Fees</span>
+                <span class="value num">{{ fmtUsd(t.unclaimedUsd) }} unclaimed</span>
+                <span class="note num"> {{ fmtUsd(t.totalFeesUsd) }} Total · {{ fmtUsd(t.claimedUsd) }}
                     claimed</span>
             </div>
             <div class="metric">
@@ -157,11 +158,12 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                                 fmtPct(g.totalReturnPct) }}</span>
                         </div>
                         <div>
-                            <span class="label">Fees</span> <span class="sub">
-                                {{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
+                            <span class="label">Fees</span>
+                            <span class="sub">unclaimed</span> {{ fmtUsd(g.unclaimedUsd) }}
+                            <span class="sub">{{g.unclaimedByAsset.map((a) =>
+                                `${a.amount.toLocaleString('en-US', {
                                     maximumFractionDigits: 2
-                                })} ${a.symbol}`).join(' · ')}}</span> <span class="sub">{{ fmtUsd(g.unclaimedUsd) }}
-                                unclaimed</span>
+                                })} ${a.symbol}`).join(' + ')}}</span>
                             <span class="sub">{{ fmtUsd(g.claimedUsd) }}
                                 claimed</span>
                             <span class="sub">{{ fmtUsd(g.totalFeesUsd) }} Total
@@ -177,41 +179,51 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
         </div><!-- /tier2-wrap -->
         <!-- Tier 3: by pool (collapsible) -->
         <div class="tier3">
-            <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
-                <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
-                By pool ({{ positions.totalsByPool.length }})
-            </button>
+            <template v-if="positions.totalsByPool.length">
+                <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
+                    <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
+                    By pool ({{ positions.totalsByPool.length }})
+                </button>
+                <div v-if="poolsExpanded" class="pool-list">
+                    <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
+                        <div class="pool-head">
+                            <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
+                            <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
+                            <span class="pool-count num">{{ g.positionCount }} positions</span>
+                        </div>
+                        <div class="pool-addr">
+                            <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
+                                {{ truncateAddr(g.poolAddress) }}
+                                <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
+                            </button>
+                            <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
+                                rel="noopener">↗</a>
+                        </div>
+                        <div class="pool-metrics num">
+                            <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
+                            <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
+                            <div>
+                                <span class="label">Total return</span>
+                                <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
+                                    fmtPct(g.totalReturnPct) }}</span>
+                            </div>
+                            <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
+                            <div>
+                                <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
+                                <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
+                            </div>
+                        </div>
+                        <PoolCoverageBar :chain="g.chain" :pool-address="g.poolAddress" />
+                    </div>
+                </div><!-- /tier3 -->
+            </template>
 
-            <div v-if="poolsExpanded" class="pool-list">
-                <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
-                    <div class="pool-head">
-                        <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
-                        <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
-                        <span class="pool-count num">{{ g.positionCount }} positions</span>
-                    </div>
-                    <div class="pool-addr">
-                        <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
-                            {{ truncateAddr(g.poolAddress) }}
-                            <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
-                        </button>
-                        <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
-                            rel="noopener">↗</a>
-                    </div>
-                    <div class="pool-metrics num">
-                        <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
-                        <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
-                        <div>
-                            <span class="label">Total return</span>
-                            <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
-                                fmtPct(g.totalReturnPct) }}</span>
-                        </div>
-                        <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
-                        <div>
-                            <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
-                            <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
-                        </div>
-                    </div>
-                </div>
+            <div v-else class="tier3-placeholder subtle">
+                <span class="t3p-label">By pool</span>
+                <span class="t3p-hint">
+                    When you hold more than one position in the same pool, they're grouped here with a
+                    coverage chart showing how your ranges overlap. You currently have one position per pool.
+                </span>
             </div>
         </div>
         <!-- Orphaned claims (cleanup) — only shows if any exist -->
@@ -242,6 +254,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
         </div>
     </section>
 </template>
+
 
 <style scoped>
 .summary-panel {

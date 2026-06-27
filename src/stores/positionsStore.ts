@@ -192,6 +192,7 @@ export const usePositionsStore = defineStore('positions', {
 
       return [...groups.values()]
         .map(aggregate)
+        .filter((g) => g.positionCount >= 2)
         .sort((a, b) => b.currentValueUsd - a.currentValueUsd)
     },
     defiTotals(): {
