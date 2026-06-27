@@ -104,6 +104,19 @@ export const usePositionsStore = defineStore('positions', {
         const rangeDenom = inRangeUsd + outRangeUsd
         const unclaimedUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
         const claimedUsd = ps.reduce((sum, p) => sum + claims.totalFor(p.chain, p.id), 0)
+        // unclaimed fees totaled BY ASSET symbol (handles mixed pairs in a dex group)
+        const feesByAsset = new Map<string, number>()
+        for (const p of ps) {
+          const s0 = p.pool.token0.symbol
+          const s1 = p.pool.token1.symbol
+          feesByAsset.set(s0, (feesByAsset.get(s0) ?? 0) + p.fees.uncollectedToken0)
+          feesByAsset.set(s1, (feesByAsset.get(s1) ?? 0) + p.fees.uncollectedToken1)
+        }
+        // as a sorted array for display, dropping ~zero amounts
+        const unclaimedByAsset = [...feesByAsset.entries()]
+          .filter(([, amt]) => amt > 1e-9)
+          .map(([symbol, amount]) => ({ symbol, amount }))
+          .sort((a, b) => b.amount - a.amount)
         // total return = (fees earned + capital P&L) ÷ principal, over comparable positions
         const totalReturnPct =
           pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + pnlUsd) / pnlBasePrincipal) * 100 : null
@@ -119,6 +132,7 @@ export const usePositionsStore = defineStore('positions', {
           totalReturnPct,
           unclaimedUsd,
           claimedUsd,
+          unclaimedByAsset,
           totalFeesUsd: unclaimedUsd + claimedUsd,
           inRangeUsd,
           outRangeUsd,

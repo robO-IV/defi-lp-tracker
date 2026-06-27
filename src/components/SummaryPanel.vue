@@ -157,8 +157,15 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                                 fmtPct(g.totalReturnPct) }}</span>
                         </div>
                         <div>
-                            <span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}
-                            <span class="sub">{{ fmtUsd(g.unclaimedUsd) }} uncl · {{ fmtUsd(g.claimedUsd) }} cl</span>
+                            <span class="label">Fees</span> <span class="sub">
+                                {{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
+                                    maximumFractionDigits: 2
+                                })} ${a.symbol}`).join(' · ')}}</span> <span class="sub">{{ fmtUsd(g.unclaimedUsd) }}
+                                unclaimed</span>
+                            <span class="sub">{{ fmtUsd(g.claimedUsd) }}
+                                claimed</span>
+                            <span class="sub">{{ fmtUsd(g.totalFeesUsd) }} Total
+                            </span>
                         </div>
                         <div>
                             <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
@@ -168,71 +175,71 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </div><!---->
             </div><!-- /tier2 -->
         </div><!-- /tier2-wrap -->
-            <!-- Tier 3: by pool (collapsible) -->
-            <div class="tier3">
-                <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
-                    <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
-                    By pool ({{ positions.totalsByPool.length }})
-                </button>
+        <!-- Tier 3: by pool (collapsible) -->
+        <div class="tier3">
+            <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
+                <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
+                By pool ({{ positions.totalsByPool.length }})
+            </button>
 
-                <div v-if="poolsExpanded" class="pool-list">
-                    <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
-                        <div class="pool-head">
-                            <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
-                            <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
-                            <span class="pool-count num">{{ g.positionCount }} positions</span>
+            <div v-if="poolsExpanded" class="pool-list">
+                <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
+                    <div class="pool-head">
+                        <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
+                        <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
+                        <span class="pool-count num">{{ g.positionCount }} positions</span>
+                    </div>
+                    <div class="pool-addr">
+                        <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
+                            {{ truncateAddr(g.poolAddress) }}
+                            <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
+                        </button>
+                        <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
+                            rel="noopener">↗</a>
+                    </div>
+                    <div class="pool-metrics num">
+                        <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
+                        <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
+                        <div>
+                            <span class="label">Total return</span>
+                            <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
+                                fmtPct(g.totalReturnPct) }}</span>
                         </div>
-                        <div class="pool-addr">
-                            <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
-                                {{ truncateAddr(g.poolAddress) }}
-                                <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
-                            </button>
-                            <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
-                                rel="noopener">↗</a>
-                        </div>
-                        <div class="pool-metrics num">
-                            <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
-                            <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
-                            <div>
-                                <span class="label">Total return</span>
-                                <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
-                                    fmtPct(g.totalReturnPct) }}</span>
-                            </div>
-                            <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
-                            <div>
-                                <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
-                                <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
-                            </div>
+                        <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
+                        <div>
+                            <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
+                            <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
                         </div>
                     </div>
                 </div>
             </div>
-            <!-- Orphaned claims (cleanup) — only shows if any exist -->
-            <div v-if="orphanCount > 0" class="orphans">
-                <button class="orphan-toggle" @click="orphansOpen = !orphansOpen">
-                    <span>{{ orphansOpen ? '▾' : '▸' }}</span>
-                    Orphaned claims ({{ orphanCount }})
-                    <span class="orphan-hint">— from exited positions; clean up when ready</span>
-                </button>
+        </div>
+        <!-- Orphaned claims (cleanup) — only shows if any exist -->
+        <div v-if="orphanCount > 0" class="orphans">
+            <button class="orphan-toggle" @click="orphansOpen = !orphansOpen">
+                <span>{{ orphansOpen ? '▾' : '▸' }}</span>
+                Orphaned claims ({{ orphanCount }})
+                <span class="orphan-hint">— from exited positions; clean up when ready</span>
+            </button>
 
-                <div v-if="orphansOpen" class="orphan-list">
-                    <div v-for="m in orphansByMonth" :key="m.monthLabel" class="orphan-month">
-                        <div class="orphan-month-head num">
-                            <strong>{{ m.monthLabel }}</strong>
-                            <span class="subtle">{{ fmtUsd(m.total) }} claimed</span>
-                        </div>
-                        <ul class="num">
-                            <li v-for="e in m.items" :key="e.key + e.ts">
-                                <span class="subtle">{{ fmtClaimDate(e.ts) }}</span>
-                                <span class="orphan-label">{{ e.label }}</span>
-                                <span class="orphan-amt">{{ fmtUsd(e.usd) }}</span>
-                                <button class="orphan-del" @click="removeOrphan(e.key, e.ts)"
-                                    title="Remove this claim">×</button>
-                            </li>
-                        </ul>
+            <div v-if="orphansOpen" class="orphan-list">
+                <div v-for="m in orphansByMonth" :key="m.monthLabel" class="orphan-month">
+                    <div class="orphan-month-head num">
+                        <strong>{{ m.monthLabel }}</strong>
+                        <span class="subtle">{{ fmtUsd(m.total) }} claimed</span>
                     </div>
+                    <ul class="num">
+                        <li v-for="e in m.items" :key="e.key + e.ts">
+                            <span class="subtle">{{ fmtClaimDate(e.ts) }}</span>
+                            <span class="orphan-label">{{ e.label }}</span>
+                            <span class="orphan-amt">{{ fmtUsd(e.usd) }}</span>
+                            <button class="orphan-del" @click="removeOrphan(e.key, e.ts)"
+                                title="Remove this claim">×</button>
+                        </li>
+                    </ul>
                 </div>
             </div>
+        </div>
     </section>
 </template>
 
