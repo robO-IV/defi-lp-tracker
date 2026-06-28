@@ -9,6 +9,8 @@ import { fetchPharaohPositions } from '../services/pharaohService'
 import { buildPharaohPosition } from '../services/positionCalculator'
 import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
+import { primeCurrentPrices } from '../services/priceService'
+import { type ChainKey } from '../config/contracts'
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -290,6 +292,17 @@ export const usePositionsStore = defineStore('positions', {
             this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
           }
         }
+
+        // prime current prices in one batched call per chain (collapses per-token burst)
+        const priceByChain = new Map<ChainKey, Set<string>>()
+        for (const p of built) {
+          if (!priceByChain.has(p.chain)) priceByChain.set(p.chain, new Set())
+          priceByChain.get(p.chain)!.add(p.pool.token0.address)
+          priceByChain.get(p.chain)!.add(p.pool.token1.address)
+        }
+        await Promise.all(
+          [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
+        )
 
         // 2) live pool state for active positions (dedupe per chain+pool)
         const activePools = [

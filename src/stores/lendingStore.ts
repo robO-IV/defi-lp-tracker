@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { fetchBenqiPositions, type BenqiPosition } from '../services/benqiService'
 import { getCurrentPrice } from '../services/priceService'
+import { primeCurrentPrices } from '../services/priceService'
 import { fetchAaveAccount, type AaveAccount } from '../services/aaveService'
 
 /**
@@ -50,7 +51,8 @@ export const useLendingStore = defineStore('lending', {
                 const { account: aaveAccount, errors: aaveErrors } = await fetchAaveAccount(wallet)
                 this.errors.push(...aaveErrors)
                 this.aave = aaveAccount
-
+                // prime Benqi underlying prices in one batched call
+                await primeCurrentPrices('avalanche', positions.map((p) => p.underlyingAddress))
                 // value each position in USD (current prices, Avalanche)
                 const valued = await Promise.all(
                     positions.map(async (p): Promise<BenqiPositionUsd> => {

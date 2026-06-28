@@ -26,6 +26,18 @@ try {
 } catch {
   /* corrupt cache — ignore */
 }
+// current prices get a short TTL (they change); historical stays permanent in `mem`
+const CUR_TTL_MS = 90_000
+const memCur = new Map<string, { value: number; ts: number }>()
+
+function getCachedCurrent(key: string): number | null {
+  const hit = memCur.get(key)
+  if (hit && Date.now() - hit.ts < CUR_TTL_MS) return hit.value
+  return null
+}
+function setCachedCurrent(key: string, value: number) {
+  memCur.set(key, { value, ts: Date.now() })
+}
 
 function persist(key: string, value: number) {
   mem.set(key, value)
@@ -59,12 +71,38 @@ async function cgGet<T>(path: string, params: Record<string, string>, attempt = 
   }
 }
 
+/**
+ * Fetch many tokens' current prices in ONE call per platform and populate the
+ * TTL cache. Subsequent getCurrentPrice() calls for these tokens become cache
+ * hits — collapsing a per-token burst into a single request (avoids 429s).
+ */
+export async function primeCurrentPrices(chain: ChainKey, addresses: string[]): Promise<void> {
+  const platform = CHAINS[chain].coingeckoPlatform
+  const uncached = [...new Set(addresses.map((a) => a.toLowerCase()))].filter(
+    (a) => getCachedCurrent(`cur:${platform}:${a}`) == null,
+  )
+  if (uncached.length === 0) return
+  try {
+    const data = await cgGet<Record<string, { usd?: number }>>(`/simple/token_price/${platform}`, {
+      contract_addresses: uncached.join(','),
+      vs_currencies: 'usd',
+    })
+    for (const addr of uncached) {
+      const price = data[addr]?.usd
+      if (price != null) setCachedCurrent(`cur:${platform}:${addr}`, price)
+    }
+  } catch {
+    /* on failure, per-token getCurrentPrice calls still try individually */
+  }
+}
+
 /** Current USD price for a token by contract address. Returns null if unknown to CG. */
 export async function getCurrentPrice(chain: ChainKey, tokenAddress: string): Promise<number | null> {
   const platform = CHAINS[chain].coingeckoPlatform
   const addr = tokenAddress.toLowerCase()
   const cacheKey = `cur:${platform}:${addr}`
-  if (mem.has(cacheKey)) return mem.get(cacheKey)!
+  const cached = getCachedCurrent(cacheKey)
+  if (cached != null) return cached
 
   try {
     const data = await cgGet<Record<string, { usd?: number }>>(`/simple/token_price/${platform}`, {
@@ -72,7 +110,7 @@ export async function getCurrentPrice(chain: ChainKey, tokenAddress: string): Pr
       vs_currencies: 'usd',
     })
     const price = data[addr]?.usd ?? null
-    if (price != null) persist(cacheKey, price)
+    if (price != null) setCachedCurrent(cacheKey, price)
     return price
   } catch {
     return null
