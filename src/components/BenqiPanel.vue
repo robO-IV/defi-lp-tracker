@@ -3,7 +3,9 @@ import { computed } from 'vue'
 import { useLendingStore } from '../stores/lendingStore'
 
 const lending = useLendingStore()
-
+const benqiSuppliedUsd = computed(() => lending.benqi.reduce((sum, m) => sum + (m.suppliedUsd ?? 0), 0))
+const benqiBorrowedUsd = computed(() => lending.benqi.reduce((sum, m) => sum + (m.borrowedUsd ?? 0), 0))
+const benqiNetUsd = computed(() => benqiSuppliedUsd.value - benqiBorrowedUsd.value)
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 const fmtPct = (n: number | null) => (n == null ? '—' : n.toFixed(2) + '%')
@@ -13,8 +15,8 @@ const fmtAmt = (n: number) =>
 
 // Protocol LTV = total borrowed ÷ total supplied (collateral). Your custom metric.
 const ltvPct = computed(() => {
-    const supplied = lending.totalSuppliedUsd
-    return supplied > 0 ? (lending.totalBorrowedUsd / supplied) * 100 : null
+  const supplied = benqiSuppliedUsd.value
+  return supplied > 0 ? (benqiBorrowedUsd.value / supplied) * 100 : null
 })
 
 // Green <45, yellow 45–65, red >65
@@ -51,15 +53,15 @@ const utilClass = (u: number) => (u >= 90 ? 'ltv-red' : u >= 80 ? 'ltv-yellow' :
             <div class="benqi-totals num">
                 <div>
                     <span class="label">Supplied</span>
-                    <span class="value">{{ fmtUsd(lending.totalSuppliedUsd) }}</span>
+                    <span class="value">{{ fmtUsd(benqiSuppliedUsd) }}</span>
                 </div>
                 <div>
                     <span class="label">Borrowed</span>
-                    <span class="value">{{ fmtUsd(lending.totalBorrowedUsd) }}</span>
+                    <span class="value">{{ fmtUsd(benqiBorrowedUsd) }}</span>
                 </div>
                 <div>
                     <span class="label">Net</span>
-                    <span class="value">{{ fmtUsd(lending.netUsd) }}</span>
+                    <span class="value">{{ fmtUsd(benqiNetUsd) }}</span>
                 </div>
                 <div>
                     <span class="label">LTV</span>
