@@ -7,6 +7,7 @@ import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
 import DefiBand from './DefiBand.vue'
 import FearGreedGauge from './FearGreedGauge.vue'
+import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
 
 const market = useMarketStore()
 const tab = ref<'lp' | 'lending'>('lp')
@@ -23,18 +24,23 @@ const positions = usePositionsStore()
       <li v-for="(e, i) in positions.errors" :key="i">{{ e }}</li>
     </ul>
   </div>
-<div class="market-strip" v-if="market.btcPriceUsd != null || market.fearGreed != null">
+  <div class="market-strip" v-if="market.btcPriceUsd != null || market.fearGreed != null">
     <span v-if="market.btcPriceUsd != null" class="mi">
       <svg class="btc-icon" viewBox="0 0 24 24" width="28" height="28">
         <circle cx="12" cy="12" r="12" fill="#f7931a" />
-        <path d="M15.5 10.5c.2-1.4-.86-2.16-2.32-2.66l.47-1.9-1.15-.29-.46 1.85c-.3-.08-.62-.15-.93-.22l.46-1.86-1.15-.29-.47 1.9c-.25-.06-.5-.11-.73-.18l-1.59-.4-.31 1.23s.86.2.84.21c.47.12.55.43.54.67l-.54 2.16c.03.01.07.02.12.04l-.12-.03-.75 3.02c-.06.14-.2.35-.53.27.01.02-.84-.21-.84-.21l-.57 1.32 1.5.37c.28.07.55.14.82.21l-.48 1.92 1.15.29.47-1.9c.31.09.62.16.92.24l-.47 1.89 1.15.29.48-1.92c1.96.37 3.44.22 4.06-1.56.5-1.43-.02-2.26-1.06-2.8.76-.17 1.33-.67 1.48-1.7zm-2.65 3.7c-.36 1.43-2.77.66-3.55.46l.63-2.54c.78.2 3.29.58 2.92 2.08zm.36-3.72c-.32 1.3-2.33.64-2.98.48l.57-2.3c.65.16 2.75.46 2.41 1.82z" fill="#fff" />
+        <path
+          d="M15.5 10.5c.2-1.4-.86-2.16-2.32-2.66l.47-1.9-1.15-.29-.46 1.85c-.3-.08-.62-.15-.93-.22l.46-1.86-1.15-.29-.47 1.9c-.25-.06-.5-.11-.73-.18l-1.59-.4-.31 1.23s.86.2.84.21c.47.12.55.43.54.67l-.54 2.16c.03.01.07.02.12.04l-.12-.03-.75 3.02c-.06.14-.2.35-.53.27.01.02-.84-.21-.84-.21l-.57 1.32 1.5.37c.28.07.55.14.82.21l-.48 1.92 1.15.29.47-1.9c.31.09.62.16.92.24l-.47 1.89 1.15.29.48-1.92c1.96.37 3.44.22 4.06-1.56.5-1.43-.02-2.26-1.06-2.8.76-.17 1.33-.67 1.48-1.7zm-2.65 3.7c-.36 1.43-2.77.66-3.55.46l.63-2.54c.78.2 3.29.58 2.92 2.08zm.36-3.72c-.32 1.3-2.33.64-2.98.48l.57-2.3c.65.16 2.75.46 2.41 1.82z"
+          fill="#fff" />
       </svg>
       {{ market.btcPriceUsd.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }) }}
     </span>
     <FearGreedGauge v-if="market.fearGreed != null" :value="market.fearGreed.value" :label="market.fearGreed.label" />
   </div>
 
-  <DefiBand />
+  <div class="summary-row">
+    <DefiBand />
+    <ManualHoldingsPanel />
+  </div>
 
   <div class="tab-row">
     <nav class="tabs" role="tablist">
@@ -53,6 +59,17 @@ const positions = usePositionsStore()
 </template>
 
 <style scoped>
+.summary-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.summary-row> :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
 .market-strip {
   display: flex;
   justify-content: flex-end;

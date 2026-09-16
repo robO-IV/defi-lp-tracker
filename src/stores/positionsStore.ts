@@ -11,6 +11,7 @@ import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
 import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
+import { useManualHoldingsStore } from './manualHoldingsStore'
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -210,16 +211,21 @@ export const usePositionsStore = defineStore('positions', {
       excludedSuppliedUsd: number      // collateral excluded from coverage (>90% util)
       excludedMarkets: { label: string; util: number; usd: number }[] // for display
       borrowHeadroomUsd: number | null // suggested safe additional borrow (if LTV < 30%)
+      manualCashUsd: number
+      manualDebtUsd: number
     } {
       const lending = useLendingStore()
+      const manual = useManualHoldingsStore()
       const g = this.grandTotals
 
       const lpValueUsd = g.currentValueUsd
       const unclaimedUsd = g.unclaimedUsd
       const lendingSuppliedUsd = lending.totalSuppliedUsd
-      const totalDebtUsd = lending.totalBorrowedUsd
+      const manualCashUsd = manual.totalCashUsd
+      const manualDebtUsd = manual.totalDebtUsd
+      const totalDebtUsd = lending.totalBorrowedUsd + manualDebtUsd
 
-      const grossValueUsd = lpValueUsd + lendingSuppliedUsd
+      const grossValueUsd = lpValueUsd + lendingSuppliedUsd + manualCashUsd
       const netValueUsd = grossValueUsd - totalDebtUsd
 
       // allocation: LP vs lending, by gross value
@@ -227,8 +233,10 @@ export const usePositionsStore = defineStore('positions', {
       const lpAllocationPct = allocDenom > 0 ? (lpValueUsd / allocDenom) * 100 : null
       const lendingAllocationPct = allocDenom > 0 ? (lendingSuppliedUsd / allocDenom) * 100 : null
 
-      // weighted-avg LTV across lending protocols (Benqi only for now)
-      const weightedLtvPct = lendingSuppliedUsd > 0 ? (totalDebtUsd / lendingSuppliedUsd) * 100 : null
+      // LTV uses on-chain lending PLUS manual entries explicitly flagged as leverage
+      const ltvSuppliedUsd = lendingSuppliedUsd + manual.ltvCollateralUsd
+      const ltvBorrowedUsd = lending.totalBorrowedUsd + manual.ltvDebtUsd
+      const weightedLtvPct = ltvSuppliedUsd > 0 ? (ltvBorrowedUsd / ltvSuppliedUsd) * 100 : null
 
       // coverage: exclude collateral in markets at >90% utilization (can't reliably withdraw)
       const excludedMarkets = lending.benqi
@@ -236,20 +244,20 @@ export const usePositionsStore = defineStore('positions', {
         .map((m) => ({ label: `Benqi ${m.symbol}`, util: m.utilizationPct, usd: m.suppliedUsd ?? 0 }))
       const excludedSuppliedUsd = excludedMarkets.reduce((sum, m) => sum + m.usd, 0)
       const eligibleSuppliedUsd = lendingSuppliedUsd - excludedSuppliedUsd
-      const coverageNumerator = lpValueUsd + unclaimedUsd + eligibleSuppliedUsd
+      const coverageNumerator = lpValueUsd + unclaimedUsd + eligibleSuppliedUsd + manualCashUsd
       const coverageRatio = totalDebtUsd > 0 ? coverageNumerator / totalDebtUsd : null
 
       // borrow headroom: if LTV < 30%, how much more to reach a 45% safe ceiling
       const SAFE_LTV = 0.45
       let borrowHeadroomUsd: number | null = null
-      if (lendingSuppliedUsd > 0 && weightedLtvPct != null && weightedLtvPct < 30) {
-        borrowHeadroomUsd = Math.max(0, SAFE_LTV * lendingSuppliedUsd - totalDebtUsd)
+      if (ltvSuppliedUsd > 0 && weightedLtvPct != null && weightedLtvPct < 30) {
+        borrowHeadroomUsd = Math.max(0, SAFE_LTV * ltvSuppliedUsd - ltvBorrowedUsd)
       }
 
       return {
         lpValueUsd, lendingSuppliedUsd, grossValueUsd, totalDebtUsd, netValueUsd,
         lpAllocationPct, lendingAllocationPct, weightedLtvPct, coverageRatio,
-        excludedSuppliedUsd, borrowHeadroomUsd, excludedMarkets,
+        excludedSuppliedUsd, borrowHeadroomUsd, excludedMarkets, manualCashUsd, manualDebtUsd,
       }
     },
   },

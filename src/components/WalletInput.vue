@@ -6,7 +6,10 @@ import { useWalletStore } from '../stores/walletStore'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useLendingStore } from '../stores/lendingStore'
 import { useMarketStore } from '../stores/marketStore'
+import { useManualHoldingsStore } from '../stores/manualHoldingsStore'
 
+
+const manualHoldings = useManualHoldingsStore()
 const wallet = useWalletStore()
 const positions = usePositionsStore()
 const lending = useLendingStore()
@@ -51,6 +54,7 @@ async function refresh() {
   // Option A: only move to the saved chip + clear input once a refresh actually ran.
   // (positions.refresh sets errors but still "succeeds" as a run; the wallet is saved either way.)
   market.refresh()
+  await manualHoldings.refreshPrices()
   address.value = ''
   touched.value = false
 }
@@ -73,6 +77,7 @@ onMounted(() => {
     positions.refresh()
     if (wallet.chains.includes('avalanche')) lending.refresh(wallet.address)
     market.refresh()
+    manualHoldings.refreshPrices()
   }
 })
 </script>
