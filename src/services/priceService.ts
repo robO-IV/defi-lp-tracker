@@ -15,7 +15,8 @@ import { COINGECKO_ID_FALLBACK, CHAINS, type ChainKey } from '../config/contract
  * persist them). Backoff: retries on HTTP 429 with exponential delay.
  */
 
-const CG = 'https://api.coingecko.com/api/v3'
+//const CG = 'https://api.coingecko.com/api/v3'
+const CG = '/cg-api'
 const LS_KEY = 'lp-tracker:price-cache:v1'
 
 const mem = new Map<string, number>()
@@ -52,12 +53,10 @@ function persist(key: string, value: number) {
 }
 
 async function cgGet<T>(path: string, params: Record<string, string>, attempt = 0): Promise<T> {
-  const key = import.meta.env.VITE_COINGECKO_API_KEY
   try {
     const res = await axios.get(`${CG}${path}`, {
       params,
       timeout: 15_000,
-      headers: key ? { 'x-cg-demo-api-key': key } : undefined,
     })
     return res.data as T
   } catch (e) {

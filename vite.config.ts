@@ -1,6 +1,26 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-export default defineConfig({
-  plugins: [vue()],
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const cgKey = env.VITE_COINGECKO_API_KEY
+
+  return {
+    plugins: [vue()],
+    server: {
+      proxy: {
+        '/cg-api': {
+          target: 'https://api.coingecko.com/api/v3',
+          changeOrigin: true,
+          rewrite: (path) => path.replace(/^\/cg-api/, ''),
+          configure: (proxy) => {
+            // inject the API key server-side on every forwarded request
+            proxy.on('proxyReq', (proxyReq) => {
+              if (cgKey) proxyReq.setHeader('x-cg-demo-api-key', cgKey)
+            })
+          },
+        },
+      },
+    },
+  }
 })
