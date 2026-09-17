@@ -65,13 +65,19 @@ const positionPnlPct = computed(() => {
   return (positionPnlUsd.value / p.value.principalUsd) * 100
 })
 
+const rewardsUsd = computed(() =>
+  p.value.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0),
+)
+const hasRewards = computed(() => p.value.rewards.length > 0)
+
 // Total return: (unclaimed fees + manually-logged claimed fees + capital appreciation) ÷ principal.
 const totalReturnPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
   const unclaimed = p.value.fees.totalUsd ?? 0
   const claimed = totalClaimedUsd.value
+  const rewards = rewardsUsd.value
   const pnl = positionPnlUsd.value ?? 0
-  return ((unclaimed + claimed + pnl) / p.value.principalUsd) * 100
+  return ((unclaimed + claimed + rewards + pnl) / p.value.principalUsd) * 100
 })
 
 const fmtUsd = (n: number | null) =>
@@ -160,6 +166,15 @@ const currentSplit = computed(() => {
           }} ·
           {{ p.fees.uncollectedToken1.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{ p.pool.token1.symbol
           }}
+        </dd>
+      </div>
+      <div v-if="hasRewards">
+        <dt>Rewards (unclaimed)</dt>
+        <dd>{{ fmtUsd(rewardsUsd) }}</dd>
+        <dd class="subtle">
+          {{p.rewards.map((r) => `${r.amount.toLocaleString('en-US', {
+            maximumFractionDigits: r.amount >= 100 ? 2 : 4
+          })} ${r.symbol}`).join(' · ') }}
         </dd>
       </div>
       <div>

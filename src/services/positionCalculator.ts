@@ -130,6 +130,7 @@ export function buildPosition(target: SubgraphTarget, raw: SubgraphPosition): LP
     entryValue1Usd: null,
     currentValue0Usd: null,
     currentValue1Usd: null,
+    rewards: [], // gauge rewards are fetched separately (Avalanche/Pharaoh only)
     fees: {
       collectedToken0: Number(raw.collectedFeesToken0),
       collectedToken1: Number(raw.collectedFeesToken1),
@@ -282,6 +283,7 @@ export function buildPharaohPosition(raw: PharaohRawPosition): LPPosition {
     entryValue1Usd: null,
     currentValue0Usd: null,
     currentValue1Usd: null,
+    rewards: [], // gauge rewards are fetched separately (Avalanche/Pharaoh only)
     fees: {
       // collected fees disabled (free-tier RPC can't index Collect history) — always 0 for now
       collectedToken0: 0,

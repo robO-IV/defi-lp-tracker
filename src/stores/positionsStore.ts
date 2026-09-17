@@ -12,6 +12,8 @@ import { useLendingStore } from './lendingStore'
 import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
+import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
+
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -120,9 +122,14 @@ export const usePositionsStore = defineStore('positions', {
           .filter(([, amt]) => amt > 1e-9)
           .map(([symbol, amount]) => ({ symbol, amount }))
           .sort((a, b) => b.amount - a.amount)
+        const rewardsUsd = ps.reduce(
+          (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+          0,
+        )
         // total return = (fees earned + capital P&L) ÷ principal, over comparable positions
         const totalReturnPct =
-          pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + pnlUsd) / pnlBasePrincipal) * 100 : null
+          pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + rewardsUsd + pnlUsd) / pnlBasePrincipal) * 100 : null
+
         return {
           dex: ps[0].dex,
           chain: ps[0].chain,
@@ -174,6 +181,10 @@ export const usePositionsStore = defineStore('positions', {
         const inRangeUsd = ps.filter((p) => p.status === 'in-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
         const outRangeUsd = ps.filter((p) => p.status === 'out-of-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
         const rangeDenom = inRangeUsd + outRangeUsd
+        const rewardsUsd = ps.reduce(
+          (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+          0,
+        )
         return {
           chain: first.chain,
           dex: first.dex,
@@ -185,7 +196,7 @@ export const usePositionsStore = defineStore('positions', {
           principalUsd: withPrincipal.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0),
           pnlUsd,
           totalReturnPct:
-            pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + pnlUsd) / pnlBasePrincipal) * 100 : null,
+            pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + rewardsUsd + pnlUsd) / pnlBasePrincipal) * 100 : null,
           totalFeesUsd: unclaimedUsd + claimedUsd,
           inRangeUsd,
           outRangeUsd,
@@ -279,9 +290,11 @@ export const usePositionsStore = defineStore('positions', {
       this.loading = true
       this.errors = []
       try {
+        resetGaugeCache() // clear cached gauge rewards; will be re-fetched below
         // 1) fetch positions per selected chain, merging results.
         //    Partial success: a chain that fails is flagged but doesn't sink the others.
         let built: LPPosition[] = []
+
         for (const chain of wallet.chains) {
           try {
             if (chain === 'avalanche') {
@@ -300,7 +313,6 @@ export const usePositionsStore = defineStore('positions', {
             this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
           }
         }
-
         // prime current prices in one batched call per chain (collapses per-token burst)
         const priceByChain = new Map<ChainKey, Set<string>>()
         for (const p of built) {
@@ -355,6 +367,16 @@ export const usePositionsStore = defineStore('positions', {
               prices.historical(p.chain, p.pool.token0.address, p.createdAtTimestamp, p.pool.token0.symbol),
               prices.historical(p.chain, p.pool.token1.address, p.createdAtTimestamp, p.pool.token1.symbol),
             ])
+            // gauge rewards (Avalanche/Pharaoh only; empty for ungauged pools)
+            if (p.chain === 'avalanche') {
+              const rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
+              p.rewards = await Promise.all(
+                rawRewards.map(async (r) => {
+                  const price = await prices.current(p.chain, r.token)
+                  return { ...r, usd: price != null ? r.amount * price : null }
+                }),
+              )
+            }
             if (p0Now == null || p1Now == null) {
               this.errors.push(`Missing current price for ${p.pool.token0.symbol}/${p.pool.token1.symbol} (position #${p.id}).`)
             }

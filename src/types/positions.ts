@@ -1,4 +1,9 @@
 import type { ChainKey } from '../config/contracts'
+import type { GaugeReward } from '../services/pharaohGaugeService'
+
+export interface GaugeRewardUsd extends GaugeReward {
+  usd: number | null // valued at current price; null if price unresolved
+}
 
 export type Dex = 'uniswap-v3' | 'pharaoh-cl'
 
@@ -65,6 +70,8 @@ export interface LPPosition {
 
   // ── Derived / priced fields (filled in by positionCalculator + priceService)
   /** USD value of deposits priced at entry timestamp. Null until prices resolve. */
+  /** Pending gauge emission rewards (e.g. PHAR). Empty if not gauged. */
+  rewards: GaugeRewardUsd[]
   principalUsd: number | null
   /** USD value of current liquidity at last refresh. */
   currentValueUsd: number | null
