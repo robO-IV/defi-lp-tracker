@@ -68,6 +68,10 @@ const positionPnlPct = computed(() => {
 const rewardsUsd = computed(() =>
   p.value.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0),
 )
+const emissionsYieldPct = computed(() => {
+  if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
+  return (rewardsUsd.value / p.value.principalUsd) * 100
+})
 const hasRewards = computed(() => p.value.rewards.length > 0)
 
 // Total return: (unclaimed fees + manually-logged claimed fees + capital appreciation) ÷ principal.
@@ -174,7 +178,7 @@ const currentSplit = computed(() => {
         <dd class="subtle">
           {{p.rewards.map((r) => `${r.amount.toLocaleString('en-US', {
             maximumFractionDigits: r.amount >= 100 ? 2 : 4
-          })} ${r.symbol}`).join(' · ') }}
+          })} ${r.symbol}`).join(' · ')}}
         </dd>
       </div>
       <div>
@@ -210,23 +214,29 @@ const currentSplit = computed(() => {
         <dd :class="{ pos: (p.roiPct ?? 0) > 0 }">{{ p.roiPct == null ? '—' : p.roiPct.toFixed(2) + '%' }}</dd>
         <dd class="subtle">unclaimed fees ÷ principal</dd>
       </div>
-      <div>
-        <dt>Position P&amp;L</dt>
-        <dd
-          :class="{ pos: positionPnlUsd != null && positionPnlUsd > 0, neg: positionPnlUsd != null && positionPnlUsd < 0 }">
-          {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
-        </dd>
-        <dd class="subtle">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') + positionPnlPct.toFixed(2)
-          + '%' }} vs. entry</dd>
+      <div v-if="emissionsYieldPct != null && emissionsYieldPct > 0">
+        <dt>Emissions yield</dt>
+        <dd :class="{ pos: emissionsYieldPct > 0 }">{{ emissionsYieldPct.toFixed(2) + '%' }}</dd>
+        <dd class="subtle">unclaimed rewards ÷ principal</dd>
       </div>
-      <div>
-        <dt>Total return</dt>
-        <dd
-          :class="{ pos: totalReturnPct != null && totalReturnPct > 0, neg: totalReturnPct != null && totalReturnPct < 0 }">
-          {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
-        </dd>
-        <dd class="subtle">fees + price movement</dd>
-      </div>
+        <div>
+          <dt>Position P&amp;L</dt>
+          <dd
+            :class="{ pos: positionPnlUsd != null && positionPnlUsd > 0, neg: positionPnlUsd != null && positionPnlUsd < 0 }">
+            {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
+          </dd>
+          <dd class="subtle">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
+            positionPnlPct.toFixed(2)
+            + '%' }} vs. entry</dd>
+        </div>
+        <div>
+          <dt>Total return</dt>
+          <dd
+            :class="{ pos: totalReturnPct != null && totalReturnPct > 0, neg: totalReturnPct != null && totalReturnPct < 0 }">
+            {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
+          </dd>
+          <dd class="subtle">fees + price movement</dd>
+        </div>
     </dl>
   </article>
 </template>
