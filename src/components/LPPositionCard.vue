@@ -9,7 +9,7 @@ const p = computed(() => props.position)
 
 const pairLabel = computed(() => `${p.value.pool.token0.symbol} / ${p.value.pool.token1.symbol}`)
 const dexLabel = computed(() => (p.value.dex === 'pharaoh-cl' ? 'Pharaoh CL' : 'Uniswap V3'))
-const feeLabel = computed(() => `${(p.value.pool.feeTier / 10000).toFixed(2)}%`)
+const feeLabel = computed(() => `${(p.value.pool.feeTier / 100).toFixed(2)}%`)
 
 const d0 = computed(() => p.value.pool.token0.decimals)
 const d1 = computed(() => p.value.pool.token1.decimals)
@@ -64,6 +64,8 @@ const positionPnlPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd === 0 || positionPnlUsd.value == null) return null
   return (positionPnlUsd.value / p.value.principalUsd) * 100
 })
+
+const hasFees = computed(() => (p.value.fees.totalUsd ?? 0) > 0)
 
 const rewardsUsd = computed(() =>
   p.value.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0),
@@ -209,7 +211,7 @@ const currentSplit = computed(() => {
         </div>
 
       </div>
-      <div>
+      <div v-if="hasFees">
         <dt>Fee yield</dt>
         <dd :class="{ pos: (p.roiPct ?? 0) > 0 }">{{ p.roiPct == null ? '—' : p.roiPct.toFixed(2) + '%' }}</dd>
         <dd class="subtle">unclaimed fees ÷ principal</dd>
