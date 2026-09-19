@@ -117,10 +117,10 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </span>
             </div>
             <div class="metric">
-                <span class="label">Fees</span>
-                <span class="value num">{{ fmtUsd(t.unclaimedUsd) }} unclaimed</span>
-                <span class="note num"> {{ fmtUsd(t.totalFeesUsd) }} Total · {{ fmtUsd(t.claimedUsd) }}
-                    claimed</span>
+                <span class="label">Unclaimed (fees + rewards)</span>
+                <span class="value num">{{ fmtUsd(t.unclaimedPlusRewardsUsd) }}</span>
+                <span class="note num">{{ fmtUsd(t.unclaimedUsd) }} fees · {{ fmtUsd(t.rewardsUsd) }} rewards · {{
+                    fmtUsd(t.claimedUsd) }} claimed</span>
             </div>
             <div class="metric">
                 <span class="label">In range</span>
@@ -214,14 +214,14 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                             <div v-if="(g.rewardsUsd ?? 0) > 0">
                                 <span class="label">Emissions yield</span>
                                 <span :class="{ pos: (g.emissionsYieldPct ?? 0) > 0 }">{{ fmtPct(g.emissionsYieldPct)
-                                    }}</span>
+                                }}</span>
                             </div>
                             <div>
                                 <span class="label">Unclaimed</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd) }}
                                 <span class="sub">{{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
                                     maximumFractionDigits: a.amount >= 100 ? 2 : 4
                                 })} ${a.symbol}`).join(' · ')
-                                }}</span>
+                                    }}</span>
                             </div>
                             <div>
                                 <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}

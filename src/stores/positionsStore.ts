@@ -59,6 +59,11 @@ export const usePositionsStore = defineStore('positions', {
         (sum, p) => sum + claims.totalFor(p.chain, p.id),
         0,
       )
+      const rewardsUsd = ps.reduce(
+        (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+        0,
+      )
+      const unclaimedPlusRewardsUsd = unclaimedUsd + rewardsUsd
       const totalFeesUsd = unclaimedUsd + claimedUsd
 
       // range split (by current value)
@@ -80,6 +85,8 @@ export const usePositionsStore = defineStore('positions', {
         pnlPct,
         unclaimedUsd,
         claimedUsd,
+        rewardsUsd,
+        unclaimedPlusRewardsUsd,
         totalFeesUsd,
         inRangeUsd,
         outRangeUsd,
@@ -109,6 +116,10 @@ export const usePositionsStore = defineStore('positions', {
         const rangeDenom = inRangeUsd + outRangeUsd
         const unclaimedUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
         const claimedUsd = ps.reduce((sum, p) => sum + claims.totalFor(p.chain, p.id), 0)
+        const rewardsUsd = ps.reduce(
+          (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+          0,
+        )
         // unclaimed fees totaled BY ASSET symbol (handles mixed pairs in a dex group)
         const feesByAsset = new Map<string, number>()
         for (const p of ps) {
@@ -125,10 +136,6 @@ export const usePositionsStore = defineStore('positions', {
           .filter(([, amt]) => amt > 1e-9)
           .map(([symbol, amount]) => ({ symbol, amount }))
           .sort((a, b) => b.amount - a.amount)
-        const rewardsUsd = ps.reduce(
-          (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
-          0,
-        )
         // total return = (fees earned + capital P&L) ÷ principal, over comparable positions
         const totalReturnPct =
           pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + rewardsUsd + pnlUsd) / pnlBasePrincipal) * 100 : null
@@ -145,6 +152,7 @@ export const usePositionsStore = defineStore('positions', {
           totalReturnPct,
           unclaimedUsd,
           claimedUsd,
+          rewardsUsd,
           unclaimedByAsset,
           unclaimedPlusRewardsUsd: unclaimedUsd + rewardsUsd,
           totalFeesUsd: unclaimedUsd + claimedUsd,
