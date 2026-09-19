@@ -116,6 +116,9 @@ export const usePositionsStore = defineStore('positions', {
           const s1 = p.pool.token1.symbol
           feesByAsset.set(s0, (feesByAsset.get(s0) ?? 0) + p.fees.uncollectedToken0)
           feesByAsset.set(s1, (feesByAsset.get(s1) ?? 0) + p.fees.uncollectedToken1)
+          for (const r of p.rewards) {
+            feesByAsset.set(r.symbol, (feesByAsset.get(r.symbol) ?? 0) + r.amount)
+          }
         }
         // as a sorted array for display, dropping ~zero amounts
         const unclaimedByAsset = [...feesByAsset.entries()]
@@ -143,6 +146,7 @@ export const usePositionsStore = defineStore('positions', {
           unclaimedUsd,
           claimedUsd,
           unclaimedByAsset,
+          unclaimedPlusRewardsUsd: unclaimedUsd + rewardsUsd,
           totalFeesUsd: unclaimedUsd + claimedUsd,
           inRangeUsd,
           outRangeUsd,

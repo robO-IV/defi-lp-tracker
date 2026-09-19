@@ -164,7 +164,7 @@ const currentSplit = computed(() => {
           {{ fmtUsd(currentSplit.v1) }} {{ p.pool.token1.symbol }} ({{ currentSplit.pct1.toFixed(0) }}%)
         </dd>
       </div>
-      <div>
+      <div v-if="hasFees">
         <dt>Unclaimed fees</dt>
         <dd>{{ fmtUsd(p.fees.totalUsd) }}</dd>
         <dd class="subtle">

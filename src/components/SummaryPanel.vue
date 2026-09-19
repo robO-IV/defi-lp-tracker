@@ -159,15 +159,15 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         </div>
                         <div>
                             <span class="label">Fees</span>
-                            <span class="sub">unclaimed</span> {{ fmtUsd(g.unclaimedUsd) }}
-                            <span class="sub">{{g.unclaimedByAsset.map((a) =>
-                                `${a.amount.toLocaleString('en-US', {
-                                    maximumFractionDigits: 2
-                                })} ${a.symbol}`).join(' + ')}}</span>
+                            <span class="label">Unclaimed (fees + rewards)</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd)
+                            }}
+                            <span class="sub">
+                                {{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
+                                    maximumFractionDigits: a.amount >= 100 ? 2 : 4
+                                })} ${a.symbol}`).join(' · ')}}
+                            </span>
                             <span class="sub">{{ fmtUsd(g.claimedUsd) }}
                                 claimed</span>
-                            <span class="sub">{{ fmtUsd(g.totalFeesUsd) }} Total
-                            </span>
                         </div>
                         <div>
                             <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
