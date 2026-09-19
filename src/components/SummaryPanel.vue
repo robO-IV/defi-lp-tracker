@@ -207,7 +207,22 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                                 <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
                                     fmtPct(g.totalReturnPct) }}</span>
                             </div>
-                            <div><span class="label">Fees</span> {{ fmtUsd(g.totalFeesUsd) }}</div>
+                            <div v-if="(g.feesUsd ?? 0) > 0">
+                                <span class="label">Fee yield</span>
+                                <span :class="{ pos: (g.feeYieldPct ?? 0) > 0 }">{{ fmtPct(g.feeYieldPct) }}</span>
+                            </div>
+                            <div v-if="(g.rewardsUsd ?? 0) > 0">
+                                <span class="label">Emissions yield</span>
+                                <span :class="{ pos: (g.emissionsYieldPct ?? 0) > 0 }">{{ fmtPct(g.emissionsYieldPct)
+                                    }}</span>
+                            </div>
+                            <div>
+                                <span class="label">Unclaimed</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd) }}
+                                <span class="sub">{{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
+                                    maximumFractionDigits: a.amount >= 100 ? 2 : 4
+                                })} ${a.symbol}`).join(' · ')
+                                }}</span>
+                            </div>
                             <div>
                                 <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
                                 <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>

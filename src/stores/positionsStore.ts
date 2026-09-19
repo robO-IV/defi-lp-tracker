@@ -185,6 +185,27 @@ export const usePositionsStore = defineStore('positions', {
           (sum, p) => sum + p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
           0,
         )
+        // merged unclaimed breakdown BY ASSET: fee tokens + reward tokens, by symbol
+        const byAsset = new Map<string, number>()
+        for (const p of ps) {
+          byAsset.set(p.pool.token0.symbol, (byAsset.get(p.pool.token0.symbol) ?? 0) + p.fees.uncollectedToken0)
+          byAsset.set(p.pool.token1.symbol, (byAsset.get(p.pool.token1.symbol) ?? 0) + p.fees.uncollectedToken1)
+          for (const r of p.rewards) {
+            byAsset.set(r.symbol, (byAsset.get(r.symbol) ?? 0) + r.amount)
+          }
+        }
+        const unclaimedByAsset = [...byAsset.entries()]
+          .filter(([, amt]) => amt > 1e-9)
+          .map(([symbol, amount]) => ({ symbol, amount }))
+          .sort((a, b) => b.amount - a.amount)
+
+        // combined unclaimed USD (fees + rewards) for the breakdown's total
+        const unclaimedPlusRewardsUsd = unclaimedUsd + rewardsUsd
+
+        // per-pool yields, gated for display
+        const feeYieldPct = pnlBasePrincipal > 0 ? (unclaimedUsd / pnlBasePrincipal) * 100 : null
+        const emissionsYieldPct = pnlBasePrincipal > 0 ? (rewardsUsd / pnlBasePrincipal) * 100 : null
+
         return {
           chain: first.chain,
           dex: first.dex,
@@ -198,6 +219,12 @@ export const usePositionsStore = defineStore('positions', {
           totalReturnPct:
             pnlBasePrincipal > 0 ? ((unclaimedUsd + claimedUsd + rewardsUsd + pnlUsd) / pnlBasePrincipal) * 100 : null,
           totalFeesUsd: unclaimedUsd + claimedUsd,
+          unclaimedByAsset,
+          unclaimedPlusRewardsUsd,
+          feeYieldPct,
+          emissionsYieldPct,
+          feesUsd: unclaimedUsd,
+          rewardsUsd,
           inRangeUsd,
           outRangeUsd,
           pctInRange: rangeDenom > 0 ? (inRangeUsd / rangeDenom) * 100 : null,
