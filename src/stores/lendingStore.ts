@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { fetchBenqiPositions, type BenqiPosition } from '../services/benqiService'
 import { getCurrentPrice } from '../services/priceService'
 import { primeCurrentPrices } from '../services/priceService'
-import { fetchAaveAccount, type AaveAccount } from '../services/aaveService'
+import { fetchAaveAccount, fetchAaveReserves, type AaveAccount, type AaveReserve } from '../services/aaveService'
 
 /**
  * lendingStore — Benqi (Avalanche) supplied/borrowed positions, valued in USD.
@@ -28,6 +28,7 @@ export const useLendingStore = defineStore('lending', {
         errors: [] as string[],
         lastRefresh: null as Date | null,
         aave: null as AaveAccount | null,
+        aaveReserves: [] as AaveReserve[],
     }),
     getters: {
         totalSuppliedUsd: (s) =>
@@ -49,8 +50,19 @@ export const useLendingStore = defineStore('lending', {
                 this.errors.push(...errors)
                 // Aave V3 (Avalanche) — totals in one call
                 const { account: aaveAccount, errors: aaveErrors } = await fetchAaveAccount(wallet)
+                const { reserves, errors: reserveErrors } = await fetchAaveReserves(wallet)
+                this.errors.push(...reserveErrors)
+                this.aaveReserves = reserves
                 this.errors.push(...aaveErrors)
                 this.aave = aaveAccount
+                // value each Aave reserve in USD
+                await Promise.all(
+                    this.aaveReserves.map(async (r) => {
+                        const price = await getCurrentPrice('avalanche', r.asset)
+                        r.suppliedUsd = price != null ? r.suppliedUnderlying * price : null
+                        r.borrowedUsd = price != null ? r.borrowedUnderlying * price : null
+                    }),
+                )
                 // prime Benqi underlying prices in one batched call
                 await primeCurrentPrices('avalanche', positions.map((p) => p.underlyingAddress))
                 // value each position in USD (current prices, Avalanche)
@@ -76,6 +88,7 @@ export const useLendingStore = defineStore('lending', {
         clear() {
             this.benqi = []
             this.aave = null
+            this.aaveReserves = []
             this.errors = []
             this.lastRefresh = null
         },

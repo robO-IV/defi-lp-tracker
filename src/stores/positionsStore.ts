@@ -270,6 +270,7 @@ export const usePositionsStore = defineStore('positions', {
 
       const lpValueUsd = g.currentValueUsd
       const unclaimedUsd = g.unclaimedUsd
+      const rewardsUsd = g.rewardsUsd
       const lendingSuppliedUsd = lending.totalSuppliedUsd
       const manualCashUsd = manual.totalCashUsd
       const manualDebtUsd = manual.totalDebtUsd
@@ -294,7 +295,7 @@ export const usePositionsStore = defineStore('positions', {
         .map((m) => ({ label: `Benqi ${m.symbol}`, util: m.utilizationPct, usd: m.suppliedUsd ?? 0 }))
       const excludedSuppliedUsd = excludedMarkets.reduce((sum, m) => sum + m.usd, 0)
       const eligibleSuppliedUsd = lendingSuppliedUsd - excludedSuppliedUsd
-      const coverageNumerator = lpValueUsd + unclaimedUsd + eligibleSuppliedUsd + manualCashUsd
+      const coverageNumerator = lpValueUsd + unclaimedUsd + rewardsUsd + eligibleSuppliedUsd + manualCashUsd
       const coverageRatio = totalDebtUsd > 0 ? coverageNumerator / totalDebtUsd : null
 
       // borrow headroom: if LTV < 30%, how much more to reach a 45% safe ceiling
