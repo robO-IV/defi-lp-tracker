@@ -13,7 +13,7 @@ import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
 import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
-
+import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -353,6 +353,7 @@ export const usePositionsStore = defineStore('positions', {
             this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
           }
         }
+        
         // prime current prices in one batched call per chain (collapses per-token burst)
         const priceByChain = new Map<ChainKey, Set<string>>()
         for (const p of built) {
