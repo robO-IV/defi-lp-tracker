@@ -28,6 +28,7 @@ import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 export const usePositionsStore = defineStore('positions', {
   state: () => ({
     positions: [] as LPPosition[],
+    dlmmPositions: [] as DlmmPosition[],
     loading: false,
     errors: [] as string[],
     lastRefresh: null as Date | null,
@@ -37,6 +38,8 @@ export const usePositionsStore = defineStore('positions', {
     closed: (s) => s.positions.filter((p) => p.status === 'closed'),
     totalValueUsd: (s) => s.positions.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
     totalFeesUsd: (s) => s.positions.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0),
+    dlmmTotalValueUsd: (s): number =>
+      s.dlmmPositions.reduce((sum, p) => sum + (p.valueUsd ?? 0), 0),
     grandTotals: (s) => {
       const claims = useClaimsStore()
       const ps = s.positions
@@ -44,8 +47,10 @@ export const usePositionsStore = defineStore('positions', {
       // positions WITH a known principal (others excluded from principal-based sums)
       const withPrincipal = ps.filter((p) => p.principalUsd != null)
       const principalUsd = withPrincipal.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+      const currentValueUsd =
+        ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0) +
+        s.dlmmPositions.reduce((sum, p) => sum + (p.valueUsd ?? 0), 0)
 
-      const currentValueUsd = ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
       // P&L only over positions where we can compare (have both principal and current value)
       const comparable = ps.filter((p) => p.principalUsd != null && p.currentValueUsd != null)
       const pnlBaseValue = comparable.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
@@ -353,7 +358,7 @@ export const usePositionsStore = defineStore('positions', {
             this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
           }
         }
-        
+
         // prime current prices in one batched call per chain (collapses per-token burst)
         const priceByChain = new Map<ChainKey, Set<string>>()
         for (const p of built) {
@@ -364,6 +369,15 @@ export const usePositionsStore = defineStore('positions', {
         await Promise.all(
           [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
         )
+
+        // DLMM positions (Avalanche bin-based LP) — independent discovery
+        if (wallet.chains.includes('avalanche')) {
+          const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
+          this.dlmmPositions = dlmm
+          this.errors.push(...dlmmErrors)
+        } else {
+          this.dlmmPositions = []
+        }
 
         // 2) live pool state for active positions (dedupe per chain+pool)
         const activePools = [

@@ -4,6 +4,7 @@ import { usePositionsStore } from '../stores/positionsStore'
 import { useWalletStore } from '../stores/walletStore'
 import SummaryPanel from './SummaryPanel.vue'
 import { ref, computed } from 'vue'  // ensure ref + computed imported
+import DlmmPositionCard from './DLMMPositionCard.vue'
 
 type SortKey = 'value' | 'fees'
 const sortKey = ref<SortKey>('value')
@@ -96,6 +97,7 @@ const fmtUsd = (n: number) =>
     </div>
 
     <LPPositionCard v-for="p in visiblePositions" :key="`${p.chain}:${p.id}`" :position="p" />
+    <DlmmPositionCard v-for="d in positions.dlmmPositions" :key="d.pool" :position="d" />
   </template>
 </template>
 
