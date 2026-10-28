@@ -51,6 +51,8 @@ const truncate = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`
                 <strong>{{ p.symbolX }} / {{ p.symbolY }}</strong>
                 <span class="dex-tag">Pharaoh DLMM</span>
                 <span class="bins-tag num">{{ p.binCount }} bins · {{ (p.binStep / 100).toFixed(2) }}% step</span>
+                <span>Pool</span>
+                <span class="subtle">{{ truncate(p.pool) }}</span>
             </div>
             <span class="status" :class="p.inRange ? 'ok' : 'warn'">
                 <span class="dot"></span>{{ p.inRange ? 'In range' : 'Out of range' }}
@@ -84,11 +86,6 @@ const truncate = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`
                 <dt>Tokens</dt>
                 <dd class="subtle">{{ fmtAmt(p.amountX) }} {{ p.symbolX }}</dd>
                 <dd class="subtle">{{ fmtAmt(p.amountY) }} {{ p.symbolY }}</dd>
-            </div>
-            <div>
-                <dt>Pool</dt>
-                <dd class="subtle">{{ truncate(p.pool) }}</dd>
-                <dd class="subtle">bin step {{ p.binStep }}</dd>
             </div>
         </dl>
     </article>

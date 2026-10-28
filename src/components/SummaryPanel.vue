@@ -94,9 +94,9 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
         <div class="tier1">
             <div class="metric">
                 <span class="label">Active Positions</span>
-                <span class="value num">{{ t.positionCount }}</span>
-                <span v-if="t.principalCount < t.positionCount" class="note num">
-                    {{ t.principalCount }} with principal
+                <span class="value num">{{ positions.totalActiveCount }}</span>
+                <span v-if="positions.dlmmPositions.length" class="note num">
+                    {{ positions.positions.length }} CL · {{ positions.dlmmPositions.length }} DLMM
                 </span>
             </div>
             <div class="metric big">
@@ -134,7 +134,17 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <span>{{ dexTierOpen ? '▾' : '▸' }}</span>
                 By dex ({{ positions.totalsByDex.length }})
             </button>
+
             <div v-if="dexTierOpen" class="tier2">
+                <div v-if="positions.dlmmPositions.length" class="lp-split num">
+                    <span class="label">LP value</span>
+                    {{ fmtUsd(positions.lpSplit.total) }}
+                    <span class="sub">
+                        CL {{ fmtUsd(positions.lpSplit.clUsd) }} ({{ positions.lpSplit.clPct?.toFixed(0) }}%) ·
+                        DLMM {{ fmtUsd(positions.lpSplit.dlmmUsd) }} ({{ positions.lpSplit.dlmmPct?.toFixed(0)
+                        }}%)
+                    </span>
+                </div>
                 <div v-for="g in positions.totalsByDex" :key="g.dex + g.chain" class="dex-group">
                     <div class="dex-head">
                         <strong>{{ dexLabel(g.dex) }}</strong>
@@ -146,6 +156,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                             <span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}
                             <span class="sub">{{ fmtPct(g.allocationPct) }} of portfolio</span>
                         </div>
+
                         <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
                         <div>
                             <span class="label">P&amp;L</span>
@@ -159,7 +170,8 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         </div>
                         <div>
                             <span class="label">Fees</span>
-                            <span class="label">Unclaimed (fees + rewards)</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd)
+                            <span class="label">Unclaimed (fees + rewards)</span> {{
+                                fmtUsd(g.unclaimedPlusRewardsUsd)
                             }}
                             <span class="sub">
                                 {{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
@@ -194,7 +206,8 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         <div class="pool-addr">
                             <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
                                 {{ truncateAddr(g.poolAddress) }}
-                                <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy' }}</span>
+                                <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy'
+                                    }}</span>
                             </button>
                             <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
                                 rel="noopener">↗</a>
@@ -213,19 +226,22 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                             </div>
                             <div v-if="(g.rewardsUsd ?? 0) > 0">
                                 <span class="label">Emissions yield</span>
-                                <span :class="{ pos: (g.emissionsYieldPct ?? 0) > 0 }">{{ fmtPct(g.emissionsYieldPct)
-                                }}</span>
-                            </div>
-                            <div>
-                                <span class="label">Unclaimed</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd) }}
-                                <span class="sub">{{g.unclaimedByAsset.map((a) => `${a.amount.toLocaleString('en-US', {
-                                    maximumFractionDigits: a.amount >= 100 ? 2 : 4
-                                })} ${a.symbol}`).join(' · ')
+                                <span :class="{ pos: (g.emissionsYieldPct ?? 0) > 0 }">{{
+                                    fmtPct(g.emissionsYieldPct)
                                     }}</span>
                             </div>
                             <div>
+                                <span class="label">Unclaimed</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd) }}
+                                <span class="sub">{{g.unclaimedByAsset.map((a) =>
+                                    `${a.amount.toLocaleString('en-US', {
+                                        maximumFractionDigits: a.amount >= 100 ? 2 : 4
+                                    })} ${a.symbol}`).join(' · ')
+                                }}</span>
+                            </div>
+                            <div>
                                 <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
-                                <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }} out</span>
+                                <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }}
+                                    out</span>
                             </div>
                         </div>
                         <PoolCoverageBar :chain="g.chain" :pool-address="g.poolAddress" />
@@ -272,6 +288,35 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 
 
 <style scoped>
+/*.lp-split {
+  flex: 0 0 100%;        /* take the whole row */
+/*  width: 100%;
+  margin: 4px 0 12px;
+}*/
+
+.lp-split {
+  flex-basis: 100%;
+  width: 100%;
+  margin: 0;              /* was 4px 0 12px — close the gap to the card */
+  padding: 0 0 0 20px;    /* match the card's inner left padding */
+  font-size: 13px;
+}
+
+.lp-split .label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-right: 6px;
+}
+
+.lp-split .sub {
+    display: block;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+}
+
 .summary-panel {
     padding: 18px 20px;
     margin-bottom: 16px;

@@ -35,6 +35,19 @@ export const usePositionsStore = defineStore('positions', {
   }),
   getters: {
     active: (s) => s.positions.filter((p) => p.status !== 'closed'),
+    totalActiveCount: (s): number => s.positions.length + s.dlmmPositions.length,
+    clValueUsd: (s): number =>
+      s.positions.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
+    lpSplit(): { clUsd: number; dlmmUsd: number; total: number; clPct: number | null; dlmmPct: number | null } {
+      const clUsd = this.clValueUsd
+      const dlmmUsd = this.dlmmTotalValueUsd
+      const total = clUsd + dlmmUsd
+      return {
+        clUsd, dlmmUsd, total,
+        clPct: total > 0 ? (clUsd / total) * 100 : null,
+        dlmmPct: total > 0 ? (dlmmUsd / total) * 100 : null,
+      }
+    },
     closed: (s) => s.positions.filter((p) => p.status === 'closed'),
     totalValueUsd: (s) => s.positions.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0),
     totalFeesUsd: (s) => s.positions.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0),
@@ -370,14 +383,14 @@ export const usePositionsStore = defineStore('positions', {
           [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
         )
 
-        // DLMM positions (Avalanche bin-based LP) — independent discovery
-        if (wallet.chains.includes('avalanche')) {
-          const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
-          this.dlmmPositions = dlmm
-          this.errors.push(...dlmmErrors)
-        } else {
-          this.dlmmPositions = []
-        }
+        // // DLMM positions (Avalanche bin-based LP) — independent discovery
+        // if (wallet.chains.includes('avalanche')) {
+        //   const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
+        //   this.dlmmPositions = dlmm
+        //   this.errors.push(...dlmmErrors)
+        // } else {
+        //   this.dlmmPositions = []
+        // }
 
         // 2) live pool state for active positions (dedupe per chain+pool)
         const activePools = [
@@ -425,18 +438,21 @@ export const usePositionsStore = defineStore('positions', {
             // gauge rewards (Avalanche/Pharaoh only; empty for ungauged pools)
             if (p.chain === 'avalanche') {
               const rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
+              console.log('GAUGE RAW', p.id, p.pool.address, rawRewards)
               p.rewards = await Promise.all(
                 rawRewards.map(async (r) => {
                   const price = await prices.current(p.chain, r.token)
                   return { ...r, usd: price != null ? r.amount * price : null }
                 }),
               )
+              console.log('GAUGE ATTACHED', p.id, p.rewards)
             }
             if (p0Now == null || p1Now == null) {
               this.errors.push(`Missing current price for ${p.pool.token0.symbol}/${p.pool.token1.symbol} (position #${p.id}).`)
             }
-
-            return enrichPosition(p, live, lowerFG, upperFG, p0Now, p1Now, p0Entry, p1Entry)
+            const result = enrichPosition(p, live, lowerFG, upperFG, p0Now, p1Now, p0Entry, p1Entry)
+            console.log('AFTER ENRICH', p.id, result.rewards)     
+            return result
           }),
         )
 

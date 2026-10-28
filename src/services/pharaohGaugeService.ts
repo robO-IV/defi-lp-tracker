@@ -79,11 +79,12 @@ export async function fetchGaugeRewards(
             gaugeAddr = (await voter.gaugeForPool(poolAddress)) as string
             gaugeCache.set(poolKey, gaugeAddr)
         }
-        if (!gaugeAddr || /^0x0+$/.test(gaugeAddr)) return [] // pool not gauged
+        if (!gaugeAddr || /^0x0+$/.test(gaugeAddr)) return []
+        console.log('GAUGE', poolAddress.slice(0, 8), '→', gaugeAddr)  // ←
 
-        // 2) reward tokens for this gauge
         const gauge = new Contract(gaugeAddr, GAUGE_ABI, provider)
         const rewardTokens = (await gauge.getRewardTokens()) as string[]
+        console.log('REWARD TOKENS', gaugeAddr.slice(0, 8), rewardTokens)  // ←
         if (!rewardTokens?.length) return []
 
         // 3) earned per token; keep nonzero
@@ -91,17 +92,20 @@ export async function fetchGaugeRewards(
             rewardTokens.map(async (token): Promise<GaugeReward | null> => {
                 try {
                     const raw = (await gauge.earned(token, tokenId)) as bigint
+                    console.log('EARNED', poolAddress.slice(0, 8), token.slice(0, 8), tokenId, raw.toString())  // ←
                     if (raw === 0n) return null
                     const meta = await tokenMeta(provider, token)
                     return { token: token.toLowerCase(), symbol: meta.symbol, amount: Number(raw) / 10 ** meta.decimals }
-                } catch {
+                } catch (e) {
+                    console.warn('EARNED FAIL', token.slice(0, 8), tokenId, (e as Error).message)  // ←
                     return null
                 }
             }),
         )
         return results.filter((r): r is GaugeReward => r !== null)
-    } catch {
-        return [] // any failure → no rewards, don't break the position
+    } catch (e) {
+        console.warn('GAUGE FAIL', poolAddress.slice(0, 8), tokenId, (e as Error).message)  // ←
+        return []
     }
 }
 
