@@ -331,10 +331,22 @@ export const usePositionsStore = defineStore('positions', {
     },
   },
 
+// ─────────────────────────────────────────────────────────────────────────
+// REPLACE the entire `async refresh() { ... }` action in positionsStore.ts
+// with this version. The getters above it are UNCHANGED.
+//
+// Requires at top of positionsStore.ts:
+//   import { useLendingStore } from './lendingStore'   // (already imported)
+//   // ChainKey already imported
+// The lending trigger moves OUT of WalletInput.vue and INTO here, so the whole
+// refresh — LP + lending — is one gated pass driven by wallet selection.
+// ─────────────────────────────────────────────────────────────────────────
+
   actions: {
     async refresh() {
       const wallet = useWalletStore()
       const prices = usePriceStore()
+      const lending = useLendingStore()
 
       if (!wallet.isValid) {
         this.errors = ['Enter a valid 0x wallet address.']
@@ -344,35 +356,52 @@ export const usePositionsStore = defineStore('positions', {
         this.errors = ['Select at least one chain.']
         return
       }
+      if (!wallet.hasAnyProtocol) {
+        this.errors = ['Select at least one protocol (dex or lending) to refresh.']
+        return
+      }
 
       this.loading = true
       this.errors = []
+      lending.resetErrors()
       try {
-        resetGaugeCache() // clear cached gauge rewards; will be re-fetched below
-        // 1) fetch positions per selected chain, merging results.
-        //    Partial success: a chain that fails is flagged but doesn't sink the others.
+        resetGaugeCache() // clear cached gauge rewards; re-fetched below
+
+        // ── 1) LP positions per selected chain:dex ──────────────────────────
         let built: LPPosition[] = []
 
         for (const chain of wallet.chains) {
           try {
             if (chain === 'avalanche') {
-              const { positions: rawPharaoh, errors: pErrors } = await fetchPharaohPositions(wallet.address)
-              this.errors.push(...pErrors)
-              console.info(`[refresh] (avalanche) Pharaoh chain-read returned ${rawPharaoh.length} position(s)`, rawPharaoh)
-              built.push(...rawPharaoh.map((r) => buildPharaohPosition(r)))
+              // Pharaoh CL — only if avalanche:pharaoh is checked
+              if (wallet.wants('avalanche', 'pharaoh')) {
+                const { positions: rawPharaoh, errors: pErrors } = await fetchPharaohPositions(wallet.address)
+                this.errors.push(...pErrors)
+                console.info(`[refresh] (avalanche) Pharaoh returned ${rawPharaoh.length} position(s)`, rawPharaoh)
+                built.push(...rawPharaoh.map((r) => buildPharaohPosition(r)))
+              }
+              // Avalanche Uniswap — only if avalanche:uniswap is checked
+              if (wallet.wants('avalanche', 'uniswap')) {
+                const { positions: raws, errors } = await fetchAllPositions('avalanche', wallet.address)
+                this.errors.push(...errors)
+                console.info(`[refresh] (avalanche) Uniswap returned ${raws.length} position(s)`, raws)
+                built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
+              }
             } else {
-              const { positions: raws, errors } = await fetchAllPositions(chain, wallet.address)
-              this.errors.push(...errors)
-              console.info(`[refresh] (${chain}) subgraph returned ${raws.length} position(s)`, raws)
-              built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
+              // Non-Avalanche chains: Uniswap via subgraph — only if <chain>:uniswap checked
+              if (wallet.wants(chain, 'uniswap')) {
+                const { positions: raws, errors } = await fetchAllPositions(chain, wallet.address)
+                this.errors.push(...errors)
+                console.info(`[refresh] (${chain}) Uniswap returned ${raws.length} position(s)`, raws)
+                built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
+              }
             }
           } catch (e) {
-            // chain-level failure — flag it, keep going with other chains
             this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
           }
         }
 
-        // prime current prices in one batched call per chain (collapses per-token burst)
+        // prime current prices in one batched call per chain
         const priceByChain = new Map<ChainKey, Set<string>>()
         for (const p of built) {
           if (!priceByChain.has(p.chain)) priceByChain.set(p.chain, new Set())
@@ -383,16 +412,10 @@ export const usePositionsStore = defineStore('positions', {
           [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
         )
 
-        // // DLMM positions (Avalanche bin-based LP) — independent discovery
-        // if (wallet.chains.includes('avalanche')) {
-        //   const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
-        //   this.dlmmPositions = dlmm
-        //   this.errors.push(...dlmmErrors)
-        // } else {
-        //   this.dlmmPositions = []
-        // }
+        // NOTE: DLMM intentionally omitted — too resource-heavy; no checkbox yet.
+        // (dlmmPositions left untouched; if previously loaded it stays as-is.)
 
-        // 2) live pool state for active positions (dedupe per chain+pool)
+        // ── 2) live pool state for active positions ────────────────────────
         const activePools = [
           ...new Map(
             built
@@ -411,7 +434,7 @@ export const usePositionsStore = defineStore('positions', {
           }),
         )
 
-        // 3 + 4) per-position enrichment
+        // ── 3 + 4) per-position enrichment ─────────────────────────────────
         const enriched = await Promise.all(
           built.map(async (p) => {
             const live = liveByPool.get(`${p.chain}:${p.pool.address}`) ?? null
@@ -435,33 +458,50 @@ export const usePositionsStore = defineStore('positions', {
               prices.historical(p.chain, p.pool.token0.address, p.createdAtTimestamp, p.pool.token0.symbol),
               prices.historical(p.chain, p.pool.token1.address, p.createdAtTimestamp, p.pool.token1.symbol),
             ])
-            // gauge rewards (Avalanche/Pharaoh only; empty for ungauged pools)
-            if (p.chain === 'avalanche') {
+
+            // gauge rewards (Pharaoh on Avalanche only). Only meaningful for
+            // Pharaoh pools; ungauged pools return []. Kept per-position so a
+            // single failure degrades only that position's rewards.
+            if (p.chain === 'avalanche' && wallet.wants('avalanche', 'pharaoh')) {
               const rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
-              console.log('GAUGE RAW', p.id, p.pool.address, rawRewards)
               p.rewards = await Promise.all(
                 rawRewards.map(async (r) => {
                   const price = await prices.current(p.chain, r.token)
                   return { ...r, usd: price != null ? r.amount * price : null }
                 }),
               )
-              console.log('GAUGE ATTACHED', p.id, p.rewards)
             }
+
             if (p0Now == null || p1Now == null) {
               this.errors.push(`Missing current price for ${p.pool.token0.symbol}/${p.pool.token1.symbol} (position #${p.id}).`)
             }
-            const result = enrichPosition(p, live, lowerFG, upperFG, p0Now, p1Now, p0Entry, p1Entry)
-            console.log('AFTER ENRICH', p.id, result.rewards)     
-            return result
+
+            return enrichPosition(p, live, lowerFG, upperFG, p0Now, p1Now, p0Entry, p1Entry)
           }),
         )
 
-        // 5) commit (closed positions filtered out — liquidity burned to zero)
+        // ── 5) commit LP (closed positions filtered out) ───────────────────
         this.positions = enriched
           .filter((p) => p.status !== 'closed')
           .sort((a, b) => (b.currentValueUsd ?? 0) - (a.currentValueUsd ?? 0))
         this.lastRefresh = new Date()
-        console.info('[refresh] done', this.positions)
+        console.info('[refresh] LP done', this.positions)
+
+        // ── 6) lending — gated per chain:protocol ──────────────────────────
+        // Benqi (Avalanche only)
+        if (wallet.wants('avalanche', 'benqi')) {
+          await lending.refreshBenqi(wallet.address)
+        } else {
+          lending.clearBenqi()
+        }
+        // Aave (per selected chain). Today only Avalanche is wired; see store TODO.
+        if (wallet.wants('avalanche', 'aave')) {
+          await lending.refreshAave(wallet.address, 'avalanche')
+        } else {
+          lending.clearAave()
+        }
+        // surface lending errors alongside LP errors
+        this.errors.push(...lending.errors)
       } catch (e) {
         this.errors.push((e as Error).message ?? 'Unknown error during refresh.')
       } finally {

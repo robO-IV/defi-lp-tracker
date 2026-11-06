@@ -1,30 +1,31 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { CHAINS, type ChainKey } from '../config/contracts'
+import {
+  CHAIN_PROTOCOLS,
+  PROTOCOL_LABELS,
+  type ProtocolKey,
+} from '../config/protocols'
 import { isValidAddress } from '../services/blockchainService'
 import { useWalletStore } from '../stores/walletStore'
 import { usePositionsStore } from '../stores/positionsStore'
-import { useLendingStore } from '../stores/lendingStore'
 import { useMarketStore } from '../stores/marketStore'
 import { useManualHoldingsStore } from '../stores/manualHoldingsStore'
-
 
 const manualHoldings = useManualHoldingsStore()
 const wallet = useWalletStore()
 const positions = usePositionsStore()
-const lending = useLendingStore()
 const market = useMarketStore()
-const address = ref('')           // the editable input (starts empty)
-const selectedChains = ref<ChainKey[]>([...wallet.chains])
 
-function toggleChain(key: ChainKey) {
-  const i = selectedChains.value.indexOf(key)
-  if (i === -1) selectedChains.value.push(key)
-  else if (selectedChains.value.length > 1) selectedChains.value.splice(i, 1) // keep ≥1
-}
+// editable input — starts empty; falls back to the saved wallet for refresh
+const address = ref('')
 const touched = ref(false)
 
-// The "active" saved wallet (shown as a chip below). Empty string = none saved.
+// the effective address to refresh: typed input if present, else saved wallet
+const effectiveAddress = computed(() =>
+  address.value.trim() ? address.value.trim() : wallet.address,
+)
+
 const savedAddress = computed(() => wallet.address)
 const hasSaved = computed(() => !!wallet.address && wallet.isValid)
 
@@ -35,24 +36,41 @@ const truncated = computed(() => {
 
 const addressError = computed(() => {
   if (!touched.value || !address.value) return ''
-  return isValidAddress(address.value.trim()) ? '' : 'Not a valid 0x address — check for typos or missing characters.'
+  return isValidAddress(address.value.trim())
+    ? ''
+    : 'Not a valid 0x address — check for typos or missing characters.'
 })
 
-const canRefresh = computed(() => isValidAddress(address.value.trim()) && selectedChains.value.length > 0 && !positions.loading,)
+// ── selection (reads/writes the store directly, which persists) ──────────
+function toggleChain(key: ChainKey) {
+  wallet.toggleChain(key)
+}
+function toggleProtocol(chain: ChainKey, protocol: ProtocolKey) {
+  wallet.toggleProtocol(chain, protocol)
+}
+const chainSelected = (key: ChainKey) => wallet.chains.includes(key)
+const protocolSelected = (chain: ChainKey, p: ProtocolKey) => wallet.wants(chain, p)
+
+// supported protocols for a chain, split into dexes + lending for display
+const dexesFor = (chain: ChainKey) => CHAIN_PROTOCOLS[chain].dexes
+const lendingFor = (chain: ChainKey) => CHAIN_PROTOCOLS[chain].lending
+
+// refresh enabled: valid address + ≥1 chain + ≥1 protocol (dex OR lending) + not loading
+const canRefresh = computed(
+  () =>
+    isValidAddress(effectiveAddress.value) &&
+    wallet.hasChains &&
+    wallet.hasAnyProtocol &&
+    !positions.loading,
+)
 
 async function refresh() {
   touched.value = true
   if (!canRefresh.value) return
-  wallet.setWallet(address.value, selectedChains.value) // persists to localStorage
+  // commit the (possibly new) address; chains + protocols are already persisted
+  wallet.setAddress(effectiveAddress.value)
+  // positions.refresh() now drives BOTH LP and lending, gated by selection
   await positions.refresh()
-  // Benqi lending is Avalanche-only — refresh it when Avalanche is selected
-  if (selectedChains.value.includes('avalanche')) {
-    await lending.refresh(address.value)
-  } else {
-    lending.clear()
-  }
-  // Option A: only move to the saved chip + clear input once a refresh actually ran.
-  // (positions.refresh sets errors but still "succeeds" as a run; the wallet is saved either way.)
   market.refresh()
   await manualHoldings.refreshPrices()
   address.value = ''
@@ -65,18 +83,14 @@ function clearWallet() {
   positions.positions = []
   positions.errors = []
   positions.lastRefresh = null
-  lending.clear()
   address.value = ''
   touched.value = false
 }
 
-// Auto-refresh on page load if a valid wallet was restored from storage.
+// Do NOT auto-refresh on load — blank until the user clicks (clear snapshot).
+// Price hydration for manual holdings is cheap and left active.
 onMounted(() => {
   if (hasSaved.value) {
-    selectedChains.value = [...wallet.chains]
-    positions.refresh()
-    if (wallet.chains.includes('avalanche')) lending.refresh(wallet.address)
-    market.refresh()
     manualHoldings.refreshPrices()
   }
 })
@@ -84,14 +98,28 @@ onMounted(() => {
 
 <template>
   <div class="panel wallet">
+    <!-- chain picker -->
     <div class="chain-picker">
       <label v-for="(c, key) in CHAINS" :key="key" class="chain-opt">
-        <input type="checkbox" :checked="selectedChains.includes(key as any)" @change="toggleChain(key as any)" />
+        <input
+          type="checkbox"
+          :checked="chainSelected(key as ChainKey)"
+          @change="toggleChain(key as ChainKey)"
+        />
         {{ c.label }}
       </label>
     </div>
-    <input v-model="address" class="num addr" type="text" spellcheck="false" placeholder="0x… wallet address"
-      aria-label="Wallet address" @blur="touched = true" @keydown.enter="refresh" />
+
+    <input
+      v-model="address"
+      class="num addr"
+      type="text"
+      spellcheck="false"
+      :placeholder="hasSaved ? `saved: ${truncated} — type to change` : '0x… wallet address'"
+      aria-label="Wallet address"
+      @blur="touched = true"
+      @keydown.enter="refresh"
+    />
     <button class="primary" :disabled="!canRefresh" @click="refresh">
       {{ positions.loading ? 'Refreshing…' : 'Refresh positions' }}
     </button>
@@ -99,13 +127,51 @@ onMounted(() => {
 
   <p v-if="addressError" class="error">{{ addressError }}</p>
 
-  <!-- Saved/active wallet chip -->
+  <!-- protocol pickers: surface per selected chain -->
+  <div v-if="wallet.hasChains" class="protocol-scope">
+    <div v-for="chain in wallet.chains" :key="chain" class="scope-chain">
+      <span class="scope-chain-name">{{ CHAINS[chain]?.label ?? chain }}</span>
+      <div class="scope-groups">
+        <div class="scope-group">
+          <span class="scope-label">DEX</span>
+          <label v-for="d in dexesFor(chain)" :key="d" class="scope-opt">
+            <input
+              type="checkbox"
+              :checked="protocolSelected(chain, d)"
+              @change="toggleProtocol(chain, d)"
+            />
+            {{ PROTOCOL_LABELS[d] }}
+          </label>
+        </div>
+        <div v-if="lendingFor(chain).length" class="scope-group">
+          <span class="scope-label">Lending</span>
+          <label v-for="l in lendingFor(chain)" :key="l" class="scope-opt">
+            <input
+              type="checkbox"
+              :checked="protocolSelected(chain, l)"
+              @change="toggleProtocol(chain, l)"
+            />
+            {{ PROTOCOL_LABELS[l] }}
+          </label>
+        </div>
+      </div>
+    </div>
+    <p v-if="!wallet.hasAnyProtocol" class="scope-hint">
+      Select at least one protocol to enable refresh.
+    </p>
+  </div>
+
+  <!-- saved/active wallet chip -->
   <div v-if="hasSaved" class="saved-wallet">
     <span class="subtle">Active wallet</span>
     <span class="chip num">
       {{ truncated }}
-      <button class="chip-x" @click="clearWallet" title="Clear wallet and positions"
-        aria-label="Clear wallet">×</button>
+      <button
+        class="chip-x"
+        @click="clearWallet"
+        title="Clear wallet and positions"
+        aria-label="Clear wallet"
+      >×</button>
     </span>
     <span v-if="positions.lastRefresh" class="subtle stamp num">
       refreshed {{ positions.lastRefresh.toLocaleString() }}
@@ -120,7 +186,6 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
 }
-
 .chain-opt {
   display: inline-flex;
   align-items: center;
@@ -129,27 +194,79 @@ onMounted(() => {
   cursor: pointer;
   color: var(--text);
 }
-
 .chain-opt input {
   cursor: pointer;
 }
-
 .wallet {
   display: flex;
   gap: 10px;
   padding: 14px;
   flex-wrap: wrap;
 }
-
 .addr {
   flex: 1;
   min-width: 280px;
 }
-
 .error {
   color: var(--red);
   font-size: 13px;
   margin: 8px 2px 0;
+}
+
+/* protocol scope selector */
+.protocol-scope {
+  margin: 10px 2px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.scope-chain {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.scope-chain-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gold);
+  min-width: 80px;
+}
+.scope-groups {
+  display: flex;
+  gap: 22px;
+  flex-wrap: wrap;
+}
+.scope-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.scope-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.scope-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--text);
+}
+.scope-opt input {
+  cursor: pointer;
+}
+.scope-hint {
+  font-size: 12px;
+  color: var(--amber);
+  margin: 2px 2px 0;
 }
 
 .saved-wallet {
@@ -159,7 +276,6 @@ onMounted(() => {
   margin: 10px 2px 0;
   flex-wrap: wrap;
 }
-
 .chip {
   display: inline-flex;
   align-items: center;
@@ -170,7 +286,6 @@ onMounted(() => {
   background: var(--panel-2);
   font-size: 13px;
 }
-
 .chip-x {
   border: none;
   background: none;
@@ -181,11 +296,9 @@ onMounted(() => {
   padding: 0 6px;
   border-radius: 50%;
 }
-
 .chip-x:hover {
   color: var(--red);
 }
-
 .stamp {
   font-size: 12px;
 }
