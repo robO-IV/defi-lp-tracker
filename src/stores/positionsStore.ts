@@ -331,16 +331,16 @@ export const usePositionsStore = defineStore('positions', {
     },
   },
 
-// ─────────────────────────────────────────────────────────────────────────
-// REPLACE the entire `async refresh() { ... }` action in positionsStore.ts
-// with this version. The getters above it are UNCHANGED.
-//
-// Requires at top of positionsStore.ts:
-//   import { useLendingStore } from './lendingStore'   // (already imported)
-//   // ChainKey already imported
-// The lending trigger moves OUT of WalletInput.vue and INTO here, so the whole
-// refresh — LP + lending — is one gated pass driven by wallet selection.
-// ─────────────────────────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────────────────────────────────
+  // REPLACE the entire `async refresh() { ... }` action in positionsStore.ts
+  // with this version. The getters above it are UNCHANGED.
+  //
+  // Requires at top of positionsStore.ts:
+  //   import { useLendingStore } from './lendingStore'   // (already imported)
+  //   // ChainKey already imported
+  // The lending trigger moves OUT of WalletInput.vue and INTO here, so the whole
+  // refresh — LP + lending — is one gated pass driven by wallet selection.
+  // ─────────────────────────────────────────────────────────────────────────
 
   actions: {
     async refresh() {
@@ -414,7 +414,14 @@ export const usePositionsStore = defineStore('positions', {
 
         // NOTE: DLMM intentionally omitted — too resource-heavy; no checkbox yet.
         // (dlmmPositions left untouched; if previously loaded it stays as-is.)
-
+        // TEMP: DLMM test (multicall verification) — remove or gate behind a
+        // checkbox after verifying. Fetches only on Avalanche.
+        if (wallet.chains.includes('avalanche')) {
+          const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
+          this.dlmmPositions = dlmm
+          this.errors.push(...dlmmErrors)
+          console.log('DLMM COMMITTED', dlmm.length, dlmm)
+        }
         // ── 2) live pool state for active positions ────────────────────────
         const activePools = [
           ...new Map(
