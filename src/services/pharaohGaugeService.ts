@@ -80,11 +80,9 @@ export async function fetchGaugeRewards(
             gaugeCache.set(poolKey, gaugeAddr)
         }
         if (!gaugeAddr || /^0x0+$/.test(gaugeAddr)) return []
-        console.log('GAUGE', poolAddress.slice(0, 8), '→', gaugeAddr)  // ←
 
         const gauge = new Contract(gaugeAddr, GAUGE_ABI, provider)
         const rewardTokens = (await gauge.getRewardTokens()) as string[]
-        console.log('REWARD TOKENS', gaugeAddr.slice(0, 8), rewardTokens)  // ←
         if (!rewardTokens?.length) return []
 
         // 3) earned per token; keep nonzero
@@ -92,7 +90,6 @@ export async function fetchGaugeRewards(
             rewardTokens.map(async (token): Promise<GaugeReward | null> => {
                 try {
                     const raw = (await gauge.earned(token, tokenId)) as bigint
-                    console.log('EARNED', poolAddress.slice(0, 8), token.slice(0, 8), tokenId, raw.toString())  // ←
                     if (raw === 0n) return null
                     const meta = await tokenMeta(provider, token)
                     return { token: token.toLowerCase(), symbol: meta.symbol, amount: Number(raw) / 10 ** meta.decimals }

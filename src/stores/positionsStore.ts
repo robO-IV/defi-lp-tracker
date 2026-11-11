@@ -1,19 +1,68 @@
 import { defineStore } from 'pinia'
-import type { LPPosition } from '../types/positions'
+import type { LPPosition, Dex } from '../types/positions'
 import { fetchAllPositions } from '../services/subgraphService'
 import { buildPosition, enrichPosition } from '../services/positionCalculator'
+import { buildPharaohPosition } from '../services/positionCalculator'
 import { getLivePoolState, getTickFeeGrowth, type LivePoolState, type TickFeeGrowth } from '../services/blockchainService'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
-import { buildPharaohPosition } from '../services/positionCalculator'
+import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
 import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
 import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
-import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
+
+// ─────────────────────────────────────────────────────────────────────────
+// Types for strategiesByPair (tier-3 "by pair" strategy console).
+// ─────────────────────────────────────────────────────────────────────────
+
+/** Aggregate numbers shared by a pair and each of its fee-tier variants. */
+export interface StrategyAggregate {
+  positionCount: number
+  currentValueUsd: number
+  principalUsd: number
+  pnlUsd: number
+  pnlPct: number | null
+  feesUsd: number
+  emissionsUsd: number
+  unclaimedPlusRewardsUsd: number
+  /** principal-weighted annualized APRs (null when no principal to measure) */
+  feeAprPct: number | null
+  emissionsAprPct: number | null
+  blendedAprPct: number | null
+  inRangeUsd: number
+  outRangeUsd: number
+  pctInRange: number | null
+}
+
+/** One fee-tier / pool-contract variant within a pair (the A/B comparison unit). */
+export interface PairTier extends StrategyAggregate {
+  feeTier: number
+  feeTierLabel: string
+  poolAddress: string
+  dex: Dex
+  chain: ChainKey
+  /** combined variant identity across both axes, e.g. "Pharaoh · 0.5%" */
+  variantLabel: string
+  gauged: boolean
+  /** raw positions in this variant, for click-to-expand per-NFT detail */
+  positions: LPPosition[]
+}
+
+/** A pair (e.g. p33/USDC) with ≥2 positions: blended aggregate + per-tier breakout. */
+export interface PairStrategy extends StrategyAggregate {
+  pairKey: string
+  chain: ChainKey
+  token0Symbol: string
+  token1Symbol: string
+  tierCount: number
+  /** `${feeTier}:${poolAddress}` of the highest-blended-APR variant, for UI highlight */
+  bestTierKey: string | null
+  tiers: PairTier[]
+}
 
 /**
  * Refresh pipeline (the "Refresh Positions" button — brief §Refresh Button Logic):
@@ -266,6 +315,169 @@ export const usePositionsStore = defineStore('positions', {
         .filter((g) => g.positionCount >= 2)
         .sort((a, b) => b.currentValueUsd - a.currentValueUsd)
     },
+    /**
+     * strategiesByPair — tier-3 "strategy console": group by PAIR (sorted
+     * symbols, chain-scoped), gate pairs with ≥2 positions, sub-group by fee
+     * tier / pool contract. Each pair blends into a principal-weighted aggregate
+     * (working together) AND breaks out per fee-tier for side-by-side comparison
+     * (against each other). Raw positions carried through for per-NFT detail.
+     */
+    strategiesByPair(s): PairStrategy[] {
+      const claims = useClaimsStore()
+      const nowSec = Date.now() / 1000
+      const SECS_PER_DAY = 86400
+
+      const feeTierLabel = (ft: number) => `${(ft / 10000).toFixed(ft % 10000 === 0 ? 0 : 2)}%`
+
+      // lifetime fee USD (collected+uncollected via fees.totalUsd) + recorded claimed
+      const feeUsdFor = (p: LPPosition) =>
+        (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id)
+      const emissionsUsdFor = (p: LPPosition) =>
+        p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
+      const daysHeld = (p: LPPosition) =>
+        Math.max(1 / 24, (nowSec - p.createdAtTimestamp) / SECS_PER_DAY) // floor ~1hr, avoid /0
+
+      /**
+       * Principal-weighted annualized APR over a set of positions.
+       *   apr% = ΣearnedUsd / ΣprincipalUsd × (365 / principalWeightedAvgDays) × 100
+       * Returns null when there's no principal to measure against.
+       */
+      const weightedApr = (ps: LPPosition[], earned: (p: LPPosition) => number): number | null => {
+        let sumEarned = 0
+        let sumPrincipal = 0
+        let sumPrincipalDays = 0
+        for (const p of ps) {
+          const principal = p.principalUsd ?? 0
+          if (principal <= 0) continue
+          sumEarned += earned(p)
+          sumPrincipal += principal
+          sumPrincipalDays += principal * daysHeld(p)
+        }
+        if (sumPrincipal <= 0 || sumPrincipalDays <= 0) return null
+        const weightedAvgDays = sumPrincipalDays / sumPrincipal
+        return (sumEarned / sumPrincipal) * (365 / weightedAvgDays) * 100
+      }
+
+      const aggregate = (ps: LPPosition[]) => {
+        const currentValueUsd = ps.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const principalUsd = ps.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+        const comparable = ps.filter((p) => p.principalUsd != null && p.currentValueUsd != null)
+        const cmpVal = comparable.reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const cmpPrin = comparable.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
+        const pnlUsd = cmpVal - cmpPrin
+        const pnlPct = cmpPrin > 0 ? (pnlUsd / cmpPrin) * 100 : null
+        const feesUsd = ps.reduce((sum, p) => sum + feeUsdFor(p), 0)
+        const emissionsUsd = ps.reduce((sum, p) => sum + emissionsUsdFor(p), 0)
+        const feeAprPct = weightedApr(ps, feeUsdFor)
+        const emissionsAprPct = weightedApr(ps, emissionsUsdFor)
+        const blendedAprPct =
+          feeAprPct == null && emissionsAprPct == null
+            ? null
+            : (feeAprPct ?? 0) + (emissionsAprPct ?? 0)
+        const inRangeUsd = ps.filter((p) => p.status === 'in-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const outRangeUsd = ps.filter((p) => p.status === 'out-of-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
+        const denom = inRangeUsd + outRangeUsd
+        return {
+          positionCount: ps.length,
+          currentValueUsd, principalUsd, pnlUsd, pnlPct,
+          feesUsd, emissionsUsd,
+          unclaimedPlusRewardsUsd: feesUsd + emissionsUsd,
+          feeAprPct, emissionsAprPct, blendedAprPct,
+          inRangeUsd, outRangeUsd,
+          pctInRange: denom > 0 ? (inRangeUsd / denom) * 100 : null,
+        }
+      }
+
+      // group by pair (sorted symbols, chain-scoped)
+      const pairGroups = new Map<string, LPPosition[]>()
+      for (const p of s.positions) {
+        const a = p.pool.token0.symbol
+        const b = p.pool.token1.symbol
+        const [s0, s1] = a.toLowerCase() <= b.toLowerCase() ? [a, b] : [b, a]
+        const key = `${p.chain}:${s0}/${s1}`
+        if (!pairGroups.has(key)) pairGroups.set(key, [])
+        pairGroups.get(key)!.push(p)
+      }
+
+      const out: PairStrategy[] = []
+      for (const [pairKey, ps] of pairGroups) {
+        if (ps.length < 2) continue // tier-3 is multi-position strategy only
+
+        const a = ps[0].pool.token0.symbol
+        const b = ps[0].pool.token1.symbol
+        const [sym0, sym1] = a.toLowerCase() <= b.toLowerCase() ? [a, b] : [b, a]
+
+        // sub-group into VARIANTS — a variant is one way of expressing this pair
+        // bet: a specific dex + fee tier + pool. Opportunity cost runs on both
+        // axes (Pharaoh vs Uniswap, 0.5% vs 1%), so dex is part of the identity,
+        // never redundant. Pair is the venue-agnostic lab; variants are the
+        // things we compare inside it.
+        const variantKey = (p: LPPosition) =>
+          `${p.dex}:${p.pool.feeTier}:${p.pool.address.toLowerCase()}`
+        const tierGroups = new Map<string, LPPosition[]>()
+        for (const p of ps) {
+          const tkey = variantKey(p)
+          if (!tierGroups.has(tkey)) tierGroups.set(tkey, [])
+          tierGroups.get(tkey)!.push(p)
+        }
+
+        const dexShort = (dex: Dex) => (dex === 'pharaoh-cl' ? 'Pharaoh' : dex === 'uniswap-v3' ? 'Uniswap' : dex)
+
+        const tiers: PairTier[] = [...tierGroups.entries()].map(([, tps]) => {
+          const agg = aggregate(tps)
+          const ftLabel = feeTierLabel(tps[0].pool.feeTier)
+          return {
+            feeTier: tps[0].pool.feeTier,
+            feeTierLabel: ftLabel,
+            poolAddress: tps[0].pool.address,
+            dex: tps[0].dex,
+            chain: tps[0].chain,
+            // combined variant identity: "Pharaoh · 0.5%" — both axes shown
+            variantLabel: `${dexShort(tps[0].dex)} · ${ftLabel}`,
+            gauged: agg.emissionsUsd > 0 || tps.some((p) => p.rewards.length > 0),
+            ...agg,
+            positions: [...tps].sort((x, y) => (y.currentValueUsd ?? 0) - (x.currentValueUsd ?? 0)),
+          }
+        })
+        // best variant first by blended APR (nulls last)
+        tiers.sort((x, y) => (y.blendedAprPct ?? -Infinity) - (x.blendedAprPct ?? -Infinity))
+
+        const pairAgg = aggregate(ps)
+        out.push({
+          pairKey,
+          chain: ps[0].chain,
+          token0Symbol: sym0,
+          token1Symbol: sym1,
+          tierCount: tiers.length,
+          ...pairAgg,
+          bestTierKey: tiers.length
+            ? `${tiers[0].dex}:${tiers[0].feeTier}:${tiers[0].poolAddress.toLowerCase()}`
+            : null,
+          tiers,
+        })
+      }
+
+      return out.sort((x, y) => y.currentValueUsd - x.currentValueUsd)
+    },
+    /**
+     * Position ids (chain:id) represented in a tier-3 pair strategy (pairs with
+     * ≥2 positions). LPPositions.vue hides these from the a la carte card list —
+     * they live in the pair-strategy view now, not as standalone cards.
+     */
+    pairedPositionIds(): Set<string> {
+      const ids = new Set<string>()
+      for (const strat of this.strategiesByPair) {
+        for (const tier of strat.tiers) {
+          for (const p of tier.positions) ids.add(`${p.chain}:${p.id}`)
+        }
+      }
+      return ids
+    },
+    /** Positions NOT consolidated into a pair strategy — the standalone cards. */
+    unpairedPositions(): LPPosition[] {
+      const paired = this.pairedPositionIds
+      return this.positions.filter((p) => !paired.has(`${p.chain}:${p.id}`))
+    },
     defiTotals(): {
       lpValueUsd: number
       lendingSuppliedUsd: number
@@ -330,17 +542,6 @@ export const usePositionsStore = defineStore('positions', {
       }
     },
   },
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // REPLACE the entire `async refresh() { ... }` action in positionsStore.ts
-  // with this version. The getters above it are UNCHANGED.
-  //
-  // Requires at top of positionsStore.ts:
-  //   import { useLendingStore } from './lendingStore'   // (already imported)
-  //   // ChainKey already imported
-  // The lending trigger moves OUT of WalletInput.vue and INTO here, so the whole
-  // refresh — LP + lending — is one gated pass driven by wallet selection.
-  // ─────────────────────────────────────────────────────────────────────────
 
   actions: {
     async refresh() {
@@ -412,8 +613,6 @@ export const usePositionsStore = defineStore('positions', {
           [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
         )
 
-        // NOTE: DLMM intentionally omitted — too resource-heavy; no checkbox yet.
-        // (dlmmPositions left untouched; if previously loaded it stays as-is.)
         // TEMP: DLMM test (multicall verification) — remove or gate behind a
         // checkbox after verifying. Fetches only on Avalanche.
         if (wallet.chains.includes('avalanche')) {
@@ -422,6 +621,7 @@ export const usePositionsStore = defineStore('positions', {
           this.errors.push(...dlmmErrors)
           console.log('DLMM COMMITTED', dlmm.length, dlmm)
         }
+
         // ── 2) live pool state for active positions ────────────────────────
         const activePools = [
           ...new Map(

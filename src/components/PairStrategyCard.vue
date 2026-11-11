@@ -1,0 +1,421 @@
+<script setup lang="ts">
+import { ref, computed } from 'vue'
+import type { PairStrategy, PairTier } from '../stores/positionsStore'
+import type { LPPosition } from '../types/positions'
+import LPPositionCard from './LPPositionCard.vue'
+import PairRangeBar from './PairRangeBar.vue'
+
+const props = defineProps<{ strategy: PairStrategy }>()
+const s = computed(() => props.strategy)
+
+// all positions in the pair, flattened across variants (for the range bar)
+const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
+
+// which per-NFT rows are expanded (by position id)
+const expanded = ref<Set<string>>(new Set())
+function toggle(id: string) {
+    const next = new Set(expanded.value)
+    next.has(id) ? next.delete(id) : next.add(id)
+    expanded.value = next
+}
+
+// the pair shows the variant-comparison row only when there's >1 variant to compare
+const hasComparison = computed(() => s.value.tierCount > 1)
+
+const variantKey = (t: PairTier) => `${t.dex}:${t.feeTier}:${t.poolAddress.toLowerCase()}`
+const isBest = (t: PairTier) => hasComparison.value && variantKey(t) === s.value.bestTierKey
+
+// shared scale for the variant APR bars (longest = highest blended APR in this pair)
+const maxBlended = computed(() =>
+    Math.max(0, ...s.value.tiers.map((t) => t.blendedAprPct ?? 0)),
+)
+const barPct = (n: number | null) =>
+    maxBlended.value > 0 ? Math.max(0, ((n ?? 0) / maxBlended.value) * 100) : 0
+
+// ── per-position detail (computed from LPPosition, reusing tickToPrice) ──
+const nowSec = Date.now() / 1000
+function daysHeld(p: LPPosition): number {
+    return Math.max(0, (nowSec - p.createdAtTimestamp) / 86400)
+}
+function openedDate(p: LPPosition): string {
+    return new Date(p.createdAtTimestamp * 1000).toLocaleDateString('en-US', {
+        year: 'numeric', month: 'short', day: 'numeric',
+    })
+}
+function pnlUsd(p: LPPosition): number | null {
+    if (p.principalUsd == null || p.currentValueUsd == null) return null
+    return p.currentValueUsd - p.principalUsd
+}
+function pnlPct(p: LPPosition): number | null {
+    const pl = pnlUsd(p)
+    if (pl == null || p.principalUsd == null || p.principalUsd === 0) return null
+    return (pl / p.principalUsd) * 100
+}
+
+// ── formatters ──
+const fmtUsd = (n: number | null) =>
+    n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
+const fmtPct = (n: number | null) =>
+    n == null ? '—' : (n >= 0 ? '+' : '') + n.toFixed(2) + '%'
+const fmtApr = (n: number | null) =>
+    n == null ? '—' : n.toFixed(1) + '%'
+const fmtDays = (n: number) => (n < 1 ? '<1d' : `${Math.round(n)}d`)
+
+// pair-level realized context: fees+emissions earned as % of principal (un-annualized)
+const realizedPct = computed(() => {
+    if (s.value.principalUsd <= 0) return null
+    return (s.value.unclaimedPlusRewardsUsd / s.value.principalUsd) * 100
+})
+// principal-weighted average age of the pair (for "over Nd" context)
+const avgDays = computed(() => {
+    let sumPrin = 0, sumPrinDays = 0
+    for (const t of s.value.tiers) {
+        for (const p of t.positions) {
+            const prin = p.principalUsd ?? 0
+            if (prin <= 0) continue
+            sumPrin += prin
+            sumPrinDays += prin * daysHeld(p)
+        }
+    }
+    return sumPrin > 0 ? sumPrinDays / sumPrin : null
+})
+</script>
+
+<template>
+    <div class="pair-strategy">
+        <!-- pair header -->
+        <div class="pair-head">
+            <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
+            <span class="pos-count num">{{ s.positionCount }} positions</span>
+            <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
+        </div>
+
+        <!-- pair summary metrics -->
+        <div class="pair-metrics num">
+            <div>
+                <span class="label">Value</span> {{ fmtUsd(s.currentValueUsd) }}
+                <span class="sub">principal {{ fmtUsd(s.principalUsd) }}</span>
+            </div>
+            <div>
+                <span class="label">P&amp;L</span>
+                <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
+                    }}</span>
+            </div>
+            <div>
+                <span class="label">Fee APR</span>
+                <span class="pos">{{ fmtApr(s.feeAprPct) }}</span>
+                <span class="sub">annualized</span>
+            </div>
+            <div v-if="(s.emissionsAprPct ?? 0) > 0">
+                <span class="label">Emissions APR</span>
+                <span class="pos">{{ fmtApr(s.emissionsAprPct) }}</span>
+                <span class="sub">annualized</span>
+            </div>
+            <div>
+                <span class="label">Earned (realized)</span>
+                {{ fmtPct(realizedPct) }}
+                <span class="sub">
+                    {{ fmtUsd(s.unclaimedPlusRewardsUsd) }}<template v-if="avgDays != null"> over ~{{ fmtDays(avgDays)
+                        }}</template>
+                </span>
+            </div>
+            <div>
+                <span class="label">In range</span> {{ fmtPct(s.pctInRange) }}
+                <span class="sub">{{ fmtUsd(s.inRangeUsd) }} in · {{ fmtUsd(s.outRangeUsd) }} out</span>
+            </div>
+        </div>
+
+        <!-- stacked price ranges for the whole pair, across variants, vs current price -->
+        <PairRangeBar :positions="allPositions" />
+
+        <!-- variant comparison row (only when >1 variant to compare) -->
+        <div v-if="hasComparison" class="variants">
+            <div class="variants-label subtle">Variants compared</div>
+            <div v-for="t in s.tiers" :key="variantKey(t)" class="variant" :class="{ best: isBest(t) }">
+                <div class="variant-id">
+                    <span class="variant-name">{{ t.variantLabel }}</span>
+                    <span v-if="t.gauged" class="gauged-tag">emissioned</span>
+                    <span v-if="isBest(t)" class="best-tag">▲ best</span>
+                    <span class="variant-n num">{{ t.positionCount }} pos · {{ fmtUsd(t.currentValueUsd) }}</span>
+                </div>
+                <div class="variant-bar">
+                    <div class="bar-track">
+                        <!-- fee portion then emissions portion, stacked, on a shared scale -->
+                        <div class="bar-fill fee" :style="{ width: barPct(t.feeAprPct) + '%' }"></div>
+                        <div class="bar-fill emis" :style="{ width: barPct(t.emissionsAprPct) + '%' }"></div>
+                    </div>
+                    <span class="bar-label num">{{ fmtApr(t.blendedAprPct) }} APR</span>
+                </div>
+            </div>
+            <div class="variants-legend subtle">
+                <span class="swatch fee"></span> fee
+                <span class="swatch emis"></span> emissions
+            </div>
+        </div>
+
+        <!-- per-NFT rows — the always-present breakout (click a row to expand) -->
+        <div class="nft-list">
+            <template v-for="t in s.tiers" :key="variantKey(t)">
+                <div v-for="p in t.positions" :key="p.id" class="nft">
+                    <button class="nft-row num" @click="toggle(p.id)">
+                        <span class="caret">{{ expanded.has(p.id) ? '▾' : '▸' }}</span>
+                        <span class="nft-id">#{{ p.id }}</span>
+                        <span v-if="s.tierCount > 1" class="nft-variant">{{ t.variantLabel }}</span>
+                        <span class="nft-opened">opened {{ openedDate(p) }} · {{ fmtDays(daysHeld(p)) }} ago</span>
+                        <span class="nft-value">{{ fmtUsd(p.currentValueUsd) }}</span>
+                        <span class="nft-pnl" :class="{ pos: (pnlUsd(p) ?? 0) > 0, neg: (pnlUsd(p) ?? 0) < 0 }">
+                            {{ fmtPct(pnlPct(p)) }}
+                        </span>
+                    </button>
+                    <div v-if="expanded.has(p.id)" class="nft-detail">
+                        <LPPositionCard :position="p" />
+                    </div>
+                </div>
+            </template>
+        </div>
+    </div>
+</template>
+
+<style scoped>
+.pair-strategy {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 12px;
+}
+
+.pair-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.pair-name {
+    font-size: 15px;
+}
+
+.pos-count {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.variant-count {
+    font-size: 11px;
+    color: var(--gold);
+    border: 1px solid color-mix(in srgb, var(--gold) 40%, var(--line));
+    border-radius: 99px;
+    padding: 1px 8px;
+    margin-left: auto;
+}
+
+.pair-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 16px;
+    font-size: 13px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+}
+
+.pair-metrics .label {
+    display: block;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.pair-metrics .sub {
+    display: block;
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 1px;
+}
+
+.pair-metrics .pos {
+    color: var(--green);
+}
+
+.pair-metrics .neg {
+    color: var(--red);
+}
+
+/* variant comparison */
+.variants {
+    margin: 12px 0;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+}
+
+.variants-label {
+    font-size: 11px;
+    margin-bottom: 8px;
+}
+
+.variant {
+    padding: 6px 8px;
+    border-radius: 8px;
+    margin-bottom: 4px;
+}
+
+.variant.best {
+    background: color-mix(in srgb, var(--gold) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+}
+
+.variant-id {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12.5px;
+    margin-bottom: 4px;
+}
+
+.variant-name {
+    font-weight: 600;
+}
+
+.gauged-tag {
+    font-size: 10px;
+    color: var(--gold);
+}
+
+.best-tag {
+    font-size: 10.5px;
+    color: var(--gold);
+}
+
+.variant-n {
+    font-size: 11px;
+    color: var(--muted);
+    margin-left: auto;
+}
+
+.variant-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.bar-track {
+    flex: 1;
+    height: 8px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+    display: flex;
+}
+
+.bar-fill {
+    height: 100%;
+}
+
+.bar-fill.fee {
+    background: var(--green);
+}
+
+.bar-fill.emis {
+    background: var(--gold);
+}
+
+.bar-label {
+    font-size: 11.5px;
+    min-width: 64px;
+    text-align: right;
+}
+
+.variants-legend {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    margin-top: 6px;
+}
+
+.variants-legend .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    display: inline-block;
+}
+
+.variants-legend .swatch.fee {
+    background: var(--green);
+}
+
+.variants-legend .swatch.emis {
+    background: var(--gold);
+    margin-left: 8px;
+}
+
+/* per-NFT rows */
+.nft-list {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.nft-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    padding: 6px 4px;
+    border-radius: 6px;
+    text-align: left;
+}
+
+.nft-row:hover {
+    background: var(--panel);
+}
+
+.nft-row .caret {
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.nft-id {
+    font-weight: 600;
+    min-width: 72px;
+}
+
+.nft-variant {
+    font-size: 11px;
+    color: var(--gold);
+}
+
+.nft-opened {
+    color: var(--muted);
+}
+
+.nft-value {
+    margin-left: auto;
+}
+
+.nft-pnl {
+    min-width: 72px;
+    text-align: right;
+}
+
+.nft-pnl.pos {
+    color: var(--green);
+}
+
+.nft-pnl.neg {
+    color: var(--red);
+}
+
+.nft-detail {
+    padding: 2px 0 8px;
+}
+</style>

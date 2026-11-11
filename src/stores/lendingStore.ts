@@ -63,7 +63,6 @@ export const useLendingStore = defineStore('lending', {
         )
         this.benqi = valued
         this.lastRefresh = new Date()
-        console.info('[lending] benqi valued', valued)
       } catch (e) {
         this.errors.push(`Benqi refresh failed: ${(e as Error).message}`)
       } finally {
@@ -99,7 +98,6 @@ export const useLendingStore = defineStore('lending', {
           }),
         )
         this.lastRefresh = new Date()
-        console.info('[lending] aave valued', { account: aaveAccount, reserves })
       } catch (e) {
         this.errors.push(`Aave refresh failed: ${(e as Error).message}`)
       } finally {

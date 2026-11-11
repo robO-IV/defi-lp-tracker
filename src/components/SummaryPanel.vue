@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import PoolCoverageBar from './PoolCoverageBar.vue'
+import PairStrategyCard from './PairStrategyCard.vue'
 
 const claims = useClaimsStore()
 const orphansOpen = ref(false)
@@ -102,6 +103,9 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
             <div class="metric big">
                 <span class="label">Portfolio value</span>
                 <span class="value num">{{ fmtUsd(t.currentValueUsd) }}</span>
+                <span v-if="positions.dlmmPositions.length" class="note num">
+                    incl. DLMM {{ fmtUsd(positions.dlmmTotalValueUsd) }} · value-only
+                </span>
             </div>
             <div class="metric">
                 <span class="label">Principal</span>
@@ -109,9 +113,12 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <span v-if="t.principalCount < t.positionCount" class="note num">
                     {{ t.principalCount }} of {{ t.positionCount }} positions
                 </span>
+                <span v-if="positions.dlmmPositions.length" class="note num">
+                    CL cost basis
+                </span>
             </div>
             <div class="metric">
-                <span class="label">P&amp;L</span>
+                <span class="label">P&amp;L <template v-if="positions.dlmmPositions.length">(CL)</template></span>
                 <span class="value num" :class="{ pos: t.pnlUsd > 0, neg: t.pnlUsd < 0 }">
                     {{ fmtUsd(t.pnlUsd) }} <small>{{ fmtPct(t.pnlPct) }}</small>
                 </span>
@@ -190,70 +197,25 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
             </div><!-- /tier2 -->
         </div><!-- /tier2-wrap -->
         <!-- Tier 3: by pool (collapsible) -->
+        <!-- Tier 3: by pair (strategy lab) -->
         <div class="tier3">
-            <template v-if="positions.totalsByPool.length">
+            <template v-if="positions.strategiesByPair.length">
                 <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
                     <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
-                    By pool ({{ positions.totalsByPool.length }})
+                    By pair ({{ positions.strategiesByPair.length }})
                 </button>
-                <div v-if="poolsExpanded" class="pool-list">
-                    <div v-for="g in positions.totalsByPool" :key="g.chain + g.poolAddress" class="pool-row">
-                        <div class="pool-head">
-                            <strong>{{ g.token0Symbol }} / {{ g.token1Symbol }}</strong>
-                            <span class="pool-dex">{{ dexLabel(g.dex) }} · {{ chainLabel(g.chain) }}</span>
-                            <span class="pool-count num">{{ g.positionCount }} positions</span>
-                        </div>
-                        <div class="pool-addr">
-                            <button class="addr-copy num" @click="copyAddr(g.poolAddress)" :title="g.poolAddress">
-                                {{ truncateAddr(g.poolAddress) }}
-                                <span class="copy-hint">{{ copiedAddr === g.poolAddress ? 'copied' : 'copy'
-                                    }}</span>
-                            </button>
-                            <a class="addr-link" :href="poolExplorerUrl(g.chain, g.dex, g.poolAddress)" target="_blank"
-                                rel="noopener">↗</a>
-                        </div>
-                        <div class="pool-metrics num">
-                            <div><span class="label">Value</span> {{ fmtUsd(g.currentValueUsd) }}</div>
-                            <div><span class="label">Principal</span> {{ fmtUsd(g.principalUsd) }}</div>
-                            <div>
-                                <span class="label">Total return</span>
-                                <span :class="{ pos: (g.totalReturnPct ?? 0) > 0, neg: (g.totalReturnPct ?? 0) < 0 }">{{
-                                    fmtPct(g.totalReturnPct) }}</span>
-                            </div>
-                            <div v-if="(g.feesUsd ?? 0) > 0">
-                                <span class="label">Fee yield</span>
-                                <span :class="{ pos: (g.feeYieldPct ?? 0) > 0 }">{{ fmtPct(g.feeYieldPct) }}</span>
-                            </div>
-                            <div v-if="(g.rewardsUsd ?? 0) > 0">
-                                <span class="label">Emissions yield</span>
-                                <span :class="{ pos: (g.emissionsYieldPct ?? 0) > 0 }">{{
-                                    fmtPct(g.emissionsYieldPct)
-                                    }}</span>
-                            </div>
-                            <div>
-                                <span class="label">Unclaimed</span> {{ fmtUsd(g.unclaimedPlusRewardsUsd) }}
-                                <span class="sub">{{g.unclaimedByAsset.map((a) =>
-                                    `${a.amount.toLocaleString('en-US', {
-                                        maximumFractionDigits: a.amount >= 100 ? 2 : 4
-                                    })} ${a.symbol}`).join(' · ')
-                                }}</span>
-                            </div>
-                            <div>
-                                <span class="label">In range</span> {{ fmtPct(g.pctInRange) }}
-                                <span class="sub">{{ fmtUsd(g.inRangeUsd) }} in · {{ fmtUsd(g.outRangeUsd) }}
-                                    out</span>
-                            </div>
-                        </div>
-                        <PoolCoverageBar :chain="g.chain" :pool-address="g.poolAddress" />
-                    </div>
-                </div><!-- /tier3 -->
+                <div v-if="poolsExpanded" class="pair-list">
+                    <PairStrategyCard v-for="st in positions.strategiesByPair" :key="st.pairKey" :strategy="st" />
+                </div>
             </template>
 
             <div v-else class="tier3-placeholder subtle">
-                <span class="t3p-label">By pool</span>
+                <span class="t3p-label">By pair</span>
                 <span class="t3p-hint">
-                    When you hold more than one position in the same pool, they're grouped here with a
-                    coverage chart showing how your ranges overlap. You currently have one position per pool.
+                    When you hold two or more positions in the same pair, they group here as a
+                    strategy — blended yield, per-position breakout, and (once you run the same
+                    pair at different fee tiers or on different dexes) a side-by-side variant
+                    comparison.
                 </span>
             </div>
         </div>
@@ -295,11 +257,13 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 }*/
 
 .lp-split {
-  flex-basis: 100%;
-  width: 100%;
-  margin: 0;              /* was 4px 0 12px — close the gap to the card */
-  padding: 0 0 0 20px;    /* match the card's inner left padding */
-  font-size: 13px;
+    flex-basis: 100%;
+    width: 100%;
+    margin: 0;
+    /* was 4px 0 12px — close the gap to the card */
+    padding: 0 0 0 20px;
+    /* match the card's inner left padding */
+    font-size: 13px;
 }
 
 .lp-split .label {
@@ -405,6 +369,13 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 
 .tier3-toggle span {
     color: var(--muted);
+}
+
+.pair-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 12px;
 }
 
 .pool-list {

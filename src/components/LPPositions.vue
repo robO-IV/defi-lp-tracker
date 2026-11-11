@@ -13,9 +13,9 @@ const sortDesc = ref(true)
 // which dexes are checked (empty set = show all). Built from whatever dexes are present.
 const dexFilter = ref<Set<string>>(new Set())
 
-// the distinct dexes currently loaded, for building checkboxes
+// the distinct dexes among the STANDALONE (unpaired) positions, for checkboxes
 const availableDexes = computed(() => {
-  const set = new Set(positions.positions.map((p) => p.dex))
+  const set = new Set(positions.unpairedPositions.map((p) => p.dex))
   return [...set]
 })
 
@@ -29,9 +29,11 @@ function toggleDex(dex: string) {
   dexFilter.value = s
 }
 
-// the cards to render: filtered by dex, then sorted
+// the cards to render: only positions NOT consolidated into a tier-3 pair
+// strategy (multi-position pairs live in the pair-strategy view), then filtered
+// by dex and sorted.
 const visiblePositions = computed(() => {
-  let list = positions.positions
+  let list = positions.unpairedPositions
   // dex filter — empty set means "show all"
   if (dexFilter.value.size > 0) {
     list = list.filter((p) => dexFilter.value.has(p.dex))
@@ -78,7 +80,7 @@ const fmtUsd = (n: number) =>
 
   <!-- Cards -->
   <template v-else>
-    <div v-if="positions.positions.length" class="sort-filter-bar">
+    <div v-if="visiblePositions.length" class="sort-filter-bar">
       <div class="sf-group">
         <span class="sf-label">Sort</span>
         <button :class="{ active: sortKey === 'value' }" @click="sortKey = 'value'">Value</button>
@@ -95,6 +97,11 @@ const fmtUsd = (n: number) =>
         </label>
       </div>
     </div>
+
+    <!-- standalone single-position pairs (multi-position pairs are in the strategy view) -->
+    <p v-if="!visiblePositions.length && positions.strategiesByPair.length" class="subtle all-paired">
+      All positions are grouped into pair strategies above.
+    </p>
 
     <LPPositionCard v-for="p in visiblePositions" :key="`${p.chain}:${p.id}`" :position="p" />
     <DlmmPositionCard v-for="d in positions.dlmmPositions" :key="d.pool" :position="d" />
@@ -167,6 +174,11 @@ const fmtUsd = (n: number) =>
   font-size: 12px;
   line-height: 1.45;
   color: var(--amber);
+}
+
+.all-paired {
+  margin: 4px 2px 14px;
+  font-size: 12.5px;
 }
 
 .skeleton,
