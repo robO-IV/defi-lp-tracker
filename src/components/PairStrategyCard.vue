@@ -19,6 +19,13 @@ function toggle(id: string) {
     expanded.value = next
 }
 
+// open positions, in ladder order (lower tick), for the stacked detail cards
+const openPositions = computed(() =>
+    allPositions.value
+        .filter((p) => expanded.value.has(p.id))
+        .sort((a, b) => a.tickLower - b.tickLower),
+)
+
 // the pair shows the variant-comparison row only when there's >1 variant to compare
 const hasComparison = computed(() => s.value.tierCount > 1)
 
@@ -32,24 +39,10 @@ const maxBlended = computed(() =>
 const barPct = (n: number | null) =>
     maxBlended.value > 0 ? Math.max(0, ((n ?? 0) / maxBlended.value) * 100) : 0
 
-// ── per-position detail (computed from LPPosition, reusing tickToPrice) ──
+// ── age (used by the pair-summary realized "over ~Nd" context) ──
 const nowSec = Date.now() / 1000
 function daysHeld(p: LPPosition): number {
     return Math.max(0, (nowSec - p.createdAtTimestamp) / 86400)
-}
-function openedDate(p: LPPosition): string {
-    return new Date(p.createdAtTimestamp * 1000).toLocaleDateString('en-US', {
-        year: 'numeric', month: 'short', day: 'numeric',
-    })
-}
-function pnlUsd(p: LPPosition): number | null {
-    if (p.principalUsd == null || p.currentValueUsd == null) return null
-    return p.currentValueUsd - p.principalUsd
-}
-function pnlPct(p: LPPosition): number | null {
-    const pl = pnlUsd(p)
-    if (pl == null || p.principalUsd == null || p.principalUsd === 0) return null
-    return (pl / p.principalUsd) * 100
 }
 
 // ── formatters ──
@@ -125,8 +118,8 @@ const avgDays = computed(() => {
             </div>
         </div>
 
-        <!-- stacked price ranges for the whole pair, across variants, vs current price -->
-        <PairRangeBar :positions="allPositions" />
+        <!-- interactive range ladder — click a row to open its detail below -->
+        <PairRangeBar :positions="allPositions" :open-ids="expanded" @toggle="toggle" />
 
         <!-- variant comparison row (only when >1 variant to compare) -->
         <div v-if="hasComparison" class="variants">
@@ -153,25 +146,10 @@ const avgDays = computed(() => {
             </div>
         </div>
 
-        <!-- per-NFT rows — the always-present breakout (click a row to expand) -->
-        <div class="nft-list">
-            <template v-for="t in s.tiers" :key="variantKey(t)">
-                <div v-for="p in t.positions" :key="p.id" class="nft">
-                    <button class="nft-row num" @click="toggle(p.id)">
-                        <span class="caret">{{ expanded.has(p.id) ? '▾' : '▸' }}</span>
-                        <span class="nft-id">#{{ p.id }}</span>
-                        <span v-if="s.tierCount > 1" class="nft-variant">{{ t.variantLabel }}</span>
-                        <span class="nft-opened">opened {{ openedDate(p) }} · {{ fmtDays(daysHeld(p)) }} ago</span>
-                        <span class="nft-value">{{ fmtUsd(p.currentValueUsd) }}</span>
-                        <span class="nft-pnl" :class="{ pos: (pnlUsd(p) ?? 0) > 0, neg: (pnlUsd(p) ?? 0) < 0 }">
-                            {{ fmtPct(pnlPct(p)) }}
-                        </span>
-                    </button>
-                    <div v-if="expanded.has(p.id)" class="nft-detail">
-                        <LPPositionCard :position="p" />
-                    </div>
-                </div>
-            </template>
+        <!-- open position detail cards — stacked BELOW the whole ladder, so the
+         range SVG is never interrupted and several can be compared at once -->
+        <div v-if="openPositions.length" class="open-cards">
+            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" />
         </div>
     </div>
 </template>
@@ -352,70 +330,16 @@ const avgDays = computed(() => {
 }
 
 /* per-NFT rows */
-.nft-list {
-    margin-top: 10px;
+/* stacked open position cards, below the ladder */
+.open-cards {
+    margin-top: 12px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 8px;
 }
 
-.nft-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    background: none;
-    border: none;
-    cursor: pointer;
-    color: var(--text);
-    font: inherit;
-    font-size: 12.5px;
-    padding: 6px 4px;
-    border-radius: 6px;
-    text-align: left;
-}
-
-.nft-row:hover {
-    background: var(--panel);
-}
-
-.nft-row .caret {
-    color: var(--muted);
-    font-size: 11px;
-}
-
-.nft-id {
-    font-weight: 600;
-    min-width: 72px;
-}
-
-.nft-variant {
-    font-size: 11px;
-    color: var(--gold);
-}
-
-.nft-opened {
-    color: var(--muted);
-}
-
-.nft-value {
-    margin-left: auto;
-}
-
-.nft-pnl {
-    min-width: 72px;
-    text-align: right;
-}
-
-.nft-pnl.pos {
-    color: var(--green);
-}
-
-.nft-pnl.neg {
-    color: var(--red);
-}
-
-.nft-detail {
-    padding: 2px 0 8px;
+/* gold frame on open cards, matching the ladder's open-row highlight */
+.open-cards :deep(.card) {
+    border-color: color-mix(in srgb, var(--gold) 45%, var(--line));
 }
 </style>

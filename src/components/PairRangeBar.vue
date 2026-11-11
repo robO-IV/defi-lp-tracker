@@ -2,41 +2,35 @@
 import { computed } from 'vue'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
-import { watchEffect } from 'vue'
 
 /**
- * PairRangeBar — stacked price ranges for every position in a PAIR, across all
- * variants (dex / fee tier), on ONE shared price axis with a single current-price
- * marker. Evolved from PoolCoverageBar: same tick→price→bar geometry, but takes a
- * position array (a whole pair) rather than one pool address.
+ * PairRangeBar — the interactive range ladder for a whole PAIR, across all
+ * variants (dex / fee tier), on ONE shared price axis with a single
+ * current-price marker. The SVG stays WHOLE — the current-price line runs
+ * uninterrupted through every row. Each row is clickable: clicking emits
+ * `toggle(id)` so the parent opens/closes that position's detail card BELOW the
+ * ladder (the SVG is never split). Rows whose detail is open are highlighted
+ * (gold outline + full-opacity bar), matching the expanded card's frame.
  *
- * Why one axis is valid across variants: it's the SAME pair, so the underlying
- * price is the same everywhere — all variant ranges are directly comparable, and
- * the current price is one line through all of them. Bars are colored by variant
- * so you can see which venue/tier's ranges sit where, with in/out-of-range shown
- * by opacity.
+ * Row layout, left→right: opened-date · caret · #id · [bar] · value · P&L%
  *
- * NOTE: assumes all positions share token0/token1 decimals (true for one pair).
- * If a variant quotes the inverse orientation, tick→price still maps on the first
- * position's decimals; pools of the same pair on the same chain share orientation.
+ * Why one axis is valid across variants: it's the SAME pair, so price is the
+ * same everywhere — all variant ranges are directly comparable under one marker.
  */
 
-const props = defineProps<{ positions: LPPosition[] }>()
+const props = defineProps<{
+    positions: LPPosition[]
+    openIds?: Set<string> // position ids with their detail open (for highlight)
+}>()
+const emit = defineEmits<{ (e: 'toggle', id: string): void }>()
+
+const isOpen = (id: string) => !!props.openIds?.has(id)
 
 // active positions only (zero-liquidity has no range to show)
 const live = computed(() => props.positions.filter((p) => p.liquidity > 0n))
 const show = computed(() => live.value.length >= 2)
-// TEMP diagnostic
 
-watchEffect(() => {
-    console.log('PAIRRANGEBAR', {
-        received: props.positions.length,
-        live: live.value.length,
-        liquidities: props.positions.map(p => ({ id: p.id, liq: p.liquidity, type: typeof p.liquidity })),
-        show: show.value,
-    })
-})
-// stable variant identity → color index
+// variant → color
 const variantOf = (p: LPPosition) => `${p.dex}:${p.pool.feeTier}`
 const variantList = computed(() => {
     const seen: string[] = []
@@ -47,10 +41,7 @@ const variantList = computed(() => {
     return seen
 })
 const PALETTE = ['var(--green)', 'var(--gold)', 'var(--uni, #ff007a)', 'var(--amber)', 'var(--blue, #4a9eff)']
-const colorFor = (p: LPPosition) => {
-    const i = variantList.value.indexOf(variantOf(p))
-    return PALETTE[i % PALETTE.length]
-}
+const colorFor = (p: LPPosition) => PALETTE[variantList.value.indexOf(variantOf(p)) % PALETTE.length]
 const variantLabel = (v: string) => {
     const [dex, ft] = v.split(':')
     const dexShort = dex === 'pharaoh-cl' ? 'Pharaoh' : dex === 'uniswap-v3' ? 'Uniswap' : dex
@@ -59,14 +50,13 @@ const variantLabel = (v: string) => {
     return `${dexShort} · ${ftLabel}`
 }
 
-// axis span: min lower tick → max upper tick across all positions; pad slightly
+// axis span: min lower → max upper tick, padded; include current price
 const axis = computed(() => {
     const ps = live.value
     if (ps.length < 2) return null
     const minTick = Math.min(...ps.map((p) => p.tickLower))
     const maxTick = Math.max(...ps.map((p) => p.tickUpper))
     const currentTick = ps[0].pool.currentTick
-    // include current price in the span so the marker is always visible
     const lo = Math.min(minTick, currentTick)
     const hi = Math.max(maxTick, currentTick)
     const d0 = ps[0].pool.token0.decimals
@@ -75,12 +65,16 @@ const axis = computed(() => {
     return { lo: lo - pad, hi: hi + pad, currentTick, d0, d1, span: (hi - lo) + 2 * pad || 1 }
 })
 
-// SVG layout
-const LABEL_W = 92
-const TRACK_X = LABEL_W + 8
-const WIDTH = 600
-const TRACK_W = WIDTH - TRACK_X - 8
-const ROW_H = 16
+// ── SVG layout: date | caret+id | track | value | pnl ──
+const DATE_W = 86   // left: opened date
+const ID_W = 78     // caret + #id
+const VAL_W = 150   // right: value + pnl
+const GAP = 8
+const WIDTH = 760
+const TRACK_X = DATE_W + GAP + ID_W + GAP
+const TRACK_W = WIDTH - TRACK_X - GAP - VAL_W
+const VAL_X = TRACK_X + TRACK_W + GAP
+const ROW_H = 20
 const ROW_GAP = 5
 const TOP = 8
 
@@ -90,31 +84,46 @@ const tickToX = (tick: number) => {
     return TRACK_X + frac * TRACK_W
 }
 
-const bars = computed(() => {
+// formatters
+const fmtUsd = (n: number | null) =>
+    n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+const fmtPct = (n: number | null) =>
+    n == null ? '—' : (n >= 0 ? '+' : '') + n.toFixed(1) + '%'
+const openedShort = (p: LPPosition) =>
+    new Date(p.createdAtTimestamp * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+const pnlPct = (p: LPPosition): number | null => {
+    if (p.principalUsd == null || p.principalUsd === 0 || p.currentValueUsd == null) return null
+    return ((p.currentValueUsd - p.principalUsd) / p.principalUsd) * 100
+}
+
+const rows = computed(() => {
     const a = axis.value
     if (!a) return []
-    // sort by lower tick so the ladder reads left→right, bottom→top
     const sorted = [...live.value].sort((p, q) => p.tickLower - q.tickLower)
     return sorted.map((p, i) => {
         const inRange = a.currentTick >= p.tickLower && a.currentTick < p.tickUpper
         const x0 = tickToX(p.tickLower)
         const x1 = tickToX(p.tickUpper)
+        const pl = pnlPct(p)
         return {
             id: p.id,
+            date: openedShort(p),
             x: x0,
             w: Math.max(2, x1 - x0),
             y: TOP + i * (ROW_H + ROW_GAP),
             inRange,
             color: colorFor(p),
-            variant: variantLabel(variantOf(p)),
+            value: p.currentValueUsd,
+            pnl: pl,
+            open: isOpen(p.id),
         }
     })
 })
 
-const priceCovered = computed(() => bars.value.some((b) => b.inRange))
-const svgHeight = computed(() => TOP + bars.value.length * (ROW_H + ROW_GAP) + 22)
+const priceCovered = computed(() => rows.value.some((b) => b.inRange))
+const svgHeight = computed(() => TOP + rows.value.length * (ROW_H + ROW_GAP) + 22)
 const currentX = computed(() => (axis.value ? tickToX(axis.value.currentTick) : 0))
-const nowLineBottom = computed(() => TOP + bars.value.length * (ROW_H + ROW_GAP) - ROW_GAP)
+const nowLineBottom = computed(() => TOP + rows.value.length * (ROW_H + ROW_GAP) - ROW_GAP)
 
 const fmtPrice = (tick: number) => {
     const a = axis.value!
@@ -122,7 +131,6 @@ const fmtPrice = (tick: number) => {
     return pr >= 1000 ? pr.toLocaleString('en-US', { maximumFractionDigits: 0 }) : pr.toPrecision(4)
 }
 
-// legend entries only when >1 variant (single-variant pair needs no color key)
 const legend = computed(() =>
     variantList.value.length > 1
         ? variantList.value.map((v, i) => ({ label: variantLabel(v), color: PALETTE[i % PALETTE.length] }))
@@ -133,7 +141,7 @@ const legend = computed(() =>
 <template>
     <div v-if="show" class="range-bar">
         <div class="rb-head">
-            <span class="rb-title subtle">Range coverage ({{ bars.length }})</span>
+            <span class="rb-title subtle">Range coverage ({{ rows.length }})</span>
             <span v-if="legend.length" class="rb-legend">
                 <span v-for="l in legend" :key="l.label" class="rb-leg-item">
                     <span class="rb-swatch" :style="{ background: l.color }"></span>{{ l.label }}
@@ -141,15 +149,29 @@ const legend = computed(() =>
             </span>
         </div>
         <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
-            <g v-for="b in bars" :key="b.id">
-                <text :x="LABEL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-id">
-                    #{{ b.id }}
-                </text>
+            <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
+                @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
+                <!-- full-row hit target + open highlight -->
+                <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
+                    :class="{ open: b.open }" />
+                <!-- opened date (far left) -->
+                <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
+                <!-- caret + id -->
+                <text :x="DATE_W + GAP" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ?
+                    '▾' : '▸' }}</text>
+                <text :x="DATE_W + GAP + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
+                    :class="{ open: b.open }">#{{ b.id }}</text>
+                <!-- track + range bar -->
                 <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" class="rb-track" />
                 <rect :x="b.x" :y="b.y" :width="b.w" :height="ROW_H" rx="3" :fill="b.color"
-                    :opacity="b.inRange ? 0.85 : 0.35" />
+                    :opacity="b.open ? 1 : (b.inRange ? 0.85 : 0.35)" />
+                <!-- value + pnl (right) -->
+                <text :x="VAL_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-val">{{ fmtUsd(b.value)
+                    }}</text>
+                <text :x="WIDTH" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-pnl"
+                    :class="{ pos: (b.pnl ?? 0) > 0, neg: (b.pnl ?? 0) < 0 }">{{ fmtPct(b.pnl) }}</text>
             </g>
-            <!-- current price line through all rows -->
+            <!-- current price line — runs through the WHOLE ladder, never interrupted -->
             <line :x1="currentX" :y1="TOP - 2" :x2="currentX" :y2="nowLineBottom"
                 :class="priceCovered ? 'rb-now-in' : 'rb-now-out'" />
             <!-- axis labels -->
@@ -157,7 +179,7 @@ const legend = computed(() =>
             <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
                 :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ fmtPrice(axis!.currentTick) }}</text>
             <text :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{ fmtPrice(axis!.hi)
-            }}</text>
+                }}</text>
         </svg>
     </div>
 </template>
@@ -205,14 +227,67 @@ const legend = computed(() =>
     display: block;
 }
 
-.rb-id {
+.rb-row {
+    cursor: pointer;
+}
+
+.rb-hit {
+    fill: transparent;
+}
+
+.rb-row:hover .rb-hit {
+    fill: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.rb-hit.open {
+    fill: color-mix(in srgb, var(--gold) 8%, transparent);
+    stroke: color-mix(in srgb, var(--gold) 45%, var(--line));
+    stroke-width: 1;
+}
+
+.rb-date {
     font-size: 10.5px;
+    fill: var(--muted);
+}
+
+.rb-caret {
+    font-size: 10px;
+    fill: var(--muted);
+}
+
+.rb-id {
+    font-size: 11px;
     fill: var(--muted);
     font-family: var(--mono, monospace);
 }
 
+.rb-id.open {
+    fill: var(--gold);
+    font-weight: 700;
+}
+
 .rb-track {
     fill: var(--panel);
+}
+
+.rb-val {
+    font-size: 11px;
+    fill: var(--text);
+    font-family: var(--mono, monospace);
+}
+
+.rb-pnl {
+    font-size: 11px;
+    fill: var(--muted);
+    font-family: var(--mono, monospace);
+}
+
+.rb-pnl.pos {
+    fill: var(--green);
+}
+
+.rb-pnl.neg {
+    fill: var(--red);
 }
 
 .rb-axis {

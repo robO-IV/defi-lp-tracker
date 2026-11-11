@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
-import PoolCoverageBar from './PoolCoverageBar.vue'
 import PairStrategyCard from './PairStrategyCard.vue'
 
 const claims = useClaimsStore()
