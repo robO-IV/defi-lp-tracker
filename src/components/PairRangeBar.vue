@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 import { useClaimsStore } from '../stores/claimsStore'
+import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 
 /**
  * PairRangeBar — interactive range ladder for a whole PAIR, across all variants,
@@ -22,6 +23,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ (e: 'toggle', id: string): void }>()
 const claims = useClaimsStore()
+const history = usePositionHistoryStore()
 
 const isOpen = (id: string) => !!props.openIds?.has(id)
 
@@ -62,23 +64,26 @@ const axis = computed(() => {
     return { lo: lo - pad, hi: hi + pad, currentTick, d0, d1, span: (hi - lo) + 2 * pad || 1 }
 })
 
-// ── layout: date | caret+id | track | width | value | return ──
-const DATE_W = 72
+// ── layout: date | since-in-range | caret+id | track | width | value | return ──
+const DATE_W = 62
+const SINCE_W = 46   // "since in range" (now / Nd out)
 const ID_W = 76
 const WIDTH_W = 60
 const VAL_W = 86
 const RET_W = 64
 const GAP = 8
-const WIDTH = 820
-const TRACK_X = DATE_W + GAP + ID_W + GAP
+const WIDTH = 880
+const SINCE_X = DATE_W + GAP                      // since col start
+const ID_X = SINCE_X + SINCE_W + GAP              // caret + #id start
+const TRACK_X = ID_X + ID_W + GAP
 const RIGHT_COLS = WIDTH_W + GAP + VAL_W + GAP + RET_W
 const TRACK_W = WIDTH - TRACK_X - GAP - RIGHT_COLS
 const WIDTH_X = TRACK_X + TRACK_W + GAP          // width col (right-anchored at WIDTH_X + WIDTH_W)
 const VAL_X = WIDTH_X + WIDTH_W + GAP            // value col
 const RET_X = WIDTH                               // return col (right edge)
 const HEAD_H = 16
-const ROW_H = 20
-const ROW_GAP = 5
+const ROW_H = 30        // taller rows give the density-thickness spread more room
+const ROW_GAP = 7
 const TOP = HEAD_H + 8
 
 const tickToX = (tick: number) => {
@@ -94,6 +99,15 @@ const fmtPct = (n: number | null) =>
     n == null ? '—' : (n >= 0 ? '+' : '') + n.toFixed(1) + '%'
 const openedShort = (p: LPPosition) =>
     new Date(p.createdAtTimestamp * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+
+// "since in range" — how long out of range (from position memory). In range → "now".
+const sinceInRange = (p: LPPosition): string => {
+    if (p.status === 'in-range') return 'now'
+    const d = history.daysSinceInRange(p.chain, p.id)
+    if (d == null) return '—'
+    if (d < 1) return '<1d'
+    return `${Math.round(d)}d`
+}
 
 // per-position price helpers
 const priceLo = (p: LPPosition) => tickToPrice(p.tickLower, p.pool.token0.decimals, p.pool.token1.decimals)
@@ -122,6 +136,102 @@ const totalReturn = (p: LPPosition): number | null => {
     return ((unclaimed + claimed + rewards + pnl) / p.principalUsd) * 100
 }
 
+// ── fee APR per position (annualized), gated to ≥7 days old for a stable read ──
+const nowSec = Date.now() / 1000
+const daysHeldFor = (p: LPPosition) => (nowSec - p.createdAtTimestamp) / 86400
+const MIN_HEAT_DAYS = 7
+const DEAD_AFTER_DAYS = 14 // out of range this long with no in-range sighting → dead
+const feeAprFor = (p: LPPosition): number | null => {
+    if (p.principalUsd == null || p.principalUsd <= 0) return null
+    const days = daysHeldFor(p)
+    if (days < MIN_HEAT_DAYS) return null // too young — APR too noisy to color
+
+    // LIVENESS gate (position memory): heat is "live" while in range, or while it
+    // has been out of range for ≤14 days (cooling but recent). Past that it's
+    // DEAD — not cashflowing — regardless of lifetime fees or claims. The
+    // out-of-range clock is stamped each refresh and is fully independent of
+    // claiming, so claiming for cash never resurrects a dead position's heat.
+    if (p.status !== 'in-range') {
+        const outDays = history.daysSinceInRange(p.chain, p.id)
+        // null = never observed in range → treat as dead (seeded conservatively)
+        if (outDays == null || outDays > DEAD_AFTER_DAYS) return 0
+    }
+
+    // APR number itself = LIFETIME fees (unclaimed + claimed) ÷ principal ÷ age.
+    // Claims count as evidence of productivity; the clock above (not the fee
+    // basis) decides dead vs alive.
+    const lifetimeFees = (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id)
+    return (lifetimeFees / p.principalUsd) * (365 / days) * 100
+}
+
+/**
+ * Heat color from OBJECTIVE fee APR (same APR → same color across time, for
+ * forecasting). Continuous gradient, no blue — warms amber → gold → red:
+ *   ≤30% APR → dead / barely warm   — out-of-range & non-earning land here
+ *   30%      → amber
+ *   80%      → gold
+ *   240%     → red (hot ceiling; 240% APR = 20%/month, the stretch goal)
+ * Below 30% stays near-dead so only genuinely productive positions glow.
+ * Returns null (no tint) when apr is null (young/unmeasurable) or ~0.
+ */
+// amber → gold → orange (no red — red reads as "bad" and collides with P&L)
+const HEAT_STOPS: { at: number; rgb: [number, number, number] }[] = [
+    { at: 30, rgb: [200, 146, 58] },   // amber (entry of the warm band)
+    { at: 90, rgb: [240, 198, 78] },   // gold (peak brightness)
+    { at: 160, rgb: [242, 160, 52] },  // warm orange
+    { at: 240, rgb: [236, 124, 36] },  // deep orange (hot ceiling)
+]
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t
+const heatRgb = (apr: number | null): [number, number, number] | null => {
+    if (apr == null) return null
+    const stops = HEAT_STOPS
+    const first = stops[0]
+    const last = stops[stops.length - 1]
+    if (apr < first.at) return null          // below the warm band → dead (no tint)
+    if (apr >= last.at) return last.rgb       // at/above ceiling → hot
+    for (let i = 0; i < stops.length - 1; i++) {
+        const s0 = stops[i], s1 = stops[i + 1]
+        if (apr >= s0.at && apr <= s1.at) {
+            const t = (apr - s0.at) / (s1.at - s0.at || 1)
+            return [
+                Math.round(lerp(s0.rgb[0], s1.rgb[0], t)),
+                Math.round(lerp(s0.rgb[1], s1.rgb[1], t)),
+                Math.round(lerp(s0.rgb[2], s1.rgb[2], t)),
+            ]
+        }
+    }
+    return last.rgb
+}
+// row wash (subtle, always visible) + track accent (vivid where empty space shows)
+const rowHeat = (apr: number | null) => {
+    const c = heatRgb(apr)
+    return c ? `rgba(${c[0]},${c[1]},${c[2]},0.14)` : 'transparent'
+}
+const trackHeat = (apr: number | null) => {
+    const c = heatRgb(apr)
+    return c ? `rgba(${c[0]},${c[1]},${c[2]},0.48)` : 'var(--panel)'
+}
+
+// ── capital density → bar thickness: currentValue per tick, pair-relative ──
+const densityFor = (p: LPPosition): number => {
+    const span = p.tickUpper - p.tickLower
+    if (span <= 0 || p.currentValueUsd == null) return 0
+    return p.currentValueUsd / span
+}
+const maxDensity = computed(() => Math.max(1e-9, ...live.value.map(densityFor)))
+// thickness as a fraction of ROW_H: thin floor 0.28 so the LEAST dense bars are
+// clearly slender, full height at max density — a wide pronounced spread so
+// concentration reads at a glance. sqrt eases the low end up a touch so mid
+// positions still have presence.
+const thicknessFor = (p: LPPosition) => {
+    const raw = Math.min(1, densityFor(p) / maxDensity.value)
+    // dramatic spread: thin floor 0.16 so low-density bars are clearly slender,
+    // full height at max density. pow(0.85) keeps the curve closer to linear so
+    // the densest genuinely dominate (less low-end lift than before).
+    const frac = Math.pow(raw, 0.85)
+    return (0.16 + 0.84 * frac) * ROW_H
+}
+
 // hover tooltip text for a bar
 const barTitle = (p: LPPosition) => {
     const lo = priceLo(p), hi = priceHi(p), now = priceNow(p)
@@ -139,17 +249,32 @@ const rows = computed(() => {
         const inRange = a.currentTick >= p.tickLower && a.currentTick < p.tickUpper
         const x0 = tickToX(p.tickLower)
         const x1 = tickToX(p.tickUpper)
+        const rowY = TOP + i * (ROW_H + ROW_GAP)
+        const apr = feeAprFor(p)
+        const thick = thicknessFor(p)         // bar height (≤ ROW_H) by capital density
+        const barY = rowY + (ROW_H - thick) / 2 // vertically centered in the row
+        const glossH = Math.max(1, thick * 0.4) // top-highlight height for 3D feel
+        const bevelH = Math.max(1, thick * 0.35) // dark bottom bevel height
         return {
             id: p.id,
             date: openedShort(p),
+            since: sinceInRange(p),
+            sinceNow: p.status === 'in-range',
             x: x0,
             w: Math.max(2, x1 - x0),
-            y: TOP + i * (ROW_H + ROW_GAP),
+            y: rowY,
+            barY,
+            thick,
+            glossH,
+            bevelH,
             inRange,
             color: colorFor(p),
             width: widthPct(p),
             value: p.currentValueUsd,
             ret: totalReturn(p),
+            apr,
+            rowHeat: rowHeat(apr),
+            trackHeat: trackHeat(apr),
             title: barTitle(p),
             open: isOpen(p.id),
         }
@@ -189,10 +314,23 @@ const legend = computed(() =>
             </span>
         </div>
         <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
+            <defs>
+                <!-- top gloss for the 3D bar feel -->
+                <linearGradient id="rb-gloss" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#ffffff" stop-opacity="0.7" />
+                    <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+                </linearGradient>
+                <!-- bottom bevel (dark) for depth -->
+                <linearGradient id="rb-bevel" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#000000" stop-opacity="0" />
+                    <stop offset="100%" stop-color="#000000" stop-opacity="0.55" />
+                </linearGradient>
+            </defs>
             <!-- column headers -->
             <g class="rb-headrow">
                 <text :x="0" :y="HEAD_H - 4" class="rb-colhead">Opened</text>
-                <text :x="DATE_W + GAP + 12" :y="HEAD_H - 4" class="rb-colhead">#</text>
+                <text :x="SINCE_X" :y="HEAD_H - 4" class="rb-colhead">In rng</text>
+                <text :x="ID_X + 12" :y="HEAD_H - 4" class="rb-colhead">#</text>
                 <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Width</text>
                 <text :x="VAL_X + VAL_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Value</text>
                 <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>
@@ -200,19 +338,33 @@ const legend = computed(() =>
 
             <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
                 @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
+                <!-- subtle row-level heat wash (always visible, never washed out) -->
+                <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" :fill="b.rowHeat" />
                 <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
                     :class="{ open: b.open }" />
                 <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
-                <text :x="DATE_W + GAP" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ?
-                    '▾' : '▸' }}</text>
-                <text :x="DATE_W + GAP + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
+                <text :x="SINCE_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-since"
+                    :class="{ live: b.sinceNow }">{{ b.since }}</text>
+                <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ? '▾' : '▸'
+                    }}</text>
+                <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
                     :class="{ open: b.open }">#{{ b.id }}</text>
-                <!-- track + range bar (hover for prices) -->
-                <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" class="rb-track" />
-                <rect :x="b.x" :y="b.y" :width="b.w" :height="ROW_H" rx="3" :fill="b.color"
-                    :opacity="b.open ? 1 : (b.inRange ? 0.85 : 0.35)">
+                <!-- track: carries the MORE VIVID heat accent where the bar doesn't cover -->
+                <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" :fill="b.trackHeat"
+                    class="rb-track-base" />
+                <!-- range bar: thickness = capital density; full 3D — drop shadow, body,
+             bright top gloss, dark bottom bevel -->
+                <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3" class="rb-bar-shadow" />
+                <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
+                    :opacity="b.open ? 1 : (b.inRange ? 0.92 : 0.4)">
                     <title>{{ b.title }}</title>
                 </rect>
+                <!-- bright top gloss -->
+                <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#rb-gloss)"
+                    :opacity="b.open ? 0.6 : (b.inRange ? 0.5 : 0.2)" pointer-events="none" />
+                <!-- dark bottom bevel for depth -->
+                <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
+                    fill="url(#rb-bevel)" :opacity="b.open ? 0.55 : (b.inRange ? 0.45 : 0.2)" pointer-events="none" />
                 <!-- width · value · return -->
                 <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
                     class="rb-width">{{ fmtWidth(b.width) }}</text>
@@ -309,6 +461,16 @@ const legend = computed(() =>
     fill: var(--muted);
 }
 
+.rb-since {
+    font-size: 10.5px;
+    fill: var(--muted);
+    font-family: var(--mono, monospace);
+}
+
+.rb-since.live {
+    fill: var(--green);
+}
+
 .rb-caret {
     font-size: 10px;
     fill: var(--muted);
@@ -325,8 +487,14 @@ const legend = computed(() =>
     font-weight: 700;
 }
 
-.rb-track {
-    fill: var(--panel);
+/* track fill is set inline (heat accent or --panel); keep a faint border for depth */
+.rb-track-base {
+    stroke: color-mix(in srgb, var(--line) 60%, transparent);
+    stroke-width: 0.5;
+}
+
+.rb-bar-shadow {
+    fill: rgba(0, 0, 0, 0.45);
 }
 
 .rb-width {

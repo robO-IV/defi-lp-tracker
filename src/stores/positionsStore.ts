@@ -14,6 +14,7 @@ import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
 import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
+import { usePositionHistoryStore } from './positionHistoryStore'
 
 // ─────────────────────────────────────────────────────────────────────────
 // Types for strategiesByPair (tier-3 "by pair" strategy console).
@@ -705,6 +706,18 @@ export const usePositionsStore = defineStore('positions', {
           .sort((a, b) => (b.currentValueUsd ?? 0) - (a.currentValueUsd ?? 0))
         this.lastRefresh = new Date()
         console.info('[refresh] LP done', this.positions)
+
+        // stamp the in-range clock for each position (position memory across
+        // refreshes — powers the out-of-range heat decay, claim-independent)
+        const history = usePositionHistoryStore()
+        history.observeBatch(
+          this.positions.map((p) => ({
+            chain: p.chain,
+            id: p.id,
+            inRange: p.status === 'in-range',
+            createdAtTs: p.createdAtTimestamp,
+          })),
+        )
 
         // ── 6) lending — gated per chain:protocol ──────────────────────────
         // Benqi (Avalanche only)
