@@ -93,6 +93,18 @@ const avgDays = computed(() => {
                 <span class="label">P&amp;L</span>
                 <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
                     }}</span>
+                <span class="sub">capital only</span>
+            </div>
+            <div>
+                <span class="label">Total return</span>
+                <span :class="{ pos: (s.totalReturnPct ?? 0) > 0, neg: (s.totalReturnPct ?? 0) < 0 }">{{
+                    fmtPct(s.totalReturnPct) }}</span>
+                <span class="sub">incl. fees + emissions</span>
+            </div>
+            <div>
+                <span class="label">Fees (unclaimed · claimed)</span>
+                {{ fmtUsd(s.unclaimedFeesUsd) }} · {{ fmtUsd(s.claimedUsd) }}
+                <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions</span>
             </div>
             <div>
                 <span class="label">Fee APR</span>

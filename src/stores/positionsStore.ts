@@ -2,17 +2,17 @@ import { defineStore } from 'pinia'
 import type { LPPosition, Dex } from '../types/positions'
 import { fetchAllPositions } from '../services/subgraphService'
 import { buildPosition, enrichPosition } from '../services/positionCalculator'
-import { buildPharaohPosition } from '../services/positionCalculator'
 import { getLivePoolState, getTickFeeGrowth, type LivePoolState, type TickFeeGrowth } from '../services/blockchainService'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
-import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
+import { buildPharaohPosition } from '../services/positionCalculator'
 import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
 import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
+import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -26,9 +26,13 @@ export interface StrategyAggregate {
   principalUsd: number
   pnlUsd: number
   pnlPct: number | null
-  feesUsd: number
+  feesUsd: number            // lifetime fees (unclaimed + claimed), used for APR
+  unclaimedFeesUsd: number   // uncollected swap fees only
+  claimedUsd: number         // manually-recorded claimed fees (claims ledger)
   emissionsUsd: number
-  unclaimedPlusRewardsUsd: number
+  unclaimedPlusRewardsUsd: number // unclaimed fees + unclaimed emissions
+  /** total return = (unclaimed + claimed + emissions + capital P&L) ÷ principal */
+  totalReturnPct: number | null
   /** principal-weighted annualized APRs (null when no principal to measure) */
   feeAprPct: number | null
   emissionsAprPct: number | null
@@ -366,7 +370,10 @@ export const usePositionsStore = defineStore('positions', {
         const cmpPrin = comparable.reduce((sum, p) => sum + (p.principalUsd ?? 0), 0)
         const pnlUsd = cmpVal - cmpPrin
         const pnlPct = cmpPrin > 0 ? (pnlUsd / cmpPrin) * 100 : null
-        const feesUsd = ps.reduce((sum, p) => sum + feeUsdFor(p), 0)
+        // split fees into UNCLAIMED (fees.totalUsd) and CLAIMED (claims ledger)
+        const unclaimedFeesUsd = ps.reduce((sum, p) => sum + (p.fees.totalUsd ?? 0), 0)
+        const claimedUsd = ps.reduce((sum, p) => sum + claims.totalFor(p.chain, p.id), 0)
+        const feesUsd = unclaimedFeesUsd + claimedUsd // lifetime fees (used for APR)
         const emissionsUsd = ps.reduce((sum, p) => sum + emissionsUsdFor(p), 0)
         const feeAprPct = weightedApr(ps, feeUsdFor)
         const emissionsAprPct = weightedApr(ps, emissionsUsdFor)
@@ -377,11 +384,16 @@ export const usePositionsStore = defineStore('positions', {
         const inRangeUsd = ps.filter((p) => p.status === 'in-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
         const outRangeUsd = ps.filter((p) => p.status === 'out-of-range').reduce((sum, p) => sum + (p.currentValueUsd ?? 0), 0)
         const denom = inRangeUsd + outRangeUsd
+        // total return = (unclaimed + claimed + emissions + capital P&L) ÷ principal
+        const totalReturnPct =
+          cmpPrin > 0 ? ((unclaimedFeesUsd + claimedUsd + emissionsUsd + pnlUsd) / cmpPrin) * 100 : null
         return {
           positionCount: ps.length,
           currentValueUsd, principalUsd, pnlUsd, pnlPct,
           feesUsd, emissionsUsd,
-          unclaimedPlusRewardsUsd: feesUsd + emissionsUsd,
+          unclaimedFeesUsd, claimedUsd,
+          unclaimedPlusRewardsUsd: unclaimedFeesUsd + emissionsUsd,
+          totalReturnPct,
           feeAprPct, emissionsAprPct, blendedAprPct,
           inRangeUsd, outRangeUsd,
           pctInRange: denom > 0 ? (inRangeUsd / denom) * 100 : null,

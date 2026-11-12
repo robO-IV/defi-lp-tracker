@@ -2,31 +2,29 @@
 import { computed } from 'vue'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
+import { useClaimsStore } from '../stores/claimsStore'
 
 /**
- * PairRangeBar — the interactive range ladder for a whole PAIR, across all
- * variants (dex / fee tier), on ONE shared price axis with a single
- * current-price marker. The SVG stays WHOLE — the current-price line runs
- * uninterrupted through every row. Each row is clickable: clicking emits
- * `toggle(id)` so the parent opens/closes that position's detail card BELOW the
- * ladder (the SVG is never split). Rows whose detail is open are highlighted
- * (gold outline + full-opacity bar), matching the expanded card's frame.
+ * PairRangeBar — interactive range ladder for a whole PAIR, across all variants,
+ * on ONE shared price axis with a single current-price marker. The SVG stays
+ * WHOLE; clicking a row emits `toggle(id)` so the parent opens the detail card
+ * BELOW the ladder. Open rows are highlighted (gold outline + full-opacity bar).
  *
- * Row layout, left→right: opened-date · caret · #id · [bar] · value · P&L%
- *
- * Why one axis is valid across variants: it's the SAME pair, so price is the
- * same everywhere — all variant ranges are directly comparable under one marker.
+ * Columns: date · caret · #id · [bar] · width · value · total-return
+ * Rows sort by PRICE DESCENDING (higher price on top) — reads like a chart,
+ * in whatever orientation the pool denominates the pair.
+ * Hover a bar for its lower/upper price and % distance from current each way.
  */
 
 const props = defineProps<{
     positions: LPPosition[]
-    openIds?: Set<string> // position ids with their detail open (for highlight)
+    openIds?: Set<string>
 }>()
 const emit = defineEmits<{ (e: 'toggle', id: string): void }>()
+const claims = useClaimsStore()
 
 const isOpen = (id: string) => !!props.openIds?.has(id)
 
-// active positions only (zero-liquidity has no range to show)
 const live = computed(() => props.positions.filter((p) => p.liquidity > 0n))
 const show = computed(() => live.value.length >= 2)
 
@@ -50,7 +48,6 @@ const variantLabel = (v: string) => {
     return `${dexShort} · ${ftLabel}`
 }
 
-// axis span: min lower → max upper tick, padded; include current price
 const axis = computed(() => {
     const ps = live.value
     if (ps.length < 2) return null
@@ -65,18 +62,24 @@ const axis = computed(() => {
     return { lo: lo - pad, hi: hi + pad, currentTick, d0, d1, span: (hi - lo) + 2 * pad || 1 }
 })
 
-// ── SVG layout: date | caret+id | track | value | pnl ──
-const DATE_W = 86   // left: opened date
-const ID_W = 78     // caret + #id
-const VAL_W = 150   // right: value + pnl
+// ── layout: date | caret+id | track | width | value | return ──
+const DATE_W = 72
+const ID_W = 76
+const WIDTH_W = 60
+const VAL_W = 86
+const RET_W = 64
 const GAP = 8
-const WIDTH = 760
+const WIDTH = 820
 const TRACK_X = DATE_W + GAP + ID_W + GAP
-const TRACK_W = WIDTH - TRACK_X - GAP - VAL_W
-const VAL_X = TRACK_X + TRACK_W + GAP
+const RIGHT_COLS = WIDTH_W + GAP + VAL_W + GAP + RET_W
+const TRACK_W = WIDTH - TRACK_X - GAP - RIGHT_COLS
+const WIDTH_X = TRACK_X + TRACK_W + GAP          // width col (right-anchored at WIDTH_X + WIDTH_W)
+const VAL_X = WIDTH_X + WIDTH_W + GAP            // value col
+const RET_X = WIDTH                               // return col (right edge)
+const HEAD_H = 16
 const ROW_H = 20
 const ROW_GAP = 5
-const TOP = 8
+const TOP = HEAD_H + 8
 
 const tickToX = (tick: number) => {
     const a = axis.value!
@@ -91,20 +94,51 @@ const fmtPct = (n: number | null) =>
     n == null ? '—' : (n >= 0 ? '+' : '') + n.toFixed(1) + '%'
 const openedShort = (p: LPPosition) =>
     new Date(p.createdAtTimestamp * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-const pnlPct = (p: LPPosition): number | null => {
+
+// per-position price helpers
+const priceLo = (p: LPPosition) => tickToPrice(p.tickLower, p.pool.token0.decimals, p.pool.token1.decimals)
+const priceHi = (p: LPPosition) => tickToPrice(p.tickUpper, p.pool.token0.decimals, p.pool.token1.decimals)
+const priceNow = (p: LPPosition) => tickToPrice(p.pool.currentTick, p.pool.token0.decimals, p.pool.token1.decimals)
+// INTRINSIC concentration width: upper/lower − 1. Describes the position's OWN
+// size, independent of where current price sits — so it stays meaningful whether
+// the position is in range, above, or below it (an out-of-range band isn't
+// "wide" just because price moved away). This is the right basis for a column
+// that compares positions' concentration. The hover carries the distance-from-
+// current context (−X% / +Y%) for the "how far out" view.
+const widthPct = (p: LPPosition) => {
+    const lo = priceLo(p)
+    return lo > 0 ? (priceHi(p) / lo - 1) * 100 : null
+}
+const fmtWidth = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
+const fmtPrice = (pr: number) => (pr >= 1000 ? pr.toLocaleString('en-US', { maximumFractionDigits: 0 }) : pr.toPrecision(4))
+
+// total return per position = (unclaimed + claimed + emissions + capital P&L) ÷ principal
+const totalReturn = (p: LPPosition): number | null => {
     if (p.principalUsd == null || p.principalUsd === 0 || p.currentValueUsd == null) return null
-    return ((p.currentValueUsd - p.principalUsd) / p.principalUsd) * 100
+    const unclaimed = p.fees.totalUsd ?? 0
+    const claimed = claims.totalFor(p.chain, p.id)
+    const rewards = p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0)
+    const pnl = p.currentValueUsd - p.principalUsd
+    return ((unclaimed + claimed + rewards + pnl) / p.principalUsd) * 100
+}
+
+// hover tooltip text for a bar
+const barTitle = (p: LPPosition) => {
+    const lo = priceLo(p), hi = priceHi(p), now = priceNow(p)
+    const loPct = now > 0 ? ((lo - now) / now) * 100 : 0
+    const hiPct = now > 0 ? ((hi - now) / now) * 100 : 0
+    return `Range: ${fmtPrice(lo)} – ${fmtPrice(hi)}\nLower ${loPct.toFixed(1)}% · Upper +${hiPct.toFixed(1)}% from current`
 }
 
 const rows = computed(() => {
     const a = axis.value
     if (!a) return []
-    const sorted = [...live.value].sort((p, q) => p.tickLower - q.tickLower)
+    // sort by PRICE descending → higher price on top (chart-like)
+    const sorted = [...live.value].sort((p, q) => priceLo(q) - priceLo(p))
     return sorted.map((p, i) => {
         const inRange = a.currentTick >= p.tickLower && a.currentTick < p.tickUpper
         const x0 = tickToX(p.tickLower)
         const x1 = tickToX(p.tickUpper)
-        const pl = pnlPct(p)
         return {
             id: p.id,
             date: openedShort(p),
@@ -113,8 +147,10 @@ const rows = computed(() => {
             y: TOP + i * (ROW_H + ROW_GAP),
             inRange,
             color: colorFor(p),
+            width: widthPct(p),
             value: p.currentValueUsd,
-            pnl: pl,
+            ret: totalReturn(p),
+            title: barTitle(p),
             open: isOpen(p.id),
         }
     })
@@ -125,11 +161,15 @@ const svgHeight = computed(() => TOP + rows.value.length * (ROW_H + ROW_GAP) + 2
 const currentX = computed(() => (axis.value ? tickToX(axis.value.currentTick) : 0))
 const nowLineBottom = computed(() => TOP + rows.value.length * (ROW_H + ROW_GAP) - ROW_GAP)
 
-const fmtPrice = (tick: number) => {
-    const a = axis.value!
-    const pr = tickToPrice(tick, a.d0, a.d1)
-    return pr >= 1000 ? pr.toLocaleString('en-US', { maximumFractionDigits: 0 }) : pr.toPrecision(4)
-}
+// axis label overlap fix: hide an edge label when the current-price marker is
+// within ~12% of the track of that edge (the current label carries the value).
+const EDGE_HIDE_FRAC = 0.12
+const loFrac = computed(() => (axis.value ? (axis.value.currentTick - axis.value.lo) / axis.value.span : 0.5))
+const showLoLabel = computed(() => loFrac.value > EDGE_HIDE_FRAC)
+const showHiLabel = computed(() => loFrac.value < 1 - EDGE_HIDE_FRAC)
+const axisLo = computed(() => (axis.value ? fmtPrice(tickToPrice(axis.value.lo, axis.value.d0, axis.value.d1)) : ''))
+const axisHi = computed(() => (axis.value ? fmtPrice(tickToPrice(axis.value.hi, axis.value.d0, axis.value.d1)) : ''))
+const axisNow = computed(() => (axis.value ? fmtPrice(tickToPrice(axis.value.currentTick, axis.value.d0, axis.value.d1)) : ''))
 
 const legend = computed(() =>
     variantList.value.length > 1
@@ -149,37 +189,49 @@ const legend = computed(() =>
             </span>
         </div>
         <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
+            <!-- column headers -->
+            <g class="rb-headrow">
+                <text :x="0" :y="HEAD_H - 4" class="rb-colhead">Opened</text>
+                <text :x="DATE_W + GAP + 12" :y="HEAD_H - 4" class="rb-colhead">#</text>
+                <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Width</text>
+                <text :x="VAL_X + VAL_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Value</text>
+                <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>
+            </g>
+
             <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
                 @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
-                <!-- full-row hit target + open highlight -->
                 <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
                     :class="{ open: b.open }" />
-                <!-- opened date (far left) -->
                 <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
-                <!-- caret + id -->
                 <text :x="DATE_W + GAP" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ?
                     '▾' : '▸' }}</text>
                 <text :x="DATE_W + GAP + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
                     :class="{ open: b.open }">#{{ b.id }}</text>
-                <!-- track + range bar -->
+                <!-- track + range bar (hover for prices) -->
                 <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" class="rb-track" />
                 <rect :x="b.x" :y="b.y" :width="b.w" :height="ROW_H" rx="3" :fill="b.color"
-                    :opacity="b.open ? 1 : (b.inRange ? 0.85 : 0.35)" />
-                <!-- value + pnl (right) -->
-                <text :x="VAL_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-val">{{ fmtUsd(b.value)
-                    }}</text>
-                <text :x="WIDTH" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-pnl"
-                    :class="{ pos: (b.pnl ?? 0) > 0, neg: (b.pnl ?? 0) < 0 }">{{ fmtPct(b.pnl) }}</text>
+                    :opacity="b.open ? 1 : (b.inRange ? 0.85 : 0.35)">
+                    <title>{{ b.title }}</title>
+                </rect>
+                <!-- width · value · return -->
+                <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
+                    class="rb-width">{{ fmtWidth(b.width) }}</text>
+                <text :x="VAL_X + VAL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
+                    class="rb-val">{{ fmtUsd(b.value) }}</text>
+                <text :x="RET_X" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-ret"
+                    :class="{ pos: (b.ret ?? 0) > 0, neg: (b.ret ?? 0) < 0 }">{{ fmtPct(b.ret) }}</text>
             </g>
-            <!-- current price line — runs through the WHOLE ladder, never interrupted -->
+
+            <!-- current price line — through the WHOLE ladder -->
             <line :x1="currentX" :y1="TOP - 2" :x2="currentX" :y2="nowLineBottom"
                 :class="priceCovered ? 'rb-now-in' : 'rb-now-out'" />
-            <!-- axis labels -->
-            <text :x="TRACK_X" :y="svgHeight - 4" text-anchor="start" class="rb-axis">{{ fmtPrice(axis!.lo) }}</text>
-            <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
-                :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ fmtPrice(axis!.currentTick) }}</text>
-            <text :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{ fmtPrice(axis!.hi)
+            <!-- axis labels (edge labels suppressed when the current marker is near them) -->
+            <text v-if="showLoLabel" :x="TRACK_X" :y="svgHeight - 4" text-anchor="start" class="rb-axis">{{ axisLo
                 }}</text>
+            <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
+                :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ axisNow }}</text>
+            <text v-if="showHiLabel" :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{
+                axisHi }}</text>
         </svg>
     </div>
 </template>
@@ -227,6 +279,13 @@ const legend = computed(() =>
     display: block;
 }
 
+.rb-colhead {
+    font-size: 9.5px;
+    fill: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
 .rb-row {
     cursor: pointer;
 }
@@ -270,23 +329,29 @@ const legend = computed(() =>
     fill: var(--panel);
 }
 
+.rb-width {
+    font-size: 10.5px;
+    fill: var(--muted);
+    font-family: var(--mono, monospace);
+}
+
 .rb-val {
     font-size: 11px;
     fill: var(--text);
     font-family: var(--mono, monospace);
 }
 
-.rb-pnl {
+.rb-ret {
     font-size: 11px;
     fill: var(--muted);
     font-family: var(--mono, monospace);
 }
 
-.rb-pnl.pos {
+.rb-ret.pos {
     fill: var(--green);
 }
 
-.rb-pnl.neg {
+.rb-ret.neg {
     fill: var(--red);
 }
 
