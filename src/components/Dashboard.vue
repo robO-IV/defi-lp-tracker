@@ -3,6 +3,8 @@ import { ref } from 'vue'
 import WalletInput from './WalletInput.vue'
 import LPPositions from './LPPositions.vue'
 import LendingBorrowing from './LendingBorrowing.vue'
+import Docs from './Docs.vue'
+import ToolBox from './ToolBox.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
 import DefiBand from './DefiBand.vue'
@@ -10,7 +12,7 @@ import FearGreedGauge from './FearGreedGauge.vue'
 import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
 
 const market = useMarketStore()
-const tab = ref<'lp' | 'lending'>('lp')
+const tab = ref<'lp' | 'lending' | 'toolbox' | 'docs'>('lp')
 const positions = usePositionsStore()
 </script>
 
@@ -51,11 +53,20 @@ const positions = usePositionsStore()
         @click="tab = 'lending'">
         Lending &amp; borrowing
       </button>
+      <button role="tab" :aria-selected="tab === 'toolbox'" :class="{ active: tab === 'toolbox' }"
+        @click="tab = 'toolbox'">
+        Toolbox
+      </button>
+      <button role="tab" :aria-selected="tab === 'docs'" :class="{ active: tab === 'docs' }" @click="tab = 'docs'">
+        Docs
+      </button>
     </nav>
   </div>
 
   <LPPositions v-if="tab === 'lp'" />
-  <LendingBorrowing v-else />
+  <LendingBorrowing v-else-if="tab === 'lending'" />
+  <ToolBox v-else-if="tab === 'toolbox'" />
+  <Docs v-else-if="tab === 'docs'" />
 </template>
 
 <style scoped>
