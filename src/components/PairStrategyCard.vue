@@ -4,12 +4,22 @@ import type { PairStrategy, PairTier } from '../stores/positionsStore'
 import type { LPPosition } from '../types/positions'
 import LPPositionCard from './LPPositionCard.vue'
 import PairRangeBar from './PairRangeBar.vue'
+import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 
 const props = defineProps<{ strategy: PairStrategy }>()
 const s = computed(() => props.strategy)
+const history = usePositionHistoryStore()
 
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
+
+// position keys for the pair-level memory stats
+const pairKeys = computed(() => allPositions.value.map((p) => ({ chain: p.chain, id: p.id })))
+const inRange7 = computed(() => history.pairInRangeStats(pairKeys.value, 7))
+const inRange14 = computed(() => history.pairInRangeStats(pairKeys.value, 14))
+const SPARSE = 3 // fewer check-ins than this in the window → warn the average is thin
+const fmtDaysAgo = (d: number | null) =>
+    d == null ? '' : d < 1 ? 'today' : `${Math.round(d)}d ago`
 
 // which per-NFT rows are expanded (by position id)
 const expanded = ref<Set<string>>(new Set())
@@ -125,9 +135,31 @@ const avgDays = computed(() => {
                 </span>
             </div>
             <div>
-                <span class="label">In range</span> {{ fmtPct(s.pctInRange) }}
+                <span class="label">In range (now)</span> {{ fmtPct(s.pctInRange) }}
                 <span class="sub">{{ fmtUsd(s.inRangeUsd) }} in · {{ fmtUsd(s.outRangeUsd) }} out</span>
             </div>
+        </div>
+
+        <!-- time-weighted in-range value from position memory (sampled by refreshes) -->
+        <div v-if="inRange14 || inRange7" class="inrange-time num">
+            <span class="irt-label">In-range value over time</span>
+            <span v-if="inRange7" class="irt-win">
+                <b>7d</b> {{ fmtUsd(inRange7.avgInRangeValueUsd) }} · {{ fmtPct(inRange7.inRangePct) }} of pair
+                <i class="irt-basis" :class="{ thin: inRange7.checkIns < SPARSE }">
+                    ({{ inRange7.checkIns }} check-in{{ inRange7.checkIns === 1 ? '' : 's' }})
+                </i>
+            </span>
+            <span v-if="inRange14" class="irt-win">
+                <b>14d</b> {{ fmtUsd(inRange14.avgInRangeValueUsd) }} · {{ fmtPct(inRange14.inRangePct) }} of pair
+                <i class="irt-basis" :class="{ thin: inRange14.checkIns < SPARSE }">
+                    ({{ inRange14.checkIns }} check-in{{ inRange14.checkIns === 1 ? '' : 's' }})
+                </i>
+            </span>
+            <span class="irt-refreshed">last refresh {{ fmtDaysAgo(inRange14?.daysSinceLastRefresh ??
+                inRange7?.daysSinceLastRefresh ?? null) }}</span>
+            <span v-if="(inRange14?.checkIns ?? 0) < SPARSE" class="irt-warn">⚠ thin sample — refresh more often for a
+                reliable
+                average</span>
         </div>
 
         <!-- interactive range ladder — click a row to open its detail below -->
@@ -230,6 +262,55 @@ const avgDays = computed(() => {
 
 .pair-metrics .neg {
     color: var(--red);
+}
+
+/* time-weighted in-range value band */
+.inrange-time {
+    margin: 12px 0 0;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--green) 4%, transparent);
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+}
+
+.irt-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.irt-win b {
+    color: var(--green);
+    font-weight: 600;
+    margin-right: 4px;
+}
+
+.irt-basis {
+    font-style: normal;
+    font-size: 10.5px;
+    color: var(--muted);
+}
+
+.irt-basis.thin {
+    color: var(--amber);
+}
+
+.irt-refreshed {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-left: auto;
+}
+
+.irt-warn {
+    flex-basis: 100%;
+    font-size: 11px;
+    color: var(--amber);
 }
 
 /* variant comparison */

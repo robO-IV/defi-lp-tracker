@@ -81,7 +81,7 @@ const TRACK_W = WIDTH - TRACK_X - GAP - RIGHT_COLS
 const WIDTH_X = TRACK_X + TRACK_W + GAP          // width col (right-anchored at WIDTH_X + WIDTH_W)
 const VAL_X = WIDTH_X + WIDTH_W + GAP            // value col
 const RET_X = WIDTH                               // return col (right edge)
-const HEAD_H = 16
+const HEAD_H = 26       // room for the two-line "Since In / Range" header
 const ROW_H = 30        // taller rows give the density-thickness spread more room
 const ROW_GAP = 7
 const TOP = HEAD_H + 8
@@ -139,8 +139,8 @@ const totalReturn = (p: LPPosition): number | null => {
 // ── fee APR per position (annualized), gated to ≥7 days old for a stable read ──
 const nowSec = Date.now() / 1000
 const daysHeldFor = (p: LPPosition) => (nowSec - p.createdAtTimestamp) / 86400
-const MIN_HEAT_DAYS = 7
-const DEAD_AFTER_DAYS = 14 // out of range this long with no in-range sighting → dead
+const MIN_HEAT_DAYS = 3 // glow-on: ≥3 days old (tames the ×365 single-day spike)
+const DEAD_AFTER_DAYS = 7 // glow-off: out of range this long → dead (so idle positions don't out-glow live earners)
 const feeAprFor = (p: LPPosition): number | null => {
     if (p.principalUsd == null || p.principalUsd <= 0) return null
     const days = daysHeldFor(p)
@@ -326,11 +326,14 @@ const legend = computed(() =>
                     <stop offset="100%" stop-color="#000000" stop-opacity="0.55" />
                 </linearGradient>
             </defs>
-            <!-- column headers -->
+            <!-- column headers (single-line labels align to the 2nd line of "Since In / Range") -->
             <g class="rb-headrow">
                 <text :x="0" :y="HEAD_H - 4" class="rb-colhead">Opened</text>
-                <text :x="SINCE_X" :y="HEAD_H - 4" class="rb-colhead">In rng</text>
-                <text :x="ID_X + 12" :y="HEAD_H - 4" class="rb-colhead">#</text>
+                <text :x="SINCE_X" :y="HEAD_H - 14" class="rb-colhead">
+                    <tspan :x="SINCE_X" dy="0">Since In</tspan>
+                    <tspan :x="SINCE_X" dy="1.1em">Range</tspan>
+                </text>
+                <text :x="ID_X + 12" :y="HEAD_H - 4" class="rb-colhead">NFP#</text>
                 <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Width</text>
                 <text :x="VAL_X + VAL_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Value</text>
                 <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>

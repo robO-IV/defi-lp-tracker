@@ -716,6 +716,7 @@ export const usePositionsStore = defineStore('positions', {
             id: p.id,
             inRange: p.status === 'in-range',
             createdAtTs: p.createdAtTimestamp,
+            valueUsd: p.currentValueUsd ?? 0,
           })),
         )
 
