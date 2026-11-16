@@ -4,6 +4,31 @@ import { useClaimsStore } from '../stores/claimsStore'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 
+import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+const history = usePositionHistoryStore()
+
+// $/tick capital density (concentration as a number)
+const densityPerTick = computed(() => {
+  const span = p.value.tickUpper - p.value.tickLower
+  if (span <= 0 || p.value.currentValueUsd == null) return null
+  return p.value.currentValueUsd / span
+})
+
+// annualized fee APR (lifetime fees ÷ principal ÷ age)
+const feeAprPct = computed(() => {
+  if (p.value.principalUsd == null || p.value.principalUsd <= 0) return null
+  const days = Math.max(1 / 24, (Date.now() / 1000 - p.value.createdAtTimestamp) / 86400)
+  const lifetimeFees = (p.value.fees.totalUsd ?? 0) + totalClaimedUsd.value
+  return (lifetimeFees / p.value.principalUsd) * (365 / days) * 100
+})
+
+// projected revenue run-rates (null if not unlocked)
+const projSince = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 0))
+const proj7 = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 7))
+const proj14 = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 14))
+const fmtUsd0 = (n: number | null) =>
+  n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+
 const props = defineProps<{ position: LPPosition }>()
 const p = computed(() => props.position)
 
@@ -183,6 +208,11 @@ const currentSplit = computed(() => {
           })} ${r.symbol}`).join(' · ')}}
         </dd>
       </div>
+      <div v-if="feeAprPct != null">
+        <dt>Fee APR</dt>
+        <dd :class="{ pos: feeAprPct > 0 }">{{ feeAprPct.toFixed(1) }}%</dd>
+        <dd class="subtle">annualized, lifetime</dd>
+      </div>
       <div>
         <dt>Claimed (manual)</dt>
         <dd>
@@ -221,29 +251,80 @@ const currentSplit = computed(() => {
         <dd :class="{ pos: emissionsYieldPct > 0 }">{{ emissionsYieldPct.toFixed(2) + '%' }}</dd>
         <dd class="subtle">unclaimed rewards ÷ principal</dd>
       </div>
-        <div>
-          <dt>Position P&amp;L</dt>
-          <dd
-            :class="{ pos: positionPnlUsd != null && positionPnlUsd > 0, neg: positionPnlUsd != null && positionPnlUsd < 0 }">
-            {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
-          </dd>
-          <dd class="subtle">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
-            positionPnlPct.toFixed(2)
-            + '%' }} vs. entry</dd>
-        </div>
-        <div>
-          <dt>Total return</dt>
-          <dd
-            :class="{ pos: totalReturnPct != null && totalReturnPct > 0, neg: totalReturnPct != null && totalReturnPct < 0 }">
-            {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
-          </dd>
-          <dd class="subtle">fees + price movement</dd>
-        </div>
+      <div>
+        <dt>Position P&amp;L</dt>
+        <dd
+          :class="{ pos: positionPnlUsd != null && positionPnlUsd > 0, neg: positionPnlUsd != null && positionPnlUsd < 0 }">
+          {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
+        </dd>
+        <dd class="subtle">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
+          positionPnlPct.toFixed(2)
+          + '%' }} vs. entry</dd>
+      </div>
+      <div>
+        <dt>Total return</dt>
+        <dd
+          :class="{ pos: totalReturnPct != null && totalReturnPct > 0, neg: totalReturnPct != null && totalReturnPct < 0 }">
+          {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
+        </dd>
+        <dd class="subtle">fees + price movement</dd>
+      </div>
+      <div>
+        <dt>Concentration</dt>
+        <dd>{{ densityPerTick == null ? '—' : fmtUsd(densityPerTick) + ' / tick' }}</dd>
+        <dd class="subtle">value per tick of range</dd>
+      </div>
     </dl>
+    <div v-if="projSince || proj7 || proj14" class="proj-card num">
+      <span class="pc-label">Projected revenue <i>at current rate</i></span>
+      <div class="pc-rows">
+        <div v-if="projSince"><b>Since active</b> {{ fmtUsd0(projSince.annualUsd) }}/yr · {{
+          fmtUsd0(projSince.monthlyUsd) }}/mo</div>
+        <div v-if="proj7"><b>7-day rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo</div>
+        <div v-if="proj14"><b>14-day rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+        </div>
+      </div>
+    </div>
   </article>
 </template>
 
 <style scoped>
+.proj-card {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gold) 4%, transparent);
+}
+
+.pc-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.pc-label i {
+  font-style: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 10px;
+}
+
+.pc-rows {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+
+.pc-rows b {
+  color: var(--gold);
+  font-weight: 600;
+  margin-right: 6px;
+}
+
 .card {
   padding: 16px 18px;
   margin-bottom: 12px;

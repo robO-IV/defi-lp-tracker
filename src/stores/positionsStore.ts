@@ -717,6 +717,8 @@ export const usePositionsStore = defineStore('positions', {
             inRange: p.status === 'in-range',
             createdAtTs: p.createdAtTimestamp,
             valueUsd: p.currentValueUsd ?? 0,
+            unclaimedFeesUsd: p.fees.totalUsd ?? 0, // for fee run-rate deltas
+            unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0), // emissions run-rate
           })),
         )
 

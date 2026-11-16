@@ -21,6 +21,38 @@ const SPARSE = 3 // fewer check-ins than this in the window → warn the average
 const fmtDaysAgo = (d: number | null) =>
     d == null ? '' : d < 1 ? 'today' : `${Math.round(d)}d ago`
 
+// ── projected revenue (aggregated across the pair's ACTIVE positions) ──
+// Sums each position's run-rate projection for a window (0 = since active).
+// Only unlocked positions contribute (runRateFor returns null otherwise).
+function pairProjection(windowDays: number): {
+    annualUsd: number; monthlyUsd: number
+    feeAnnualUsd: number; emissionsAnnualUsd: number; contributing: number
+} | null {
+    let annual = 0, feeAnnual = 0, emisAnnual = 0, contributing = 0
+    for (const p of allPositions.value) {
+        const rr = history.runRateFor(p.chain, p.id, p.principalUsd ?? null, windowDays)
+        if (rr) { annual += rr.annualUsd; feeAnnual += rr.feeAnnualUsd; emisAnnual += rr.emissionsAnnualUsd; contributing++ }
+    }
+    if (contributing === 0) return null
+    return { annualUsd: annual, monthlyUsd: annual / 12, feeAnnualUsd: feeAnnual, emissionsAnnualUsd: emisAnnual, contributing }
+}
+const projSinceActive = computed(() => pairProjection(0))
+const proj7 = computed(() => pairProjection(7))
+const proj14 = computed(() => pairProjection(14))
+const fmtUsd0 = (n: number | null) =>
+    n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+
+// aggregate $/tick capital density across IN-RANGE positions (working concentration)
+const inRangeDensityUsd = computed(() => {
+    let sum = 0
+    for (const p of allPositions.value) {
+        if (p.status !== 'in-range') continue
+        const span = p.tickUpper - p.tickLower
+        if (span > 0 && p.currentValueUsd != null) sum += p.currentValueUsd / span
+    }
+    return sum
+})
+
 // which per-NFT rows are expanded (by position id)
 const expanded = ref<Set<string>>(new Set())
 function toggle(id: string) {
@@ -137,6 +169,7 @@ const avgDays = computed(() => {
             <div>
                 <span class="label">In range (now)</span> {{ fmtPct(s.pctInRange) }}
                 <span class="sub">{{ fmtUsd(s.inRangeUsd) }} in · {{ fmtUsd(s.outRangeUsd) }} out</span>
+                <span v-if="inRangeDensityUsd > 0" class="sub">{{ fmtUsd(inRangeDensityUsd) }} / tick working</span>
             </div>
         </div>
 
@@ -160,6 +193,28 @@ const avgDays = computed(() => {
             <span v-if="(inRange14?.checkIns ?? 0) < SPARSE" class="irt-warn">⚠ thin sample — refresh more often for a
                 reliable
                 average</span>
+        </div>
+
+        <!-- projected revenue run-rates (active positions only; downtime + claims included) -->
+        <div v-if="projSinceActive || proj7 || proj14" class="proj num">
+            <span class="proj-label">Projected revenue <i class="proj-note">at current rate</i></span>
+            <span v-if="projSinceActive" class="proj-win">
+                <b>Since active</b> {{ fmtUsd0(projSinceActive.annualUsd) }}/yr · {{ fmtUsd0(projSinceActive.monthlyUsd)
+                }}/mo
+            </span>
+            <span v-if="proj7" class="proj-win">
+                <b>7d rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo
+            </span>
+            <span v-if="proj14" class="proj-win">
+                <b>14d rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+            </span>
+            <span class="proj-basis">{{ (projSinceActive ?? proj7 ?? proj14)?.contributing }} active position{{
+                ((projSinceActive ?? proj7 ?? proj14)?.contributing) === 1 ? '' : 's' }}</span>
+            <!-- fee vs emissions split (since-active basis) — emissions are temporary; keep them visible -->
+            <span v-if="projSinceActive" class="proj-split">
+                of which: {{ fmtUsd0(projSinceActive.feeAnnualUsd) }}/yr fees ·
+                <em>{{ fmtUsd0(projSinceActive.emissionsAnnualUsd) }}/yr emissions</em>
+            </span>
         </div>
 
         <!-- interactive range ladder — click a row to open its detail below -->
@@ -312,6 +367,60 @@ const avgDays = computed(() => {
     font-size: 11px;
     color: var(--amber);
 }
+
+/* projected revenue band */
+.proj {
+    margin: 8px 0 0;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--gold) 4%, transparent);
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+}
+
+.proj-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.proj-note {
+    font-style: normal;
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--muted);
+    font-size: 10px;
+}
+
+.proj-win b {
+    color: var(--gold);
+    font-weight: 600;
+    margin-right: 4px;
+}
+
+.proj-basis {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-left: auto;
+}
+
+.proj-split {
+    flex-basis: 100%;
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.proj-split em {
+    font-style: normal;
+    color: var(--amber);
+}
+
+/* emissions flagged — temporary dollars */
 
 /* variant comparison */
 .variants {

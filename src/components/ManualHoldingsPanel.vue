@@ -16,19 +16,16 @@ const mode = ref<'cash' | 'debt'>('cash')
 // ── known-token dropdown: manual registry + auto-discovered (positions + lending) ──
 const knownTokens = computed<KnownToken[]>(() => {
     const map = new Map<string, KnownToken>()
-    // auto-discovered from positions
     for (const p of positions.positions) {
         for (const t of [p.pool.token0, p.pool.token1]) {
             const key = `${p.chain}:${t.address.toLowerCase()}`
             if (!map.has(key)) map.set(key, { chain: p.chain, address: t.address.toLowerCase(), symbol: t.symbol })
         }
     }
-    // auto-discovered from Benqi lending underlyings (Avalanche)
     for (const m of lending.benqi) {
         const key = `avalanche:${m.underlyingAddress.toLowerCase()}`
         if (!map.has(key)) map.set(key, { chain: 'avalanche', address: m.underlyingAddress.toLowerCase(), symbol: m.symbol })
     }
-    // manually-remembered tokens (may add ones not auto-discovered)
     for (const t of manual.knownTokens) {
         const key = `${t.chain}:${t.address.toLowerCase()}`
         if (!map.has(key)) map.set(key, t)
@@ -45,7 +42,6 @@ const cashDate = ref(new Date().toISOString().slice(0, 10))
 const cashError = ref('')
 const cashBusy = ref(false)
 
-// pick a known token → fill address+symbol+chain
 function pickToken(e: Event) {
     const key = (e.target as HTMLSelectElement).value
     if (!key) return
@@ -109,7 +105,6 @@ function submitDebt() {
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 
-// per-holding live value + P&L
 function cashValue(c: { quantity: number; currentPriceUsd: number | null }) {
     return c.currentPriceUsd != null ? c.quantity * c.currentPriceUsd : null
 }
@@ -139,31 +134,35 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
 
             <!-- CASH -->
             <template v-if="mode === 'cash'">
-                <div class="mp-form">
-                    <select v-if="knownTokens.length" @change="pickToken" class="mp-known">
+                <!-- grid form: wraps into rows within the panel instead of stretching it -->
+                <div class="mp-form mp-form-cash">
+                    <select v-if="knownTokens.length" @change="pickToken" class="mp-field mp-span2">
                         <option value="">— known tokens —</option>
                         <option v-for="t in knownTokens" :key="t.chain + t.address" :value="`${t.chain}:${t.address}`">
                             {{ t.symbol }} ({{ chainLabel(t.chain) }})
                         </option>
                     </select>
-                    <select v-model="cashChain" class="mp-chain">
+                    <select v-model="cashChain" class="mp-field">
                         <option value="avalanche">Avalanche</option>
                         <option value="ethereum">Ethereum</option>
                     </select>
-                    <input v-model="cashAddress" placeholder="0x token address" class="num" />
-                    <input v-model="cashSymbol" placeholder="symbol" class="mp-sym" />
-                    <input v-model="cashQty" type="number" step="any" placeholder="quantity" class="num mp-qty" />
-                    <input v-model="cashDate" type="date" class="num" />
-                    <label class="mp-ltv"
+                    <input v-model="cashAddress" placeholder="0x token address" class="mp-field mp-span2 num" />
+                    <input v-model="cashSymbol" placeholder="symbol" class="mp-field num" />
+                    <input v-model="cashQty" type="number" step="any" placeholder="quantity" class="mp-field num" />
+                    <input v-model="cashDate" type="date" class="mp-field num" />
+                    <label class="mp-field mp-ltv"
                         title="Count this as collateral in your LTV. Use for assets that back leverage on a chain/protocol the tool can't read. Leave off for wallet cash you're just tracking.">
                         <input type="checkbox" v-model="cashInLtv" /> in LTV
                     </label>
-                    <button class="mp-add" :disabled="cashBusy" @click="submitCash">{{ cashBusy ? '…' : 'Add'
+                    <button class="mp-field mp-add" :disabled="cashBusy" @click="submitCash">{{ cashBusy ? '…' : 'Add'
                         }}</button>
                 </div>
                 <p class="mp-find">
                     Need an address? <a href="https://www.geckoterminal.com" target="_blank" rel="noopener">Find it on
                         GeckoTerminal ↗</a>
+                </p>
+                <p v-if="cashInLtv" class="mp-suggest">
+                    Counting this cash as LTV collateral — leave off for wallet cash you're only tracking.
                 </p>
                 <p v-if="cashError" class="mp-error">{{ cashError }}</p>
 
@@ -171,6 +170,7 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
                     <li v-for="c in manual.cash" :key="c.id">
                         <span class="mp-l-sym">{{ c.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 }) }} {{
                             c.symbol }}</span>
+                        <span v-if="c.inLtv" class="mp-ltv-tag" title="Counted as collateral in your LTV">LTV</span>
                         <span class="mp-l-val">{{ fmtUsd(cashValue(c)) }}</span>
                         <span v-if="cashPnl(c) != null" class="mp-l-pnl"
                             :class="{ pos: (cashPnl(c) ?? 0) > 0, neg: (cashPnl(c) ?? 0) < 0 }">
@@ -184,33 +184,33 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
 
             <!-- DEBT -->
             <template v-else>
-                <div class="mp-form">
-                    <input v-model="debtLabel" placeholder="label (e.g. personal loan)" class="mp-sym" />
-                    <input v-model="debtUsd" type="number" step="any" placeholder="USD amount" class="num mp-qty" />
-                    <input v-model="debtDate" type="date" class="num" />
-                    <label class="mp-ltv"
+                <div class="mp-form mp-form-debt">
+                    <input v-model="debtLabel" placeholder="label (e.g. personal loan)" class="mp-field mp-span2 num" />
+                    <input v-model="debtUsd" type="number" step="any" placeholder="USD amount" class="mp-field num" />
+                    <input v-model="debtDate" type="date" class="mp-field num" />
+                    <label class="mp-field mp-ltv"
                         title="Count this as borrowed in your LTV. Use for leverage debt on an unsupported protocol. Leave off for traditional/credit debt unrelated to your DeFi leverage.">
                         <input type="checkbox" v-model="debtInLtv" /> in LTV
                     </label>
-                    <button class="mp-add" @click="submitDebt">Add</button>
+                    <button class="mp-field mp-add" @click="submitDebt">Add</button>
                 </div>
                 <p v-if="debtInLtv" class="mp-suggest">
                     Counting this debt in LTV — consider also adding the collateral that backs it, or your LTV will read
-                    higher than reality.
+                    higher than reality. (Fiat/credit loans usually should NOT be in LTV.)
                 </p>
                 <p v-if="debtError" class="mp-error">{{ debtError }}</p>
 
                 <ul v-if="manual.debt.length" class="mp-list num">
                     <li v-for="d in manual.debt" :key="d.id">
                         <span class="mp-l-sym">{{ d.label }}</span>
-                        <span class="subtle">{{ fmtDate(d.entryTs) }}</span>
+                        <span v-if="d.inLtv" class="mp-ltv-tag" title="Counted as borrowed in your LTV">LTV</span>
+                        <span class="subtle mp-l-date">{{ fmtDate(d.entryTs) }}</span>
                         <span class="mp-l-val">{{ fmtUsd(d.usd) }}</span>
                         <button class="mp-del" @click="manual.removeDebt(d.id)" title="Remove">×</button>
                     </li>
                 </ul>
             </template>
 
-            <!-- known-token cleanup -->
             <details v-if="manual.knownTokens.length" class="mp-known-manage">
                 <summary class="subtle">Remembered tokens ({{ manual.knownTokens.length }})</summary>
                 <ul class="num">
@@ -225,24 +225,10 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
 </template>
 
 <style scoped>
-.mp-ltv {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--muted);
-    cursor: pointer;
-}
-
-.mp-suggest {
-    font-size: 11px;
-    color: var(--gold);
-    margin: 8px 0 0;
-    line-height: 1.4;
-}
-
 .manual-panel {
     min-width: 240px;
+    max-width: 440px;
+    /* keep the tool compact so it can't stretch the summary row */
 }
 
 .mp-toggle {
@@ -296,15 +282,19 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
     border-color: var(--gold);
 }
 
+/* GRID form — columns that wrap into rows inside the panel, never stretch it */
 .mp-form {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
     align-items: center;
 }
 
-.mp-form input,
-.mp-form select {
+.mp-field {
+    min-width: 0;
+    /* allow grid cells to shrink instead of overflowing */
+    width: 100%;
+    box-sizing: border-box;
     padding: 5px 8px;
     font-size: 12.5px;
     background: var(--panel);
@@ -313,35 +303,40 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
     color: var(--text);
 }
 
-.mp-form input.num {
-    width: 130px;
+.mp-span2 {
+    grid-column: 1 / -1;
 }
 
-.mp-sym {
-    width: 90px;
-}
+/* full-width rows for the long fields */
 
-.mp-qty {
-    width: 100px;
-}
-
-.mp-known,
-.mp-chain {
-    max-width: 150px;
+.mp-ltv {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+    cursor: pointer;
+    border: none;
+    background: none;
+    padding: 5px 0;
 }
 
 .mp-add {
     background: var(--gold);
     border: none;
     color: #1a1a1a;
-    border-radius: 5px;
-    padding: 5px 14px;
-    font-size: 12.5px;
     cursor: pointer;
+    font-weight: 600;
 }
 
 .mp-add:disabled {
     opacity: 0.6;
+}
+
+.mp-suggest {
+    font-size: 11px;
+    color: var(--gold);
+    margin: 8px 0 0;
+    line-height: 1.4;
 }
 
 .mp-find {
@@ -372,12 +367,16 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
 .mp-list li {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     font-size: 12.5px;
 }
 
 .mp-l-sym {
-    min-width: 110px;
+    min-width: 90px;
+}
+
+.mp-l-date {
+    font-size: 11px;
 }
 
 .mp-l-val {
@@ -390,6 +389,18 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', 
 
 .mp-l-pnl.neg {
     color: var(--red);
+}
+
+/* LTV flag — visible at a glance on each entry */
+.mp-ltv-tag {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--amber);
+    border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+    border-radius: 99px;
+    padding: 0 6px;
+    line-height: 1.5;
 }
 
 .mp-del {

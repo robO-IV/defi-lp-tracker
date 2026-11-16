@@ -104,7 +104,7 @@ const openedShort = (p: LPPosition) =>
 const sinceInRange = (p: LPPosition): string => {
     if (p.status === 'in-range') return 'now'
     const d = history.daysSinceInRange(p.chain, p.id)
-    if (d == null) return '—'
+    if (d == null) return '' // never proven in range → blank (don't report days-since-mint)
     if (d < 1) return '<1d'
     return `${Math.round(d)}d`
 }
@@ -136,32 +136,31 @@ const totalReturn = (p: LPPosition): number | null => {
     return ((unclaimed + claimed + rewards + pnl) / p.principalUsd) * 100
 }
 
-// ── fee APR per position (annualized), gated to ≥7 days old for a stable read ──
+// ── fee APR per position (annualized) — heat v2: gated by position memory ──
 const nowSec = Date.now() / 1000
 const daysHeldFor = (p: LPPosition) => (nowSec - p.createdAtTimestamp) / 86400
-const MIN_HEAT_DAYS = 3 // glow-on: ≥3 days old (tames the ×365 single-day spike)
-const DEAD_AFTER_DAYS = 7 // glow-off: out of range this long → dead (so idle positions don't out-glow live earners)
 const feeAprFor = (p: LPPosition): number | null => {
     if (p.principalUsd == null || p.principalUsd <= 0) return null
-    const days = daysHeldFor(p)
-    if (days < MIN_HEAT_DAYS) return null // too young — APR too noisy to color
 
-    // LIVENESS gate (position memory): heat is "live" while in range, or while it
-    // has been out of range for ≤14 days (cooling but recent). Past that it's
-    // DEAD — not cashflowing — regardless of lifetime fees or claims. The
-    // out-of-range clock is stamped each refresh and is fully independent of
-    // claiming, so claiming for cash never resurrects a dead position's heat.
-    if (p.status !== 'in-range') {
-        const outDays = history.daysSinceInRange(p.chain, p.id)
-        // null = never observed in range → treat as dead (seeded conservatively)
-        if (outDays == null || outDays > DEAD_AFTER_DAYS) return 0
-    }
+    // HEAT v2 gates (position memory, independent of claiming):
+    //  - UNLOCK: must have proven activity (≥2 in-range days in a 7d window).
+    //    Until proven, no heat — avoids coloring a position that's never earned.
+    //  - ALIVE: must have an in-range day in the last 7 days. Absence of a recent
+    //    in-range sighting (out of range OR just not refreshed) → dead. Claiming
+    //    never touches this.
+    const { unlocked, alive } = history.heatState(p.chain, p.id)
+    if (!unlocked) return null // unproven → neutral, not dead
+    if (!alive) return 0       // proven but gone quiet ≥7d → dead
 
-    // APR number itself = LIFETIME fees (unclaimed + claimed) ÷ principal ÷ age.
-    // Claims count as evidence of productivity; the clock above (not the fee
-    // basis) decides dead vs alive.
-    const lifetimeFees = (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id)
-    return (lifetimeFees / p.principalUsd) * (365 / days) * 100
+    // APR number = LIFETIME total yield (fees + claimed + emissions) ÷ principal
+    // ÷ age. Emissions count the same as fees for heat — an all-emissions pool
+    // (e.g. WETH/WAVAX on PHAR) is earning even with ~0 swap fees. Claims are
+    // evidence of productivity; the gates above decide dead vs alive. Yield
+    // deteriorates as a position idles (age grows, earnings flat).
+    const days = Math.max(1 / 24, daysHeldFor(p))
+    const emissionsUsd = p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
+    const lifetimeYield = (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id) + emissionsUsd
+    return (lifetimeYield / p.principalUsd) * (365 / days) * 100
 }
 
 /**
