@@ -168,7 +168,6 @@ export async function getLivePoolStateBatch(
       calls.push({ target: p.poolAddress, iface: poolIface, fn: 'feeGrowthGlobal1X128' })
     }
     const results = await multicall3(chain, calls)
-    console.log(`[pool-batch] ${chain}: ${pools.length} pools × 3 reads = ${calls.length} → 1 multicall`)
 
     for (let i = 0; i < pools.length; i++) {
       const slot0Res = results[i * 3]

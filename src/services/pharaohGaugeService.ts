@@ -1,4 +1,5 @@
-import { Contract } from 'ethers'
+import { Contract, Interface } from 'ethers'
+import { multicall3, type Call } from './multicallService'
 import { getProvider } from './blockchainService'
 
 /**
@@ -38,6 +39,106 @@ export interface GaugeReward {
     symbol: string
     amount: number // human units (decimal-adjusted)
 }
+
+export interface GaugePositionRequest {
+    poolAddress: string
+    tokenId: string
+}
+
+/** position key → that position's rewards (empty array if none / ungauged). */
+export async function fetchGaugeRewardsBatch(
+    requests: GaugePositionRequest[],
+): Promise<Map<string, GaugeReward[]>> {
+    const out = new Map<string, GaugeReward[]>()
+    const keyOf = (pool: string, tokenId: string) => `${pool.toLowerCase()}:${tokenId}`
+    for (const r of requests) out.set(keyOf(r.poolAddress, r.tokenId), []) // default empty
+    if (requests.length === 0) return out
+
+    const provider = getProvider('avalanche')
+    const voterIface = new Interface(VOTER_ABI)
+    const gaugeIface = new Interface(GAUGE_ABI)
+
+    // ── Stage 1: gaugeForPool for each UNIQUE pool (one multicall) ──
+    const uniquePools = [...new Set(requests.map((r) => r.poolAddress.toLowerCase()))]
+    const poolToGauge = new Map<string, string>() // poolLower → gaugeAddr
+    try {
+        const calls: Call[] = uniquePools.map((pool) => ({
+            target: VOTER, iface: voterIface, fn: 'gaugeForPool', args: [pool],
+        }))
+        const res = await multicall3('avalanche', calls)
+        uniquePools.forEach((pool, i) => {
+            if (res[i].success) poolToGauge.set(pool, String(res[i].value))
+        })
+    } catch (e) {
+        console.warn('[gauge-batch] stage1 (gaugeForPool) failed', (e as Error).message)
+        return out // leave all empty; caller may fall back
+    }
+
+    // keep only pools with a real gauge
+    const gaugedPools = uniquePools.filter((p) => {
+        const g = poolToGauge.get(p)
+        return g && !/^0x0+$/.test(g)
+    })
+    if (gaugedPools.length === 0) return out
+
+    // ── Stage 2: getRewardTokens for each UNIQUE gauge (one multicall) ──
+    const uniqueGauges = [...new Set(gaugedPools.map((p) => poolToGauge.get(p)!.toLowerCase()))]
+    const gaugeToTokens = new Map<string, string[]>()
+    try {
+        const calls: Call[] = uniqueGauges.map((gauge) => ({
+            target: gauge, iface: gaugeIface, fn: 'getRewardTokens',
+        }))
+        const res = await multicall3('avalanche', calls)
+        uniqueGauges.forEach((gauge, i) => {
+            if (res[i].success && Array.isArray(res[i].value)) {
+                gaugeToTokens.set(gauge, (res[i].value as string[]).map((t) => t))
+            }
+        })
+    } catch (e) {
+        console.warn('[gauge-batch] stage2 (getRewardTokens) failed', (e as Error).message)
+        return out
+    }
+
+    // ── Stage 3: earned(token, tokenId) for every (position × its gauge's tokens) ──
+    // Build a flat call list, remembering which (posKey, token) each call maps to.
+    type EarnedSlot = { posKey: string; token: string }
+    const slots: EarnedSlot[] = []
+    const earnedCalls: Call[] = []
+    for (const r of requests) {
+        const poolLower = r.poolAddress.toLowerCase()
+        const gauge = poolToGauge.get(poolLower)
+        if (!gauge || /^0x0+$/.test(gauge)) continue
+        const tokens = gaugeToTokens.get(gauge.toLowerCase()) ?? []
+        for (const token of tokens) {
+            slots.push({ posKey: keyOf(r.poolAddress, r.tokenId), token })
+            earnedCalls.push({ target: gauge, iface: gaugeIface, fn: 'earned', args: [token, r.tokenId] })
+        }
+    }
+    if (earnedCalls.length === 0) return out
+
+    let earnedRes
+    try {
+        earnedRes = await multicall3('avalanche', earnedCalls)
+    } catch (e) {
+        console.warn('[gauge-batch] stage3 (earned) failed', (e as Error).message)
+        return out
+    }
+    // decode earned results; build rewards per position (keep nonzero). Token
+    // metadata uses the existing cache (symbol/decimals fetched once per token).
+    for (let i = 0; i < slots.length; i++) {
+        const { posKey, token } = slots[i]
+        const r = earnedRes[i]
+        if (!r.success) continue
+        let raw: bigint
+        try { raw = BigInt(r.value) } catch { continue }
+        if (raw === 0n) continue
+        const meta = await tokenMeta(provider, token) // cached; at most 1 RPC pair per new token
+        const reward: GaugeReward = { token: token.toLowerCase(), symbol: meta.symbol, amount: Number(raw) / 10 ** meta.decimals }
+        out.get(posKey)!.push(reward)
+    }
+    return out
+}
+
 
 // cache reward-token metadata (symbol/decimals) — these never change
 const metaCache = new Map<string, { symbol: string; decimals: number }>()

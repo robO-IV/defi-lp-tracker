@@ -12,7 +12,7 @@ import { useLendingStore } from './lendingStore'
 import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
-import { fetchGaugeRewards, resetGaugeCache } from '../services/pharaohGaugeService'
+import { fetchGaugeRewards, fetchGaugeRewardsBatch, resetGaugeCache, type GaugeReward } from '../services/pharaohGaugeService'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 import { usePositionHistoryStore } from './positionHistoryStore'
 
@@ -683,6 +683,22 @@ export const usePositionsStore = defineStore('positions', {
           this.errors.push(`Batched tick read failed: ${(e as Error).message}. Falling back to per-position.`)
         }
 
+        // ── 2c) BATCH gauge rewards (Pharaoh/Avalanche) — 3 staged multicalls ──
+        // gaugeForPool → getRewardTokens → earned, across all positions at once,
+        // instead of per-position fan-out. Keyed `${pool}:${tokenId}`. Pricing
+        // stays per-token in the loop (CoinGecko, not RPC).
+        let gaugeBatch = new Map<string, GaugeReward[]>()
+        if (wallet.wants('avalanche', 'pharaoh')) {
+          const gaugeReqs = built
+            .filter((p) => p.chain === 'avalanche')
+            .map((p) => ({ poolAddress: p.pool.address, tokenId: p.id }))
+          try {
+            gaugeBatch = await fetchGaugeRewardsBatch(gaugeReqs)
+          } catch (e) {
+            this.errors.push(`Batched gauge read failed: ${(e as Error).message}. Falling back to per-position.`)
+          }
+        }
+
         // ── 3 + 4) per-position enrichment ─────────────────────────────────
         const enriched = await Promise.all(
           built.map(async (p) => {
@@ -715,11 +731,17 @@ export const usePositionsStore = defineStore('positions', {
               prices.historical(p.chain, p.pool.token1.address, p.createdAtTimestamp, p.pool.token1.symbol),
             ])
 
-            // gauge rewards (Pharaoh on Avalanche only). Only meaningful for
-            // Pharaoh pools; ungauged pools return []. Kept per-position so a
-            // single failure degrades only that position's rewards.
+            // gauge rewards (Pharaoh on Avalanche). Read from the batched map;
+            // only if the batch returned nothing for this position (a miss, not
+            // a genuine "no rewards") do we fall back to a per-position read.
+            // Pricing stays here (CoinGecko, not batched RPC).
             if (p.chain === 'avalanche' && wallet.wants('avalanche', 'pharaoh')) {
-              const rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
+              const gaugeKey = `${p.pool.address.toLowerCase()}:${p.id}`
+              let rawRewards = gaugeBatch.get(gaugeKey)
+              if (rawRewards === undefined) {
+                // position wasn't in the batch at all → fall back
+                rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
+              }
               p.rewards = await Promise.all(
                 rawRewards.map(async (r) => {
                   const price = await prices.current(p.chain, r.token)
