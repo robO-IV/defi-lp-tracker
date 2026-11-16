@@ -1,4 +1,5 @@
-import { Contract, JsonRpcProvider, isAddress } from 'ethers'
+import { Contract, Interface, JsonRpcProvider, isAddress } from 'ethers'
+import { multicall3, type Call } from './multicallService'
 import { CHAINS, CONTRACTS, type ChainKey } from '../config/contracts'
 
 /**
@@ -84,6 +85,60 @@ export async function getTickFeeGrowth(chain: ChainKey, poolAddress: string, tic
     feeGrowthOutside1X128: BigInt(t.feeGrowthOutside1X128),
   }
 }
+
+/** One tick request in a batch. */
+export interface TickRequest {
+  chain: ChainKey
+  poolAddress: string
+  tick: number
+}
+
+/* NOTE: Multicall3 is per - chain, so we group requests by chain and fire one
+  * batch per chain.For an Avalanche - only refresh that's a single call.
+    */
+export async function getTickFeeGrowthBatch(
+  requests: TickRequest[],
+): Promise<Map<string, TickFeeGrowth>> {
+  const out = new Map<string, TickFeeGrowth>()
+  if (requests.length === 0) return out
+
+  const poolIface = new Interface(POOL_ABI)
+  const keyOf = (pool: string, tick: number) => `${pool.toLowerCase()}:${tick}`
+
+  // group by chain (Multicall3 is a per-chain contract)
+  const byChain = new Map<ChainKey, TickRequest[]>()
+  for (const r of requests) {
+    if (!byChain.has(r.chain)) byChain.set(r.chain, [])
+    byChain.get(r.chain)!.push(r)
+  }
+
+  for (const [chain, reqs] of byChain) {
+    const calls: Call[] = reqs.map((r) => ({
+      target: r.poolAddress,
+      iface: poolIface,
+      fn: 'ticks',
+      args: [r.tick],
+    }))
+    const results = await multicall3(chain, calls)
+    for (let i = 0; i < reqs.length; i++) {
+      const res = results[i]
+      if (!res.success) continue // failed tick read → absent (caller handles null)
+      // ticks() returns a tuple; feeGrowthOutside0/1 are indices 2 & 3
+      const t = res.value as any
+      out.set(keyOf(reqs[i].poolAddress, reqs[i].tick), {
+        feeGrowthOutside0X128: BigInt(t[2]),
+        feeGrowthOutside1X128: BigInt(t[3]),
+      })
+    }
+  }
+  return out
+}
+
+/** Key helper so the refresh loop can look up a batched result. */
+export function tickKey(poolAddress: string, tick: number): string {
+  return `${poolAddress.toLowerCase()}:${tick}`
+}
+
 
 // ── Fallback: enumerate positions directly from the NFP manager ─────────────
 export async function enumeratePositionIds(chain: ChainKey, nfpAddress: string, owner: string): Promise<bigint[]> {

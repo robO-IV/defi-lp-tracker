@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import type { LPPosition, Dex } from '../types/positions'
 import { fetchAllPositions } from '../services/subgraphService'
 import { buildPosition, enrichPosition } from '../services/positionCalculator'
-import { getLivePoolState, getTickFeeGrowth, type LivePoolState, type TickFeeGrowth } from '../services/blockchainService'
+import { getLivePoolState, getTickFeeGrowth, getTickFeeGrowthBatch, tickKey, type LivePoolState, type TickFeeGrowth, type TickRequest } from '../services/blockchainService'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
@@ -654,6 +654,24 @@ export const usePositionsStore = defineStore('positions', {
           }),
         )
 
+        // ── 2b) BATCH all tick fee-growth reads into one Multicall3 per chain ──
+        // (2 ticks × N positions → 1 call). Only for active positions whose pool
+        // state loaded. Falls back to per-position reads inside the loop if a
+        // tick is missing from the batch.
+        const tickRequests: TickRequest[] = []
+        for (const p of built) {
+          if (p.liquidity > 0n && liveByPool.get(`${p.chain}:${p.pool.address}`)) {
+            tickRequests.push({ chain: p.chain, poolAddress: p.pool.address, tick: p.tickLower })
+            tickRequests.push({ chain: p.chain, poolAddress: p.pool.address, tick: p.tickUpper })
+          }
+        }
+        let tickBatch = new Map<string, TickFeeGrowth>()
+        try {
+          tickBatch = await getTickFeeGrowthBatch(tickRequests)
+        } catch (e) {
+          this.errors.push(`Batched tick read failed: ${(e as Error).message}. Falling back to per-position.`)
+        }
+
         // ── 3 + 4) per-position enrichment ─────────────────────────────────
         const enriched = await Promise.all(
           built.map(async (p) => {
@@ -662,13 +680,20 @@ export const usePositionsStore = defineStore('positions', {
             let lowerFG: TickFeeGrowth | null = null
             let upperFG: TickFeeGrowth | null = null
             if (live && p.liquidity > 0n) {
-              try {
-                ;[lowerFG, upperFG] = await Promise.all([
-                  getTickFeeGrowth(p.chain, p.pool.address, p.tickLower),
-                  getTickFeeGrowth(p.chain, p.pool.address, p.tickUpper),
-                ])
-              } catch {
-                this.errors.push(`Tick read failed for position #${p.id}; uncollected fees omitted.`)
+              // read from the batch; fall back to a single call only if absent
+              lowerFG = tickBatch.get(tickKey(p.pool.address, p.tickLower)) ?? null
+              upperFG = tickBatch.get(tickKey(p.pool.address, p.tickUpper)) ?? null
+              if (lowerFG == null || upperFG == null) {
+                try {
+                  const [lo, up] = await Promise.all([
+                    lowerFG ?? getTickFeeGrowth(p.chain, p.pool.address, p.tickLower),
+                    upperFG ?? getTickFeeGrowth(p.chain, p.pool.address, p.tickUpper),
+                  ])
+                  lowerFG = lo
+                  upperFG = up
+                } catch {
+                  this.errors.push(`Tick read failed for position #${p.id}; uncollected fees omitted.`)
+                }
               }
             }
 
