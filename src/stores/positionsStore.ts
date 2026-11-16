@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import type { LPPosition, Dex } from '../types/positions'
 import { fetchAllPositions } from '../services/subgraphService'
 import { buildPosition, enrichPosition } from '../services/positionCalculator'
-import { getLivePoolState, getTickFeeGrowth, getTickFeeGrowthBatch, tickKey, type LivePoolState, type TickFeeGrowth, type TickRequest } from '../services/blockchainService'
+import { getLivePoolState, getLivePoolStateBatch, getTickFeeGrowth, getTickFeeGrowthBatch, tickKey, type LivePoolState, type TickFeeGrowth, type TickRequest } from '../services/blockchainService'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
 import { fetchPharaohPositions } from '../services/pharaohService'
@@ -643,15 +643,26 @@ export const usePositionsStore = defineStore('positions', {
               .map((p) => [`${p.chain}:${p.pool.address}`, { chain: p.chain, address: p.pool.address }]),
           ).values(),
         ]
-        const liveByPool = new Map<string, LivePoolState>()
+        // BATCH live pool state (slot0 + 2 globals × pools → 1 Multicall3 per chain)
+        let liveByPool = new Map<string, LivePoolState>()
+        try {
+          liveByPool = await getLivePoolStateBatch(
+            activePools.map(({ chain, address }) => ({ chain, poolAddress: address })),
+          )
+        } catch (e) {
+          this.errors.push(`Batched pool read failed: ${(e as Error).message}. Falling back to per-pool.`)
+        }
+        // fallback: fetch any pool the batch didn't return
         await Promise.all(
-          activePools.map(async ({ chain, address }) => {
-            try {
-              liveByPool.set(`${chain}:${address}`, await getLivePoolState(chain, address))
-            } catch (e) {
-              this.errors.push(`RPC pool read failed (${chain} ${address.slice(0, 10)}…): ${(e as Error).message}`)
-            }
-          }),
+          activePools
+            .filter(({ chain, address }) => !liveByPool.has(`${chain}:${address}`))
+            .map(async ({ chain, address }) => {
+              try {
+                liveByPool.set(`${chain}:${address}`, await getLivePoolState(chain, address))
+              } catch (e) {
+                this.errors.push(`RPC pool read failed (${chain} ${address.slice(0, 10)}…): ${(e as Error).message}`)
+              }
+            }),
         )
 
         // ── 2b) BATCH all tick fee-growth reads into one Multicall3 per chain ──

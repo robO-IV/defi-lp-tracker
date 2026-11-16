@@ -139,6 +139,53 @@ export function tickKey(poolAddress: string, tick: number): string {
   return `${poolAddress.toLowerCase()}:${tick}`
 }
 
+/** One pool to read live state for, in a batch. */
+export interface PoolStateRequest {
+  chain: ChainKey
+  poolAddress: string
+}
+export async function getLivePoolStateBatch(
+  requests: PoolStateRequest[],
+): Promise<Map<string, LivePoolState>> {
+  const out = new Map<string, LivePoolState>()
+  if (requests.length === 0) return out
+
+  const poolIface = new Interface(POOL_ABI)
+
+  // group by chain (Multicall3 is per-chain)
+  const byChain = new Map<ChainKey, PoolStateRequest[]>()
+  for (const r of requests) {
+    if (!byChain.has(r.chain)) byChain.set(r.chain, [])
+    byChain.get(r.chain)!.push(r)
+  }
+
+  for (const [chain, pools] of byChain) {
+    // 3 calls per pool, in a fixed order: slot0, g0, g1
+    const calls: Call[] = []
+    for (const p of pools) {
+      calls.push({ target: p.poolAddress, iface: poolIface, fn: 'slot0' })
+      calls.push({ target: p.poolAddress, iface: poolIface, fn: 'feeGrowthGlobal0X128' })
+      calls.push({ target: p.poolAddress, iface: poolIface, fn: 'feeGrowthGlobal1X128' })
+    }
+    const results = await multicall3(chain, calls)
+    console.log(`[pool-batch] ${chain}: ${pools.length} pools × 3 reads = ${calls.length} → 1 multicall`)
+
+    for (let i = 0; i < pools.length; i++) {
+      const slot0Res = results[i * 3]
+      const g0Res = results[i * 3 + 1]
+      const g1Res = results[i * 3 + 2]
+      if (!slot0Res.success || !g0Res.success || !g1Res.success) continue // incomplete → skip (fallback)
+      const slot0 = slot0Res.value as any // tuple: sqrtPriceX96[0], tick[1], ...
+      out.set(`${chain}:${pools[i].poolAddress}`, {
+        tick: Number(slot0[1]),
+        sqrtPriceX96: BigInt(slot0[0]),
+        feeGrowthGlobal0X128: BigInt(g0Res.value),
+        feeGrowthGlobal1X128: BigInt(g1Res.value),
+      })
+    }
+  }
+  return out
+}
 
 // ── Fallback: enumerate positions directly from the NFP manager ─────────────
 export async function enumeratePositionIds(chain: ChainKey, nfpAddress: string, owner: string): Promise<bigint[]> {
