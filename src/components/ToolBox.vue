@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // Toolbox — planning tools that are API-light and value-added: things you run
 // BEFORE committing capital, or to reason about a position, without hammering
-// rate-limited endpoints. Scaffolded now; built out over time.
+// rate-limited endpoints.
+import PairEntryPlanner from './PairEntryPlanner.vue'
 </script>
 
 <template>
@@ -14,19 +15,11 @@
             </p>
         </header>
 
-        <div class="tb-grid">
-            <article class="tb-card">
-                <div class="tb-card-head">
-                    <strong>Ratio planner</strong>
-                    <span class="tb-soon">planned</span>
-                </div>
-                <p>
-                    For a target price range on a pair, compute the token ratio you'd need to deposit (e.g.
-                    "to open this p33/USDC range you'd supply 35% p33 / 65% USDC"), and how much of each token a
-                    given dollar amount buys into that position.
-                </p>
-            </article>
+        <!-- Pair Entry Planner — the first live tool -->
+        <PairEntryPlanner />
 
+        <h3 class="tb-coming">Coming next</h3>
+        <div class="tb-grid">
             <article class="tb-card">
                 <div class="tb-card-head">
                     <strong>Pre-entry simulation</strong>
@@ -129,5 +122,13 @@
 .tb-note {
     margin: 18px 0 0;
     font-size: 12px;
+}
+
+.tb-coming {
+    margin: 28px 0 10px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
 }
 </style>

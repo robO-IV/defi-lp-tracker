@@ -96,12 +96,18 @@ export async function primeCurrentPrices(chain: ChainKey, addresses: string[]): 
 }
 
 /** Current USD price for a token by contract address. Returns null if unknown to CG. */
-export async function getCurrentPrice(chain: ChainKey, tokenAddress: string): Promise<number | null> {
+export async function getCurrentPrice(
+  chain: ChainKey,
+  tokenAddress: string,
+  forceFresh = false,   // ← new: skip the TTL cache, fetch live
+): Promise<number | null> {
   const platform = CHAINS[chain].coingeckoPlatform
   const addr = tokenAddress.toLowerCase()
   const cacheKey = `cur:${platform}:${addr}`
-  const cached = getCachedCurrent(cacheKey)
-  if (cached != null) return cached
+  if (!forceFresh) {
+    const cached = getCachedCurrent(cacheKey)
+    if (cached != null) return cached
+  }
 
   try {
     const data = await cgGet<Record<string, { usd?: number }>>(`/simple/token_price/${platform}`, {
@@ -114,6 +120,11 @@ export async function getCurrentPrice(chain: ChainKey, tokenAddress: string): Pr
   } catch {
     return null
   }
+}
+export function getCurrentPriceAge(chain: ChainKey, tokenAddress: string): number | null {
+  const platform = CHAINS[chain].coingeckoPlatform
+  const hit = memCur.get(`cur:${platform}:${tokenAddress.toLowerCase()}`)
+  return hit ? Date.now() - hit.ts : null
 }
 
 /**

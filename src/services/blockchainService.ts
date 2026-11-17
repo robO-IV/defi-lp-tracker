@@ -93,9 +93,10 @@ export interface TickRequest {
   tick: number
 }
 
-/* NOTE: Multicall3 is per - chain, so we group requests by chain and fire one
-  * batch per chain.For an Avalanche - only refresh that's a single call.
-    */
+/**
+ * Batched tick fee-growth reads. Multicall3 is per-chain, so we group requests
+ * by chain and fire one batch per chain. (2×N calls → 1 per chain.)
+ */
 export async function getTickFeeGrowthBatch(
   requests: TickRequest[],
 ): Promise<Map<string, TickFeeGrowth>> {
@@ -184,6 +185,86 @@ export async function getLivePoolStateBatch(
     }
   }
   return out
+}
+
+// ── Pool metadata (for the Entry Planner) ───────────────────────────────────
+// Read tokens, tick spacing, fee, and current price from a pool address alone,
+// so a user can add any V3-style pool by address without entering token data.
+
+const POOL_META_ABI = [
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function tickSpacing() view returns (int24)',
+  'function fee() view returns (uint24)',
+  'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
+]
+
+const ERC20_META_MINI = [
+  'function symbol() view returns (string)',
+  'function decimals() view returns (uint8)',
+]
+
+export interface PoolMeta {
+  pool: string
+  token0: string
+  token1: string
+  symbol0: string
+  symbol1: string
+  decimals0: number
+  decimals1: number
+  tickSpacing: number
+  feeTier: number      // hundredths of a bip (3000 = 0.30%)
+  currentTick: number
+  sqrtPriceX96: bigint
+}
+
+/**
+ * Read a pool's metadata (tokens, tick spacing, fee, current price) + each
+ * token's symbol/decimals. Two multicalls: one for the pool, one for the two
+ * tokens' metadata. Throws if the pool address isn't a readable V3-style pool.
+ */
+export async function getPoolMeta(chain: ChainKey, poolAddress: string): Promise<PoolMeta> {
+  const poolIface = new Interface(POOL_META_ABI)
+  const poolCalls: Call[] = [
+    { target: poolAddress, iface: poolIface, fn: 'token0' },
+    { target: poolAddress, iface: poolIface, fn: 'token1' },
+    { target: poolAddress, iface: poolIface, fn: 'tickSpacing' },
+    { target: poolAddress, iface: poolIface, fn: 'fee' },
+    { target: poolAddress, iface: poolIface, fn: 'slot0' },
+  ]
+  const pr = await multicall3(chain, poolCalls)
+  if (!pr[0].success || !pr[1].success || !pr[4].success) {
+    throw new Error('Not a readable V3-style pool at that address (token0/token1/slot0 failed).')
+  }
+  const token0 = String(pr[0].value)
+  const token1 = String(pr[1].value)
+  const tickSpacing = pr[2].success ? Number(pr[2].value) : 0
+  const feeTier = pr[3].success ? Number(pr[3].value) : 0
+  const slot0 = pr[4].value as any
+
+  // token symbols + decimals (one more multicall)
+  const ercIface = new Interface(ERC20_META_MINI)
+  const tokCalls: Call[] = [
+    { target: token0, iface: ercIface, fn: 'symbol' },
+    { target: token0, iface: ercIface, fn: 'decimals' },
+    { target: token1, iface: ercIface, fn: 'symbol' },
+    { target: token1, iface: ercIface, fn: 'decimals' },
+  ]
+  const tr = await multicall3(chain, tokCalls)
+
+  return {
+    pool: poolAddress,
+    token0: token0.toLowerCase(),
+    token1: token1.toLowerCase(),
+    symbol0: tr[0].success ? String(tr[0].value) : token0.slice(0, 6),
+    symbol1: tr[2].success ? String(tr[2].value) : token1.slice(0, 6),
+    decimals0: tr[1].success ? Number(tr[1].value) : 18,
+    decimals1: tr[3].success ? Number(tr[3].value) : 18,
+    tickSpacing,
+    feeTier,
+    currentTick: Number(slot0[1]),
+    sqrtPriceX96: BigInt(slot0[0]),
+  }
 }
 
 // ── Fallback: enumerate positions directly from the NFP manager ─────────────
