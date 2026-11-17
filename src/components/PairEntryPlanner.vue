@@ -260,7 +260,31 @@ function saveState() {
 // autosave on any input change
 watch([chain, poolAddress, mode, have0, have1, cashUsd, targetPct0, targetUsd, lowerPrice, upperPrice, priceOverride, inverted], saveState)
 
+// handoff from Pool Discovery: a pending pool to load, overriding saved state
+const PENDING_KEY = 'lp:entryPlanner:pendingPool'
+async function loadPendingPool(): Promise<boolean> {
+    try {
+        const raw = localStorage.getItem(PENDING_KEY)
+        if (!raw) return false
+        localStorage.removeItem(PENDING_KEY) // consume once
+        const p = JSON.parse(raw)
+        if (p?.address) {
+            chain.value = p.chain ?? 'avalanche'
+            poolAddress.value = p.address
+            // fresh pool from discovery → clear any stale range so it re-seeds
+            lowerPrice.value = ''; upperPrice.value = ''
+            await loadPool()
+            return true
+        }
+    } catch { /* ignore */ }
+    return false
+}
+// parent (Toolbox) calls this when switching to the planner after a discovery handoff
+defineExpose({ loadPendingPool })
+
 onMounted(async () => {
+    // a pending pool from discovery wins over restored state
+    if (await loadPendingPool()) return
     try {
         const raw = localStorage.getItem(LS_KEY)
         if (!raw) return
@@ -272,7 +296,6 @@ onMounted(async () => {
         targetPct0.value = s.targetPct0 ?? '50'; targetUsd.value = s.targetUsd ?? ''
         lowerPrice.value = s.lowerPrice ?? ''; upperPrice.value = s.upperPrice ?? ''
         priceOverride.value = s.priceOverride ?? ''; inverted.value = !!s.inverted
-        // re-load the pool so meta/price are live again
         if (poolAddress.value) await loadPool()
     } catch { /* corrupt state — ignore */ }
 })

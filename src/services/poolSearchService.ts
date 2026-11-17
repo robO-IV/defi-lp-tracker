@@ -1,0 +1,353 @@
+import axios from 'axios'
+import { SUBGRAPH_IDS, subgraphUrl, type ChainKey } from '../config/contracts'
+import type { Dex } from '../types/positions'
+
+/**
+ * poolSearchService — discover pools from a dex's subgraph (shared by the
+ * Discovery tool AND the Entry Planner's pool search; they're separate tools
+ * on this one service).
+ *
+ * Schema divergence (mapped Nov 2026):
+ *  - Uniswap V3 (Eth, and Avax deployment): rich — totalValueLockedUSD,
+ *    volumeUSD, feeTier, tokens. Full discovery metrics.
+ *  - Pharaoh CL (Ramses fork, Avax): lean — id, feeTier, liquidity, tokens.
+ *    NO USD aggregates. Rank/search on liquidity.
+ * The normalized PoolResult carries USD metrics as OPTIONAL; lean dexes leave
+ * them null and the UI shows liquidity instead.
+ *
+ * Results are CACHED (memory + localStorage, short TTL) per (dex, chain, query)
+ * so repeat searches are instant and cheap — the resource-sparing design.
+ */
+
+export interface PoolResult {
+    address: string
+    chain: ChainKey
+    dex: Dex
+    token0: { address: string; symbol: string }
+    token1: { address: string; symbol: string }
+    feeTier: number           // hundredths of a bip (3000 = 0.30%)
+    tvlUsd: number | null     // null when the dex's schema lacks it (Pharaoh)
+    volumeUsd: number | null  // CUMULATIVE all-time volume; null when lacking
+    // trailing-window volume (summed from daily data); null when the schema has
+    // no poolDayData or the dex is lean. These are the decision-relevant numbers.
+    vol24hUsd: number | null
+    vol7dUsd: number | null
+    vol30dUsd: number | null
+    liquidity: string         // raw liquidity (always present)
+}
+
+// anchor tokens for lean-dex (Pharaoh) default view — symbol families so
+// spelling variants (WETH/WETH.e, BTC/BTC.b/WBTC) still match.
+const ANCHOR_SYMBOL_FAMILIES: string[][] = [
+    ['wavax', 'avax'],
+    ['usdc', 'usdc.e'],
+    ['usdt', 'usdt.e'],
+    ['weth', 'weth.e', 'eth'],
+    ['btc', 'btc.b', 'wbtc', 'wbtc.e'],
+]
+const ANCHOR_SET = new Set(ANCHOR_SYMBOL_FAMILIES.flat())
+function isAnchorSymbol(sym: string): boolean {
+    return ANCHOR_SET.has(sym.toLowerCase().trim())
+}
+
+// which (dex, chain) pairs are searchable, and which subgraph serves each
+interface SearchTarget {
+    dex: Dex
+    chain: ChainKey
+    subgraphId: string
+    rich: boolean // does the schema expose USD aggregates (TVL/volume)?
+}
+
+// once a target's schema richness is actually observed (via a failed rich
+// query that fell back to lean), remember it so we don't re-probe every search.
+const richnessOverride = new Map<string, boolean>()
+
+export function searchTargets(): SearchTarget[] {
+    const t: SearchTarget[] = []
+    const eth = SUBGRAPH_IDS.uniswapV3Ethereum
+    const avaxUni = SUBGRAPH_IDS.uniswapV3Avalanche
+    const phar = SUBGRAPH_IDS.pharaohV3Avalanche
+    const isReal = (id: string) => id && !id.startsWith('TODO')
+
+    const withOverride = (st: SearchTarget): SearchTarget => {
+        const o = richnessOverride.get(st.subgraphId)
+        return o == null ? st : { ...st, rich: o }
+    }
+
+    if (isReal(eth)) t.push(withOverride({ dex: 'uniswap-v3', chain: 'ethereum', subgraphId: eth, rich: true }))
+    if (isReal(avaxUni)) t.push(withOverride({ dex: 'uniswap-v3', chain: 'avalanche', subgraphId: avaxUni, rich: true }))
+    if (isReal(phar)) t.push(withOverride({ dex: 'pharaoh-cl', chain: 'avalanche', subgraphId: phar, rich: false }))
+    return t
+}
+
+/** dex+chain combos available, for the UI selectors. */
+export function availableDexChains(): { dex: Dex; chain: ChainKey }[] {
+    return searchTargets().map((t) => ({ dex: t.dex, chain: t.chain }))
+}
+
+function targetFor(dex: Dex, chain: ChainKey): SearchTarget | null {
+    return searchTargets().find((t) => t.dex === dex && t.chain === chain) ?? null
+}
+
+// ── cache ──
+const CACHE_TTL_MS = 10 * 60_000 // 10 min — pool rankings barely move
+const LS_KEY = 'lp:poolSearch:v1'
+interface CacheEntry { ts: number; results: PoolResult[] }
+const mem = new Map<string, CacheEntry>()
+try {
+    const stored = JSON.parse(localStorage.getItem(LS_KEY) ?? '{}') as Record<string, CacheEntry>
+    for (const [k, v] of Object.entries(stored)) mem.set(k, v)
+} catch { /* ignore */ }
+function cacheKey(dex: Dex, chain: ChainKey, query: string) {
+    return `${dex}:${chain}:${query.toLowerCase().trim()}`
+}
+function getCached(key: string): PoolResult[] | null {
+    const hit = mem.get(key)
+    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) return hit.results
+    return null
+}
+function setCached(key: string, results: PoolResult[]) {
+    mem.set(key, { ts: Date.now(), results })
+    try {
+        const obj: Record<string, CacheEntry> = {}
+        for (const [k, v] of mem) obj[k] = v
+        localStorage.setItem(LS_KEY, JSON.stringify(obj))
+    } catch { /* quota — memory still works */ }
+}
+
+async function gql<T>(subgraphId: string, query: string, variables: Record<string, unknown>): Promise<T> {
+    const res = await axios.post(
+        subgraphUrl(subgraphId),
+        { query, variables },
+        { headers: { 'Content-Type': 'application/json' }, timeout: 20_000 },
+    )
+    if (res.data.errors?.length) throw new Error(res.data.errors[0].message)
+    return res.data.data as T
+}
+
+type RawPool = {
+    id: string
+    feeTier: string
+    liquidity: string
+    totalValueLockedUSD?: string
+    volumeUSD?: string
+    token0: { id: string; symbol: string }
+    token1: { id: string; symbol: string }
+}
+
+function normalize(p: RawPool, t: SearchTarget): PoolResult {
+    return {
+        address: p.id,
+        chain: t.chain,
+        dex: t.dex,
+        token0: { address: p.token0.id, symbol: p.token0.symbol },
+        token1: { address: p.token1.id, symbol: p.token1.symbol },
+        feeTier: Number(p.feeTier),
+        tvlUsd: p.totalValueLockedUSD != null ? Number(p.totalValueLockedUSD) : null,
+        volumeUsd: p.volumeUSD != null ? Number(p.volumeUSD) : null,
+        vol24hUsd: null, // filled by enrichTrailingVolume for rich dexes
+        vol7dUsd: null,
+        vol30dUsd: null,
+        liquidity: p.liquidity,
+    }
+}
+
+/**
+ * For rich dexes, cumulative volumeUSD is all-time and near-useless for
+ * ranking. The decision-relevant number is RECENT volume, so we pull the last
+ * 30 days of poolDayData for the listed pools (one batched query) and sum into
+ * 24h / 7d / 30d windows. poolDayData.date is a unix day-start (seconds).
+ *
+ * Best-effort: if the subgraph lacks poolDayData, we swallow the error and
+ * leave the windows null (the UI falls back to all-time volume).
+ */
+async function enrichTrailingVolume(
+    subgraphId: string,
+    results: PoolResult[],
+): Promise<void> {
+    if (results.length === 0) return
+    const ids = results.map((r) => r.address.toLowerCase())
+    // Only the last 30 days matter. Bound the window by date (not just row count)
+    // so one ultra-active pool can't eat the whole budget and starve the rest.
+    const since = Math.floor(Date.now() / 1000) - 31 * 86_400
+    // pool_in on The Graph filters by the Pool entity's ID type (ID!), so the
+    // variable must be [ID!]!, not [String!]! — the earlier [String!] typing is
+    // what made this query throw and silently fall back to all-time volume.
+    const q = /* GraphQL */ `
+    query DayData($ids: [ID!]!, $since: Int!, $first: Int!) {
+      poolDayDatas(
+        first: $first
+        orderBy: date
+        orderDirection: desc
+        where: { pool_in: $ids, date_gte: $since }
+      ) {
+        date
+        volumeUSD
+        pool { id }
+      }
+    }
+  `
+    type DayRow = { date: number; volumeUSD: string; pool: { id: string } }
+    const data = await gql<{ poolDayDatas: DayRow[] }>(subgraphId, q, {
+        ids,
+        since,
+        first: 1000, // 30 days × up to ~33 pools; date_gte keeps it bounded
+    })
+    const rows = data.poolDayDatas ?? []
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const d1 = nowSec - 1 * 86_400
+    const d7 = nowSec - 7 * 86_400
+    const d30 = nowSec - 30 * 86_400
+    const acc = new Map<string, { v1: number; v7: number; v30: number }>()
+    for (const row of rows) {
+        const id = row.pool.id.toLowerCase()
+        const v = Number(row.volumeUSD) || 0
+        const a = acc.get(id) ?? { v1: 0, v7: 0, v30: 0 }
+        if (row.date >= d30) a.v30 += v
+        if (row.date >= d7) a.v7 += v
+        if (row.date >= d1) a.v1 += v
+        acc.set(id, a)
+    }
+    // Every pool gets a concrete number: a pool with no recent day-data rows has
+    // genuinely zero recent volume (0), never a masked all-time fallback.
+    for (const r of results) {
+        const a = acc.get(r.address.toLowerCase()) ?? { v1: 0, v7: 0, v30: 0 }
+        r.vol24hUsd = a.v1
+        r.vol7dUsd = a.v7
+        r.vol30dUsd = a.v30
+    }
+}
+
+/**
+ * Search/browse pools for a dex+chain.
+ *  - query empty → top pools (by TVL if rich, else by liquidity)
+ *  - query set → pools whose token0 OR token1 symbol contains the query
+ *    (case-insensitive), ranked the same way.
+ */
+export async function searchPools(
+    dex: Dex,
+    chain: ChainKey,
+    query = '',
+    limit = 25,
+): Promise<PoolResult[]> {
+    const t = targetFor(dex, chain)
+    if (!t) return []
+    const key = cacheKey(dex, chain, query)
+    const cached = getCached(key)
+    if (cached) return cached
+
+    // How many pools to pull from the subgraph before client-side ranking/filter:
+    //  - query: wide set to substring-filter client-side
+    //  - rich browse: over-fetch (TVL is a noisy/garbageable sort key), then
+    //    re-rank by real recent volume and trim to `limit`
+    //  - lean browse: wide set — anchor-token pairs aren't necessarily in the
+    //    top-liquidity slice, so we must scan deep to find them client-side
+    const fetchFirst = query ? 1000 : t.rich ? 150 : 1000
+
+    // Build the query for a given richness. We try `rich` first (USD fields,
+    // ranked by TVL); if the subgraph's schema lacks those fields it errors, and
+    // we retry lean (ranked by liquidity, no USD). This makes a new/unverified
+    // deployment (e.g. Uniswap on Avalanche) safe whether or not it exposes USD
+    // aggregates — rich stays cheap, lean degrades gracefully.
+    const buildQuery = (rich: boolean) => {
+        const orderBy = rich ? 'totalValueLockedUSD' : 'liquidity'
+        const usdFields = rich ? 'totalValueLockedUSD\n        volumeUSD' : ''
+        return /* GraphQL */ `
+      query Pools($first: Int!) {
+        pools(first: $first, orderBy: ${orderBy}, orderDirection: desc) {
+          id
+          feeTier
+          liquidity
+          ${usdFields}
+          token0 { id symbol }
+          token1 { id symbol }
+        }
+      }
+    `
+    }
+
+    // a schema mismatch surfaces as "does not exist in …_orderBy" / "Cannot query field …"
+    const isSchemaError = (msg: string) =>
+        /does not exist|Cannot query field|Unknown argument|No value provided for/i.test(msg)
+
+    let data: { pools: RawPool[] }
+    try {
+        data = await gql<{ pools: RawPool[] }>(t.subgraphId, buildQuery(t.rich), { first: fetchFirst })
+    } catch (e) {
+        const msg = (e as Error).message || ''
+        if (t.rich && isSchemaError(msg)) {
+            // thought it was rich; it isn't — fall back to lean, and remember that
+            // verdict so future searches of this subgraph skip the failed probe.
+            t.rich = false
+            richnessOverride.set(t.subgraphId, false)
+            data = await gql<{ pools: RawPool[] }>(t.subgraphId, buildQuery(false), { first: fetchFirst })
+        } else {
+            throw e
+        }
+    }
+    let results = (data.pools ?? []).map((p) => normalize(p, t))
+
+    if (query) {
+        const ql = query.toLowerCase()
+        results = results.filter(
+            (r) =>
+                r.token0.symbol.toLowerCase().includes(ql) ||
+                r.token1.symbol.toLowerCase().includes(ql) ||
+                r.token0.address.toLowerCase() === ql ||
+                r.token1.address.toLowerCase() === ql,
+        )
+    } else if (!t.rich) {
+        // Lean dex (Pharaoh), no query: ranking by raw liquidity surfaces junk meme
+        // pools whose units aren't comparable. Only keep pools that pair with an
+        // anchor token so the default view is a real starting set rather than noise.
+        // Token search still reaches everything.
+        results = results.filter(
+            (r) => isAnchorSymbol(r.token0.symbol) || isAnchorSymbol(r.token1.symbol),
+        )
+    }
+
+    // Rich dexes: enrich with trailing-window volume, then RANK BY RECENT VOLUME.
+    // TVL alone is a bad sort key — some pools report garbage TVL (e.g. ~$1e12),
+    // and lacking real activity should be disqualifying. Recent volume is the
+    // honest signal: real pools float up, dead/fake pools sink.
+    if (t.rich) {
+        // for a token search, trim to the top matches by TVL BEFORE enriching, so
+        // we don't fire a huge day-data query for hundreds of matches.
+        if (query) results = results.slice(0, Math.max(limit, 40))
+
+        let volumeOk = true
+        try {
+            await enrichTrailingVolume(t.subgraphId, results)
+        } catch {
+            // day-data query failed (subgraph lacks poolDayData, etc). Don't mask it
+            // as all-time volume — leave windows null and let the UI say so.
+            volumeOk = false
+            for (const r of results) { r.vol24hUsd = null; r.vol7dUsd = null; r.vol30dUsd = null }
+        }
+
+        if (volumeOk) {
+            results.sort((a, b) => (b.vol7dUsd ?? 0) - (a.vol7dUsd ?? 0))
+            // Browse view: zero recent volume is disqualifying (drops fake-TVL junk).
+            // Token search: keep every match — the user asked for that token.
+            if (!query) results = results.filter((r) => (r.vol7dUsd ?? 0) > 0)
+        } else {
+            // no volume signal — fall back to TVL order but drop obviously-garbage TVL
+            // (> $100B is not a real Uniswap pool) so junk doesn't top the list.
+            results = results.filter((r) => r.tvlUsd == null || r.tvlUsd < 100e9)
+            results.sort((a, b) => (b.tvlUsd ?? 0) - (a.tvlUsd ?? 0))
+        }
+    }
+
+    results = results.slice(0, limit)
+    setCached(key, results)
+    return results
+}
+
+/** fee tier → display %, adaptive decimals (never "0.00%"). */
+export function fmtFeeTier(ft: number): string {
+    const pct = ft / 10000
+    if (pct === 0) return '0%'
+    const d = pct >= 1 ? 2 : pct >= 0.1 ? 2 : pct >= 0.01 ? 3 : 4
+    return pct.toFixed(d).replace(/\.?0+$/, '') + '%'
+}

@@ -185,7 +185,7 @@ export const SUBGRAPH_IDS = {
   uniswapV3Ethereum: '5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV',
   // TODO(verify): Uniswap V3 on Avalanche — confirm current deployment ID at
   // https://docs.uniswap.org/api/subgraph/overview (public deployments rotate).
-  uniswapV3Avalanche: 'TODO_CONFIRM_AVALANCHE_UNIV3_SUBGRAPH_ID',
+  uniswapV3Avalanche: '3PZAsZ551zQyFc3nGdDm7R8PtJxUpKXygNgmL87DHHs7',//'TODO_CONFIRM_AVALANCHE_UNIV3_SUBGRAPH_ID',
   // "Pharaoh V3 Avalanche" on The Graph decentralized network.
   pharaohV3Avalanche: '55QMDEQcTAqkeCV1oYWbUH6wj9dETKAfcyha2iuPjATP',
 } as const

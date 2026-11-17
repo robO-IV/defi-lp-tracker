@@ -2,7 +2,19 @@
 // Toolbox — planning tools that are API-light and value-added: things you run
 // BEFORE committing capital, or to reason about a position, without hammering
 // rate-limited endpoints.
+import { ref, nextTick } from 'vue'
 import PairEntryPlanner from './PairEntryPlanner.vue'
+import PoolDiscovery from './PoolDiscovery.vue'
+
+const plannerRef = ref<InstanceType<typeof PairEntryPlanner> | null>(null)
+const plannerAnchor = ref<HTMLElement | null>(null)
+
+// Discovery hands a pool to the Planner: trigger its load + scroll it into view.
+async function onOpenPlanner() {
+    await nextTick()
+    await plannerRef.value?.loadPendingPool?.()
+    plannerAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 </script>
 
 <template>
@@ -15,8 +27,15 @@ import PairEntryPlanner from './PairEntryPlanner.vue'
             </p>
         </header>
 
-        <!-- Pair Entry Planner — the first live tool -->
-        <PairEntryPlanner />
+        <!-- Pool Discovery — separate tool, shares poolSearchService with the Planner -->
+        <PoolDiscovery @open-planner="onOpenPlanner" />
+
+        <hr class="tb-sep" />
+
+        <!-- Pair Entry Planner — the first live tool; Discovery can hand it a pool -->
+        <div ref="plannerAnchor">
+            <PairEntryPlanner ref="plannerRef" />
+        </div>
 
         <h3 class="tb-coming">Coming next</h3>
         <div class="tb-grid">
@@ -117,6 +136,12 @@ import PairEntryPlanner from './PairEntryPlanner.vue'
     font-size: 12.5px;
     line-height: 1.55;
     color: var(--muted);
+}
+
+.tb-sep {
+    border: none;
+    border-top: 1px solid var(--line);
+    margin: 24px 0;
 }
 
 .tb-note {
