@@ -13,6 +13,48 @@ const history = usePositionHistoryStore()
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
 
+// Show Fee APR only when the pair actually earns fees. For an emissions-only
+// correlated pair (0 swap fees), "Fee APR 0.0%" is noise — the emissions rate
+// is the real yield, so we suppress fees and let emissions lead.
+const FEE_EPS = 0.005 // $0.005 — treat sub-cent lifetime fees as "no fees"
+const hasFees = computed(() => (s.value.feesUsd ?? 0) > FEE_EPS)
+const showFeeApr = computed(() => hasFees.value || (s.value.feeAprPct ?? 0) > 0.05)
+
+// Unclaimed amounts BY TOKEN (qty), summed across the pair's positions — same
+// by-asset pattern the store uses for the pool view. Separated into fee tokens
+// (the pair's token0/token1) and emission/reward tokens.
+const AMT_EPS = 1e-9
+function sortedAssets(m: Map<string, number>) {
+    return [...m.entries()]
+        .filter(([, amt]) => amt > AMT_EPS)
+        .map(([symbol, amount]) => ({ symbol, amount }))
+        .sort((a, b) => b.amount - a.amount)
+}
+const unclaimedFeeAssets = computed(() => {
+    const m = new Map<string, number>()
+    for (const p of allPositions.value) {
+        m.set(p.pool.token0.symbol, (m.get(p.pool.token0.symbol) ?? 0) + (p.fees.uncollectedToken0 ?? 0))
+        m.set(p.pool.token1.symbol, (m.get(p.pool.token1.symbol) ?? 0) + (p.fees.uncollectedToken1 ?? 0))
+    }
+    return sortedAssets(m)
+})
+const unclaimedEmissionAssets = computed(() => {
+    const m = new Map<string, number>()
+    for (const p of allPositions.value) {
+        for (const r of p.rewards) m.set(r.symbol, (m.get(r.symbol) ?? 0) + (r.amount ?? 0))
+    }
+    return sortedAssets(m)
+})
+// compact token-qty label, e.g. "1.23 PHAR · 0.004 WETH.e"
+function fmtQty(n: number): string {
+    if (n >= 1000) return n.toLocaleString('en-US', { maximumFractionDigits: 0 })
+    if (n >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 2 })
+    return n.toPrecision(2)
+}
+function qtyLabel(assets: { symbol: string; amount: number }[]): string {
+    return assets.map((a) => `${fmtQty(a.amount)} ${a.symbol}`).join(' · ')
+}
+
 // position keys for the pair-level memory stats
 const pairKeys = computed(() => allPositions.value.map((p) => ({ chain: p.chain, id: p.id })))
 const inRange7 = computed(() => history.pairInRangeStats(pairKeys.value, 7))
@@ -134,7 +176,7 @@ const avgDays = computed(() => {
             <div>
                 <span class="label">P&amp;L</span>
                 <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
-                    }}</span>
+                }}</span>
                 <span class="sub">capital only</span>
             </div>
             <div>
@@ -146,9 +188,14 @@ const avgDays = computed(() => {
             <div>
                 <span class="label">Fees (unclaimed · claimed)</span>
                 {{ fmtUsd(s.unclaimedFeesUsd) }} · {{ fmtUsd(s.claimedUsd) }}
-                <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions</span>
+                <span v-if="unclaimedFeeAssets.length" class="sub qty">{{ qtyLabel(unclaimedFeeAssets) }}</span>
+                <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions<template
+                        v-if="unclaimedEmissionAssets.length"> · {{ qtyLabel(unclaimedEmissionAssets)
+                        }}</template></span>
             </div>
-            <div>
+            <!-- Fee APR: suppressed when there are no fees — an emissions-only pair's
+                 value is its emissions rate, so showing "0.0%" is noise. -->
+            <div v-if="showFeeApr">
                 <span class="label">Fee APR</span>
                 <span class="pos">{{ fmtApr(s.feeAprPct) }}</span>
                 <span class="sub">annualized</span>
@@ -156,14 +203,14 @@ const avgDays = computed(() => {
             <div v-if="(s.emissionsAprPct ?? 0) > 0">
                 <span class="label">Emissions APR</span>
                 <span class="pos">{{ fmtApr(s.emissionsAprPct) }}</span>
-                <span class="sub">annualized</span>
+                <span class="sub">annualized<template v-if="!showFeeApr"> · this pair's yield</template></span>
             </div>
             <div>
                 <span class="label">Earned (realized)</span>
                 {{ fmtPct(realizedPct) }}
                 <span class="sub">
                     {{ fmtUsd(s.unclaimedPlusRewardsUsd) }}<template v-if="avgDays != null"> over ~{{ fmtDays(avgDays)
-                        }}</template>
+                    }}</template>
                 </span>
             </div>
             <div>
@@ -309,6 +356,11 @@ const avgDays = computed(() => {
     font-size: 10.5px;
     color: var(--muted);
     margin-top: 1px;
+}
+
+.pair-metrics .sub.qty {
+    color: color-mix(in srgb, var(--text) 70%, var(--muted));
+    font-family: var(--mono, monospace);
 }
 
 .pair-metrics .pos {

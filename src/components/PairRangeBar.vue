@@ -136,43 +136,53 @@ const totalReturn = (p: LPPosition): number | null => {
     return ((unclaimed + claimed + rewards + pnl) / p.principalUsd) * 100
 }
 
-// ── fee APR per position (annualized) — heat v2: gated by position memory ──
+// ── yield APR per position (annualized) — heat v2: gated by position memory ──
+// Despite the legacy name, this is TOTAL yield (fees + claimed + emissions), so
+// an all-emissions pool (e.g. WETH.e/WAVAX on PHAR) still reads as earning.
 const nowSec = Date.now() / 1000
 const daysHeldFor = (p: LPPosition) => (nowSec - p.createdAtTimestamp) / 86400
-const feeAprFor = (p: LPPosition): number | null => {
+
+// Heat state per position, carrying BOTH the APR and whether it's alive, so the
+// color layer can give an alive floor (minimum glow = "it's live") independent
+// of how high the yield ramps. Returns null when there's nothing to color
+// (unproven or no principal).
+interface PosHeat { apr: number; alive: boolean }
+const heatFor = (p: LPPosition): PosHeat | null => {
     if (p.principalUsd == null || p.principalUsd <= 0) return null
 
     // HEAT v2 gates (position memory, independent of claiming):
-    //  - UNLOCK: must have proven activity (≥2 in-range days in a 7d window).
-    //    Until proven, no heat — avoids coloring a position that's never earned.
-    //  - ALIVE: must have an in-range day in the last 7 days. Absence of a recent
-    //    in-range sighting (out of range OR just not refreshed) → dead. Claiming
-    //    never touches this.
+    //  - UNLOCK: proven activity (≥2 in-range days in a 7d window). Until proven,
+    //    no heat at all — avoids coloring a position that's never earned.
+    //  - ALIVE: an in-range day in the last 7 days. Absence of a recent in-range
+    //    sighting (out of range OR just not refreshed) → dead/matte.
     const { unlocked, alive } = history.heatState(p.chain, p.id)
-    if (!unlocked) return null // unproven → neutral, not dead
-    if (!alive) return 0       // proven but gone quiet ≥7d → dead
+    if (!unlocked) return null // unproven → neutral (no tint)
+    if (!alive) return { apr: 0, alive: false } // proven but quiet ≥7d → dead/matte
 
-    // APR number = LIFETIME total yield (fees + claimed + emissions) ÷ principal
-    // ÷ age. Emissions count the same as fees for heat — an all-emissions pool
-    // (e.g. WETH/WAVAX on PHAR) is earning even with ~0 swap fees. Claims are
-    // evidence of productivity; the gates above decide dead vs alive. Yield
-    // deteriorates as a position idles (age grows, earnings flat).
+    // APR = LIFETIME total yield (fees + claimed + emissions) ÷ principal ÷ age.
+    // Deteriorates as a position idles (age grows, earnings flat).
     const days = Math.max(1 / 24, daysHeldFor(p))
     const emissionsUsd = p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
     const lifetimeYield = (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id) + emissionsUsd
-    return (lifetimeYield / p.principalUsd) * (365 / days) * 100
+    const apr = (lifetimeYield / p.principalUsd) * (365 / days) * 100
+    return { apr, alive: true }
 }
 
 /**
- * Heat color from OBJECTIVE fee APR (same APR → same color across time, for
- * forecasting). Continuous gradient, no blue — warms amber → gold → red:
- *   ≤30% APR → dead / barely warm   — out-of-range & non-earning land here
- *   30%      → amber
- *   80%      → gold
- *   240%     → red (hot ceiling; 240% APR = 20%/month, the stretch goal)
- * Below 30% stays near-dead so only genuinely productive positions glow.
- * Returns null (no tint) when apr is null (young/unmeasurable) or ~0.
+ * Heat color from total-yield APR (same APR → same color across time, for
+ * forecasting). Two layers:
+ *   1. ALIVE FLOOR — any unlocked + alive position gets at least a dim ember,
+ *      even at low APR. Proof-of-life: a healthy correlated/emissions pair (e.g.
+ *      WETH.e/WAVAX earning ~16% emissions) should never read as dead just
+ *      because it's below the fee-farming band. Brightens from the floor up to
+ *      the ramp entry as APR climbs 0 → 30%.
+ *   2. YIELD RAMP — above 30% the warm band takes over: amber → gold → orange,
+ *      brightness tracking how hot the yield is (30% → 240%).
+ * Returns null (matte, no tint) only when apr is null (unproven) or the position
+ * is DEAD (proven but no in-range day in 7d).
  */
+// alive floor ember (dim, cool amber) → ramp entry. Everything below HEAT_STOPS[0].
+const ALIVE_FLOOR_RGB: [number, number, number] = [150, 110, 52] // dim ember
 // amber → gold → orange (no red — red reads as "bad" and collides with P&L)
 const HEAT_STOPS: { at: number; rgb: [number, number, number] }[] = [
     { at: 30, rgb: [200, 146, 58] },   // amber (entry of the warm band)
@@ -181,33 +191,40 @@ const HEAT_STOPS: { at: number; rgb: [number, number, number] }[] = [
     { at: 240, rgb: [236, 124, 36] },  // deep orange (hot ceiling)
 ]
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t
-const heatRgb = (apr: number | null): [number, number, number] | null => {
-    if (apr == null) return null
+const lerpRgb = (a: [number, number, number], b: [number, number, number], t: number): [number, number, number] =>
+    [Math.round(lerp(a[0], b[0], t)), Math.round(lerp(a[1], b[1], t)), Math.round(lerp(a[2], b[2], t))]
+
+// APR → color WITHIN the warm ramp (apr ≥ 30). Below 30 is handled by the floor.
+const rampRgb = (apr: number): [number, number, number] => {
     const stops = HEAT_STOPS
-    const first = stops[0]
     const last = stops[stops.length - 1]
-    if (apr < first.at) return null          // below the warm band → dead (no tint)
-    if (apr >= last.at) return last.rgb       // at/above ceiling → hot
+    if (apr >= last.at) return last.rgb
     for (let i = 0; i < stops.length - 1; i++) {
         const s0 = stops[i], s1 = stops[i + 1]
         if (apr >= s0.at && apr <= s1.at) {
-            const t = (apr - s0.at) / (s1.at - s0.at || 1)
-            return [
-                Math.round(lerp(s0.rgb[0], s1.rgb[0], t)),
-                Math.round(lerp(s0.rgb[1], s1.rgb[1], t)),
-                Math.round(lerp(s0.rgb[2], s1.rgb[2], t)),
-            ]
+            return lerpRgb(s0.rgb, s1.rgb, (apr - s0.at) / (s1.at - s0.at || 1))
         }
     }
     return last.rgb
 }
+
+// Full heat resolution, honoring the alive floor. null = matte.
+const heatRgb = (h: PosHeat | null): [number, number, number] | null => {
+    if (h == null) return null
+    if (!h.alive) return null // dead → matte
+    const entry = HEAT_STOPS[0]
+    if (h.apr >= entry.at) return rampRgb(h.apr)
+    // alive but below the ramp: ember floor brightening toward the ramp entry
+    const t = Math.max(0, Math.min(1, h.apr / entry.at))
+    return lerpRgb(ALIVE_FLOOR_RGB, entry.rgb, t)
+}
 // row wash (subtle, always visible) + track accent (vivid where empty space shows)
-const rowHeat = (apr: number | null) => {
-    const c = heatRgb(apr)
+const rowHeat = (h: PosHeat | null) => {
+    const c = heatRgb(h)
     return c ? `rgba(${c[0]},${c[1]},${c[2]},0.14)` : 'transparent'
 }
-const trackHeat = (apr: number | null) => {
-    const c = heatRgb(apr)
+const trackHeat = (h: PosHeat | null) => {
+    const c = heatRgb(h)
     return c ? `rgba(${c[0]},${c[1]},${c[2]},0.48)` : 'var(--panel)'
 }
 
@@ -249,7 +266,8 @@ const rows = computed(() => {
         const x0 = tickToX(p.tickLower)
         const x1 = tickToX(p.tickUpper)
         const rowY = TOP + i * (ROW_H + ROW_GAP)
-        const apr = feeAprFor(p)
+        const heat = heatFor(p)
+        const apr = heat?.apr ?? null
         const thick = thicknessFor(p)         // bar height (≤ ROW_H) by capital density
         const barY = rowY + (ROW_H - thick) / 2 // vertically centered in the row
         const glossH = Math.max(1, thick * 0.4) // top-highlight height for 3D feel
@@ -272,8 +290,8 @@ const rows = computed(() => {
             value: p.currentValueUsd,
             ret: totalReturn(p),
             apr,
-            rowHeat: rowHeat(apr),
-            trackHeat: trackHeat(apr),
+            rowHeat: rowHeat(heat),
+            trackHeat: trackHeat(heat),
             title: barTitle(p),
             open: isOpen(p.id),
         }
@@ -300,6 +318,21 @@ const legend = computed(() =>
         ? variantList.value.map((v, i) => ({ label: variantLabel(v), color: PALETTE[i % PALETTE.length] }))
         : [],
 )
+
+// ── heat legend (vertical, left of the ladder) — answers "why this color?" ──
+// Ordered hot → cool (top to bottom) to mirror the ramp. Each entry is a
+// swatch color + a short meaning. Built from the same stops/floor as the glow.
+const rgbCss = (c: [number, number, number], a = 0.9) => `rgba(${c[0]},${c[1]},${c[2]},${a})`
+const heatLegend = computed(() => [
+    { color: rgbCss(HEAT_STOPS[3].rgb), label: 'Hot', detail: '≥240% APR' },
+    { color: rgbCss(HEAT_STOPS[2].rgb), label: 'Warm', detail: '~160%' },
+    { color: rgbCss(HEAT_STOPS[1].rgb), label: 'Gold', detail: '~90%' },
+    { color: rgbCss(HEAT_STOPS[0].rgb), label: 'Amber', detail: '30%' },
+    { color: rgbCss(ALIVE_FLOOR_RGB), label: 'Alive', detail: 'in range, low yield' },
+    { color: 'transparent', label: 'Matte', detail: 'dead or unproven', matte: true },
+])
+// only worth showing the legend once at least one row carries heat
+const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent'))
 </script>
 
 <template>
@@ -312,87 +345,204 @@ const legend = computed(() =>
                 </span>
             </span>
         </div>
-        <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
-            <defs>
-                <!-- top gloss for the 3D bar feel -->
-                <linearGradient id="rb-gloss" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#ffffff" stop-opacity="0.7" />
-                    <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
-                </linearGradient>
-                <!-- bottom bevel (dark) for depth -->
-                <linearGradient id="rb-bevel" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#000000" stop-opacity="0" />
-                    <stop offset="100%" stop-color="#000000" stop-opacity="0.55" />
-                </linearGradient>
-            </defs>
-            <!-- column headers (single-line labels align to the 2nd line of "Since In / Range") -->
-            <g class="rb-headrow">
-                <text :x="0" :y="HEAD_H - 4" class="rb-colhead">Opened</text>
-                <text :x="SINCE_X" :y="HEAD_H - 14" class="rb-colhead">
-                    <tspan :x="SINCE_X" dy="0">Since In</tspan>
-                    <tspan :x="SINCE_X" dy="1.1em">Range</tspan>
-                </text>
-                <text :x="ID_X + 12" :y="HEAD_H - 4" class="rb-colhead">NFP#</text>
-                <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Width</text>
-                <text :x="VAL_X + VAL_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Value</text>
-                <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>
-            </g>
+        <div class="rb-body">
+            <!-- vertical heat legend — why a row glows (or doesn't) -->
+            <aside v-if="anyHeat" class="rb-heat-legend" aria-label="Heat scale">
+                <span class="rb-hl-title">Heat</span>
+                <span v-for="h in heatLegend" :key="h.label" class="rb-hl-item">
+                    <span class="rb-hl-swatch" :class="{ matte: h.matte }"
+                        :style="h.matte ? {} : { background: h.color }"></span>
+                    <span class="rb-hl-text">
+                        <b>{{ h.label }}</b>
+                        <i>{{ h.detail }}</i>
+                    </span>
+                </span>
+                <span class="rb-hl-note">yield = fees + emissions, annualized ÷ age</span>
+            </aside>
 
-            <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
-                @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
-                <!-- subtle row-level heat wash (always visible, never washed out) -->
-                <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" :fill="b.rowHeat" />
-                <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
-                    :class="{ open: b.open }" />
-                <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
-                <text :x="SINCE_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-since"
-                    :class="{ live: b.sinceNow }">{{ b.since }}</text>
-                <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ? '▾' : '▸'
-                    }}</text>
-                <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
-                    :class="{ open: b.open }">#{{ b.id }}</text>
-                <!-- track: carries the MORE VIVID heat accent where the bar doesn't cover -->
-                <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" :fill="b.trackHeat"
-                    class="rb-track-base" />
-                <!-- range bar: thickness = capital density; full 3D — drop shadow, body,
+            <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
+                <defs>
+                    <!-- top gloss for the 3D bar feel -->
+                    <linearGradient id="rb-gloss" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.7" />
+                        <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+                    </linearGradient>
+                    <!-- bottom bevel (dark) for depth -->
+                    <linearGradient id="rb-bevel" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="#000000" stop-opacity="0" />
+                        <stop offset="100%" stop-color="#000000" stop-opacity="0.55" />
+                    </linearGradient>
+                </defs>
+                <!-- column headers (single-line labels align to the 2nd line of "Since In / Range") -->
+                <g class="rb-headrow">
+                    <text :x="0" :y="HEAD_H - 4" class="rb-colhead">Opened</text>
+                    <text :x="SINCE_X" :y="HEAD_H - 14" class="rb-colhead">
+                        <tspan :x="SINCE_X" dy="0">Since In</tspan>
+                        <tspan :x="SINCE_X" dy="1.1em">Range</tspan>
+                    </text>
+                    <text :x="ID_X + 12" :y="HEAD_H - 4" class="rb-colhead">NFP#</text>
+                    <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Width</text>
+                    <text :x="VAL_X + VAL_W" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Value</text>
+                    <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>
+                </g>
+
+                <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
+                    @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
+                    <!-- subtle row-level heat wash (always visible, never washed out) -->
+                    <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" :fill="b.rowHeat" />
+                    <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
+                        :class="{ open: b.open }" />
+                    <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
+                    <text :x="SINCE_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-since"
+                        :class="{ live: b.sinceNow }">{{ b.since }}</text>
+                    <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ? '▾' :
+                        '▸'
+                        }}</text>
+                    <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
+                        :class="{ open: b.open }">#{{ b.id }}</text>
+                    <!-- track: carries the MORE VIVID heat accent where the bar doesn't cover -->
+                    <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" :fill="b.trackHeat"
+                        class="rb-track-base" />
+                    <!-- range bar: thickness = capital density; full 3D — drop shadow, body,
              bright top gloss, dark bottom bevel -->
-                <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3" class="rb-bar-shadow" />
-                <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
-                    :opacity="b.open ? 1 : (b.inRange ? 0.92 : 0.4)">
-                    <title>{{ b.title }}</title>
-                </rect>
-                <!-- bright top gloss -->
-                <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#rb-gloss)"
-                    :opacity="b.open ? 0.6 : (b.inRange ? 0.5 : 0.2)" pointer-events="none" />
-                <!-- dark bottom bevel for depth -->
-                <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
-                    fill="url(#rb-bevel)" :opacity="b.open ? 0.55 : (b.inRange ? 0.45 : 0.2)" pointer-events="none" />
-                <!-- width · value · return -->
-                <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
-                    class="rb-width">{{ fmtWidth(b.width) }}</text>
-                <text :x="VAL_X + VAL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
-                    class="rb-val">{{ fmtUsd(b.value) }}</text>
-                <text :x="RET_X" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-ret"
-                    :class="{ pos: (b.ret ?? 0) > 0, neg: (b.ret ?? 0) < 0 }">{{ fmtPct(b.ret) }}</text>
-            </g>
+                    <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3" class="rb-bar-shadow" />
+                    <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
+                        :opacity="b.open ? 1 : (b.inRange ? 0.92 : 0.4)">
+                        <title>{{ b.title }}</title>
+                    </rect>
+                    <!-- bright top gloss -->
+                    <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#rb-gloss)"
+                        :opacity="b.open ? 0.6 : (b.inRange ? 0.5 : 0.2)" pointer-events="none" />
+                    <!-- dark bottom bevel for depth -->
+                    <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
+                        fill="url(#rb-bevel)" :opacity="b.open ? 0.55 : (b.inRange ? 0.45 : 0.2)"
+                        pointer-events="none" />
+                    <!-- width · value · return -->
+                    <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
+                        class="rb-width">{{ fmtWidth(b.width) }}</text>
+                    <text :x="VAL_X + VAL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
+                        class="rb-val">{{ fmtUsd(b.value) }}</text>
+                    <text :x="RET_X" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-ret"
+                        :class="{ pos: (b.ret ?? 0) > 0, neg: (b.ret ?? 0) < 0 }">{{ fmtPct(b.ret) }}</text>
+                </g>
 
-            <!-- current price line — through the WHOLE ladder -->
-            <line :x1="currentX" :y1="TOP - 2" :x2="currentX" :y2="nowLineBottom"
-                :class="priceCovered ? 'rb-now-in' : 'rb-now-out'" />
-            <!-- axis labels (edge labels suppressed when the current marker is near them) -->
-            <text v-if="showLoLabel" :x="TRACK_X" :y="svgHeight - 4" text-anchor="start" class="rb-axis">{{ axisLo
-                }}</text>
-            <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
-                :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ axisNow }}</text>
-            <text v-if="showHiLabel" :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{
-                axisHi }}</text>
-        </svg>
+                <!-- current price line — through the WHOLE ladder -->
+                <line :x1="currentX" :y1="TOP - 2" :x2="currentX" :y2="nowLineBottom"
+                    :class="priceCovered ? 'rb-now-in' : 'rb-now-out'" />
+                <!-- axis labels (edge labels suppressed when the current marker is near them) -->
+                <text v-if="showLoLabel" :x="TRACK_X" :y="svgHeight - 4" text-anchor="start" class="rb-axis">{{ axisLo
+                    }}</text>
+                <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
+                    :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ axisNow }}</text>
+                <text v-if="showHiLabel" :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{
+                    axisHi }}</text>
+            </svg>
+        </div>
     </div>
 </template>
 
 <style scoped>
 .range-bar {
     margin: 12px 0;
+}
+
+/* ladder + heat legend side by side; legend is slim and on the left */
+.rb-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.rb-body .rb-svg {
+    flex: 1;
+    min-width: 0;
+}
+
+.rb-heat-legend {
+    flex: 0 0 auto;
+    width: 108px;
+    padding: 8px 8px 6px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--gold) 3%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 26px;
+    /* drop below the column headers so it aligns with rows */
+}
+
+.rb-hl-title {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 1px;
+}
+
+.rb-hl-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.rb-hl-swatch {
+    flex: 0 0 auto;
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+.rb-hl-swatch.matte {
+    background: var(--panel);
+    border-style: dashed;
+}
+
+.rb-hl-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.15;
+}
+
+.rb-hl-text b {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.rb-hl-text i {
+    font-style: normal;
+    font-size: 9px;
+    color: var(--muted);
+}
+
+.rb-hl-note {
+    font-size: 8.5px;
+    color: var(--muted);
+    line-height: 1.25;
+    margin-top: 3px;
+    padding-top: 4px;
+    border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+}
+
+/* on narrow screens, stack the legend above the ladder */
+@media (max-width: 620px) {
+    .rb-body {
+        flex-direction: column;
+    }
+
+    .rb-heat-legend {
+        width: 100%;
+        flex-direction: row;
+        flex-wrap: wrap;
+        margin-top: 0;
+        gap: 8px 12px;
+    }
+
+    .rb-hl-note {
+        flex-basis: 100%;
+    }
 }
 
 .rb-head {
