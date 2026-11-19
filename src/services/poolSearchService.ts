@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { SUBGRAPH_IDS, subgraphUrl, type ChainKey } from '../config/contracts'
 import type { Dex } from '../types/positions'
+import { dexPaprikaSupports, searchPoolsDexPaprika, dexPaprikaChains } from './dexPaprikaService'
 
 /**
  * poolSearchService — discover pools from a dex's subgraph (shared by the
@@ -80,9 +81,18 @@ export function searchTargets(): SearchTarget[] {
     return t
 }
 
-/** dex+chain combos available, for the UI selectors. */
+/** dex+chain combos available, for the UI selectors. Union of subgraph targets
+ * and DexPaprika-served dexes (deduped), so a DexPaprika-only dex still appears. */
 export function availableDexChains(): { dex: Dex; chain: ChainKey }[] {
-    return searchTargets().map((t) => ({ dex: t.dex, chain: t.chain }))
+    const seen = new Set<string>()
+    const out: { dex: Dex; chain: ChainKey }[] = []
+    const add = (dex: Dex, chain: ChainKey) => {
+        const k = `${dex}|${chain}`
+        if (!seen.has(k)) { seen.add(k); out.push({ dex, chain }) }
+    }
+    for (const t of searchTargets()) add(t.dex, t.chain)
+    for (const c of dexPaprikaChains()) add(c.dex, c.chain)
+    return out
 }
 
 function targetFor(dex: Dex, chain: ChainKey): SearchTarget | null {
@@ -231,11 +241,22 @@ export async function searchPools(
     query = '',
     limit = 25,
 ): Promise<PoolResult[]> {
-    const t = targetFor(dex, chain)
-    if (!t) return []
     const key = cacheKey(dex, chain, query)
     const cached = getCached(key)
     if (cached) return cached
+
+    // DexPaprika-served dexes (Pharaoh now, future lean dexes) bypass the subgraph
+    // entirely — DexPaprika gives real TVL + native 24h/7d/30d volume, pre-sorted
+    // by volume, so the result is already "rich" and needs no client re-rank or
+    // junk-filter. Cache it the same way.
+    if (dexPaprikaSupports(dex, chain)) {
+        const dp = await searchPoolsDexPaprika(dex, chain, query, limit)
+        setCached(key, dp)
+        return dp
+    }
+
+    const t = targetFor(dex, chain)
+    if (!t) return []
 
     // How many pools to pull from the subgraph before client-side ranking/filter:
     //  - query: wide set to substring-filter client-side

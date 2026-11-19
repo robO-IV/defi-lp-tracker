@@ -20,6 +20,11 @@ export default defineConfig(({ mode }) => {
             })
           },
         },
+        '/dexpaprika': {
+          target: 'https://api.dexpaprika.com',
+          changeOrigin: true,
+          rewrite: (p) => p.replace(/^\/dexpaprika/, ''),
+        },
       },
     },
   }

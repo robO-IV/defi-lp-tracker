@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed } from 'vue'
 import type { ChainKey } from '../config/contracts'
 import type { Dex } from '../types/positions'
 import { searchPools, availableDexChains, fmtFeeTier, type PoolResult } from '../services/poolSearchService'
@@ -30,14 +30,50 @@ const searched = ref(false)
 const dexLabel = (d: Dex) => (d === 'pharaoh-cl' ? 'Pharaoh CL' : d === 'uniswap-v3' ? 'Uniswap V3' : d)
 const chainLabel = (c: ChainKey) => (c === 'avalanche' ? 'Avalanche' : 'Ethereum')
 
-// results carry USD/volume metrics (rich dex) vs. lean (Pharaoh — token search only)
+// results carry USD/volume metrics. Both sources (Uniswap subgraph + DexPaprika
+// for Pharaoh) now return TVL + 24h/7d/30d volume, so every dex is "rich".
 const hasMetrics = computed(() => results.value.some((r) => r.tvlUsd != null))
-const isLean = computed(() => selDex.value === 'pharaoh-cl')
-// rich results present but volume windows are null → day-data unavailable,
+// rich results present but volume windows all null → volume source unavailable,
 // so the list is TVL-ordered and volume shows "—"
 const volumeUnavailable = computed(() =>
     hasMetrics.value && results.value.length > 0 && results.value.every((r) => r.vol7dUsd == null),
 )
+
+// ── sortable columns ──
+// Vol/TVL ratio = capital efficiency / turnover: how hard the liquidity works
+// (high = lots of volume per $ of TVL → more fees per $ deposited). Derived, not
+// stored. Uses 7d volume as the representative window.
+type SortKey = 'vol24h' | 'vol7d' | 'vol30d' | 'tvl' | 'ratio'
+const sortKey = ref<SortKey>('vol7d') // 7-day volume is the default
+const ratioOf = (r: PoolResult): number | null =>
+    r.vol7dUsd != null && r.tvlUsd != null && r.tvlUsd > 0 ? r.vol7dUsd / r.tvlUsd : null
+const sortVal = (r: PoolResult, k: SortKey): number | null => {
+    switch (k) {
+        case 'vol24h': return r.vol24hUsd
+        case 'vol7d': return r.vol7dUsd
+        case 'vol30d': return r.vol30dUsd
+        case 'tvl': return r.tvlUsd
+        case 'ratio': return ratioOf(r)
+    }
+}
+// rows sorted by the active key, desc; nulls sink to the bottom
+const sortedResults = computed(() =>
+    [...results.value].sort((a, b) => {
+        const va = sortVal(a, sortKey.value)
+        const vb = sortVal(b, sortKey.value)
+        if (va == null && vb == null) return 0
+        if (va == null) return 1
+        if (vb == null) return -1
+        return vb - va
+    }),
+)
+function setSort(k: SortKey) { sortKey.value = k }
+const fmtRatio = (n: number | null) => (n == null ? '—' : n.toFixed(2) + '×')
+const SORT_LABELS: Record<SortKey, string> = {
+    vol24h: '24h volume', vol7d: '7-day volume', vol30d: '30-day volume',
+    tvl: 'TVL', ratio: 'Vol/TVL ratio',
+}
+const sortLabel = computed(() => SORT_LABELS[sortKey.value])
 
 async function run() {
     if (!selDex.value || !selChain.value) return
@@ -53,7 +89,9 @@ async function run() {
         loading.value = false
     }
 }
-onMounted(() => { if (combos.length) run() }) // load top pools for the default dex
+// No auto-run on mount: searching costs subgraph calls and fills screen space
+// before the user has asked for anything. Wait for an explicit Search click (or
+// an Enter in the box). The empty state below prompts them.
 
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n >= 1e6 ? '$' + (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? '$' + (n / 1e3).toFixed(0) + 'k' : '$' + n.toFixed(0)
@@ -74,8 +112,8 @@ function openInPlanner(p: PoolResult) {
         <h3 class="d-title">Pool Discovery</h3>
         <p class="d-intro subtle">
             Search pools by dex and chain — find opportunities, or a pool to plan an entry into. One chain
-            per dex keeps it light. Results are cached ~10 min. Uniswap shows TVL and trailing volume
-            (24h / 7d / 30d). Pharaoh's subgraph has no USD metrics, so there search a token.
+            per dex keeps it light. Results are cached ~10 min, with TVL and trailing volume
+            (24h / 7d / 30d) for every dex.
         </p>
 
         <div class="d-controls">
@@ -90,12 +128,13 @@ function openInPlanner(p: PoolResult) {
         </div>
         <p v-if="error" class="d-error">{{ error }}</p>
 
+        <!-- idle: nothing searched yet. Prompt rather than auto-pulling on load. -->
+        <div v-if="!searched && !loading" class="subtle d-empty">
+            <strong>Search</strong> a token symbol, or leave it blank and search to list top pools by recent volume.
+        </div>
+
         <div v-if="searched && !loading && results.length === 0 && !error" class="subtle d-empty">
             <template v-if="query">No pools found matching “{{ query }}”.</template>
-            <template v-else-if="isLean">
-                No major-token pairs surfaced for a default view here. Pharaoh's subgraph has no USD metrics —
-                <strong>search a token symbol</strong> above to find a specific pool.
-            </template>
             <template v-else>No pools found.</template>
         </div>
 
@@ -105,26 +144,38 @@ function openInPlanner(p: PoolResult) {
                     <th class="l">Pair</th>
                     <th>Fee</th>
                     <template v-if="hasMetrics">
-                        <th class="r">TVL</th>
-                        <th class="r">Vol 24h</th>
-                        <th class="r">Vol 7d</th>
-                        <th class="r">Vol 30d</th>
+                        <th class="r sortable" :class="{ active: sortKey === 'tvl' }" @click="setSort('tvl')"
+                            title="Total value locked">TVL<span v-if="sortKey === 'tvl'" class="sort-caret">▾</span>
+                        </th>
+                        <th class="r sortable" :class="{ active: sortKey === 'vol24h' }" @click="setSort('vol24h')"
+                            title="Trailing 24-hour volume">Vol 24h<span v-if="sortKey === 'vol24h'"
+                                class="sort-caret">▾</span></th>
+                        <th class="r sortable" :class="{ active: sortKey === 'vol7d' }" @click="setSort('vol7d')"
+                            title="Trailing 7-day volume">Vol 7d<span v-if="sortKey === 'vol7d'"
+                                class="sort-caret">▾</span></th>
+                        <th class="r sortable" :class="{ active: sortKey === 'vol30d' }" @click="setSort('vol30d')"
+                            title="Trailing 30-day volume">Vol 30d<span v-if="sortKey === 'vol30d'"
+                                class="sort-caret">▾</span></th>
+                        <th class="r sortable" :class="{ active: sortKey === 'ratio' }" @click="setSort('ratio')"
+                            title="7-day volume ÷ TVL — how hard the liquidity works (fees per $ deposited)">
+                            Vol/TVL<span v-if="sortKey === 'ratio'" class="sort-caret">▾</span></th>
                     </template>
                     <th></th>
                 </tr>
             </thead>
             <tbody>
-                <tr v-for="p in results" :key="p.address">
+                <tr v-for="p in sortedResults" :key="p.address">
                     <td class="l">
                         <strong>{{ p.token0.symbol }} / {{ p.token1.symbol }}</strong>
                         <span class="subtle d-addr">{{ truncate(p.address) }}</span>
                     </td>
                     <td>{{ fmtFeeTier(p.feeTier) }}</td>
                     <template v-if="hasMetrics">
-                        <td class="r">{{ fmtUsd(p.tvlUsd) }}</td>
-                        <td class="r">{{ fmtUsd(p.vol24hUsd) }}</td>
-                        <td class="r">{{ fmtUsd(p.vol7dUsd) }}</td>
-                        <td class="r">{{ fmtUsd(p.vol30dUsd) }}</td>
+                        <td class="r" :class="{ 'col-active': sortKey === 'tvl' }">{{ fmtUsd(p.tvlUsd) }}</td>
+                        <td class="r" :class="{ 'col-active': sortKey === 'vol24h' }">{{ fmtUsd(p.vol24hUsd) }}</td>
+                        <td class="r" :class="{ 'col-active': sortKey === 'vol7d' }">{{ fmtUsd(p.vol7dUsd) }}</td>
+                        <td class="r" :class="{ 'col-active': sortKey === 'vol30d' }">{{ fmtUsd(p.vol30dUsd) }}</td>
+                        <td class="r" :class="{ 'col-active': sortKey === 'ratio' }">{{ fmtRatio(ratioOf(p)) }}</td>
                     </template>
                     <td class="r">
                         <button class="d-open" @click="openInPlanner(p)"
@@ -134,14 +185,9 @@ function openInPlanner(p: PoolResult) {
                 </tr>
             </tbody>
         </table>
-        <p v-if="isLean" class="subtle d-note">
-            Pharaoh's subgraph exposes no USD metrics (TVL or volume can't be surfaced), so the browse list
-            is limited to pairs with a major token (WAVAX, USDC, USDT, WETH.e, BTC.b) as a starting point —
-            <strong>search a token symbol</strong> above to reach any Pharaoh pool.
-        </p>
-        <p v-if="hasMetrics && !volumeUnavailable && !query" class="subtle d-note">
-            Ranked by 7-day volume (real activity) — pools with no recent volume are hidden, which also
-            filters out pools reporting bad TVL. Volume columns are trailing sums from daily data.
+        <p v-if="hasMetrics && !volumeUnavailable" class="subtle d-note">
+            Sorted by <strong>{{ sortLabel }}</strong> — click a column to re-sort. Volume columns are
+            trailing sums; <strong>Vol/TVL</strong> is 7-day volume ÷ TVL (how hard the liquidity works).
         </p>
         <p v-if="volumeUnavailable" class="subtle d-note">
             This subgraph has no daily volume history, so the list is TVL-ordered and volume shows “—”.
@@ -244,6 +290,30 @@ function openInPlanner(p: PoolResult) {
     padding: 7px 8px;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
     vertical-align: middle;
+}
+
+.d-table th.sortable {
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.d-table th.sortable:hover {
+    color: var(--text);
+}
+
+.d-table th.sortable.active {
+    color: var(--gold);
+}
+
+.sort-caret {
+    margin-left: 3px;
+    font-size: 8px;
+}
+
+.d-table td.col-active {
+    color: var(--text);
+    font-weight: 600;
 }
 
 .d-addr {
