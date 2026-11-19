@@ -99,6 +99,44 @@ function targetFor(dex: Dex, chain: ChainKey): SearchTarget | null {
     return searchTargets().find((t) => t.dex === dex && t.chain === chain) ?? null
 }
 
+/** Distinct chains that have at least one searchable dex (for the chain dropdown). */
+export function availableChains(): ChainKey[] {
+    const seen = new Set<ChainKey>()
+    for (const c of availableDexChains()) seen.add(c.chain)
+    return [...seen]
+}
+
+/** All dexes searchable on a given chain. */
+export function dexesOnChain(chain: ChainKey): Dex[] {
+    return availableDexChains().filter((c) => c.chain === chain).map((c) => c.dex)
+}
+
+/**
+ * Fetch top pools across EVERY dex on a chain, merged into one list. Powers the
+ * chain-first Discovery flow: one pull per chain spans its dexes (Pharaoh +
+ * Uniswap on Avalanche), so the token dropdowns can populate from real pools and
+ * cross-dex compare is free. Per-dex failures are tolerated — a dead dex just
+ * contributes nothing rather than failing the whole fetch.
+ *
+ * `perDex` caps each dex's contribution (keeps the merged set manageable). The
+ * merged list is sorted by 7d volume desc so the most active pools lead.
+ */
+export async function searchPoolsAllDexes(
+    chain: ChainKey,
+    perDex = 100,
+): Promise<PoolResult[]> {
+    const dexes = dexesOnChain(chain)
+    const settled = await Promise.allSettled(
+        dexes.map((dex) => searchPools(dex, chain, '', perDex)),
+    )
+    const merged: PoolResult[] = []
+    for (const s of settled) {
+        if (s.status === 'fulfilled') merged.push(...s.value)
+    }
+    merged.sort((a, b) => (b.vol7dUsd ?? 0) - (a.vol7dUsd ?? 0))
+    return merged
+}
+
 // ── cache ──
 const CACHE_TTL_MS = 10 * 60_000 // 10 min — pool rankings barely move
 const LS_KEY = 'lp:poolSearch:v1'
