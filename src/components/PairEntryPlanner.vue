@@ -5,6 +5,7 @@ import { getPoolMeta, type PoolMeta } from '../services/blockchainService'
 import { getCurrentPrice, getCurrentPriceAge } from '../services/priceService'
 import { requiredSplit, humanPriceToTick } from '../services/clEntryMath'
 import { usePositionsStore } from '../stores/positionsStore'
+import PlannerRangeBar from './PlannerRangeBar.vue'
 
 /**
  * PairEntryPlanner — plan a CL entry: set a target position (ratio + $ in
@@ -245,6 +246,38 @@ const have0Usd = computed(() => usd0.value != null ? n(have0.value) * usd0.value
 const have1Usd = computed(() => usd1.value != null ? n(have1.value) * usd1.value : null)
 const cashNum = computed(() => n(cashUsd.value))
 
+// ── position overlay (optional) — see the planned range against existing ──
+// Toggle, OFF by default. Shows the user's existing positions of the SAME PAIR
+// (any dex/fee), flagging the exact pool being planned, with the prospective
+// range as a dashed row. Reuses PairRangeBar.
+const showPositions = ref(false)
+// same-pair positions: match on the loaded pool's token symbols (order-agnostic)
+const samePairPositions = computed(() => {
+    if (!meta.value) return []
+    const a = meta.value.symbol0.toLowerCase()
+    const b = meta.value.symbol1.toLowerCase()
+    const pairKey = [a, b].sort().join('/')
+    return positions.positions.filter((p) => {
+        if (p.chain !== chain.value) return false
+        const k = [p.pool.token0.symbol.toLowerCase(), p.pool.token1.symbol.toLowerCase()].sort().join('/')
+        return k === pairKey
+    })
+})
+// prospective entry for the bar, built from the custom-mode tick range + pool meta
+const prospectiveEntry = computed(() => {
+    if (!meta.value || !tickRange.value) return null
+    return {
+        tickLower: tickRange.value.tLo,
+        tickUpper: tickRange.value.tHi,
+        currentTick: meta.value.currentTick,
+        decimals0: meta.value.decimals0,
+        decimals1: meta.value.decimals1,
+        perTickUsd: perTick.value, // the planned position's $/tick (null until sized)
+    }
+})
+// the bar is useful when there's a prospective range (overlay's whole point)
+const canOverlay = computed(() => !!prospectiveEntry.value)
+
 // ── persistence (survive tab navigation) ──
 function saveState() {
     try {
@@ -460,6 +493,26 @@ onMounted(async () => {
                         <span>current</span>
                         <span>{{ dispPrice(upperNum) }}</span>
                     </div>
+                </div>
+            </div>
+
+            <!-- position overlay: planned range in context of existing positions -->
+            <div v-if="canOverlay" class="pl-overlay">
+                <label class="pl-overlay-toggle">
+                    <input type="checkbox" v-model="showPositions" />
+                    <span>Show my positions</span>
+                    <span v-if="samePairPositions.length" class="subtle">
+                        — {{ samePairPositions.length }} in {{ meta.symbol0 }}/{{ meta.symbol1 }}
+                    </span>
+                    <span v-else class="subtle">— none held in this pair yet</span>
+                </label>
+                <div v-if="showPositions && prospectiveEntry" class="pl-overlay-bar">
+                    <PlannerRangeBar :positions="samePairPositions" :prospective="prospectiveEntry"
+                        :highlight-pool="poolAddress" />
+                    <p class="subtle pl-overlay-note">
+                        The dashed <strong>PLAN</strong> row is your prospective range; the gold dot flags positions
+                        in the exact pool you're planning.
+                    </p>
                 </div>
             </div>
         </template>
@@ -725,5 +778,34 @@ onMounted(async () => {
     justify-content: space-between;
     font-size: 10.5px;
     margin-top: 4px;
+}
+
+/* position overlay */
+.pl-overlay {
+    margin-top: 16px;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+}
+
+.pl-overlay-toggle {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.pl-overlay-toggle input {
+    cursor: pointer;
+}
+
+.pl-overlay-bar {
+    margin-top: 8px;
+}
+
+.pl-overlay-note {
+    font-size: 11px;
+    margin: 6px 0 0;
+    line-height: 1.5;
 }
 </style>

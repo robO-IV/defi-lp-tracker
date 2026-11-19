@@ -20,6 +20,19 @@ import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 const props = defineProps<{
     positions: LPPosition[]
     openIds?: Set<string>
+    // OPTIONAL (Entry Planner use) — additive; when absent the bar is unchanged.
+    // A prospective (not-yet-opened) entry to overlay as a distinct dashed row,
+    // so a planned range sits in context of existing positions. Ticks expand the
+    // axis like a real position. No heat/claims/value — it's hypothetical.
+    // currentTick/decimals let the axis render even with ZERO existing positions
+    // (planning a pair you don't hold yet); ignored when real positions exist.
+    prospective?: {
+        tickLower: number; tickUpper: number; feeTier: number; label?: string
+        currentTick?: number; decimals0?: number; decimals1?: number
+    } | null
+    // OPTIONAL — flag real rows that belong to this exact pool (the one being
+    // planned), to distinguish them from other pools/dexes of the same pair.
+    highlightPool?: string | null
 }>()
 const emit = defineEmits<{ (e: 'toggle', id: string): void }>()
 const claims = useClaimsStore()
@@ -28,7 +41,9 @@ const history = usePositionHistoryStore()
 const isOpen = (id: string) => !!props.openIds?.has(id)
 
 const live = computed(() => props.positions.filter((p) => p.liquidity > 0n))
-const show = computed(() => live.value.length >= 2)
+// With a prospective overlay, show even a single existing position (the point is
+// to see the planned range against whatever you already hold — or against none).
+const show = computed(() => live.value.length >= 2 || (!!props.prospective && live.value.length >= 0))
 
 // variant → color
 const variantOf = (p: LPPosition) => `${p.dex}:${p.pool.feeTier}`
@@ -52,14 +67,25 @@ const variantLabel = (v: string) => {
 
 const axis = computed(() => {
     const ps = live.value
-    if (ps.length < 2) return null
-    const minTick = Math.min(...ps.map((p) => p.tickLower))
-    const maxTick = Math.max(...ps.map((p) => p.tickUpper))
-    const currentTick = ps[0].pool.currentTick
+    const prosp = props.prospective
+    // need either ≥2 real positions, or a prospective overlay to anchor the axis
+    if (ps.length < 2 && !prosp) return null
+
+    // collect the tick extents from real positions AND the prospective entry
+    const lowers = ps.map((p) => p.tickLower)
+    const uppers = ps.map((p) => p.tickUpper)
+    if (prosp) { lowers.push(prosp.tickLower); uppers.push(prosp.tickUpper) }
+    const minTick = Math.min(...lowers)
+    const maxTick = Math.max(...uppers)
+
+    // currentTick + decimals come from a real position when present, else from
+    // the prospective (the Planner supplies the pool's live values).
+    const currentTick = ps.length ? ps[0].pool.currentTick : (prosp?.currentTick ?? Math.round((minTick + maxTick) / 2))
+    const d0 = ps.length ? ps[0].pool.token0.decimals : (prosp?.decimals0 ?? 18)
+    const d1 = ps.length ? ps[0].pool.token1.decimals : (prosp?.decimals1 ?? 18)
+
     const lo = Math.min(minTick, currentTick)
     const hi = Math.max(maxTick, currentTick)
-    const d0 = ps[0].pool.token0.decimals
-    const d1 = ps[0].pool.token1.decimals
     const pad = Math.round((hi - lo) * 0.04) || 1
     return { lo: lo - pad, hi: hi + pad, currentTick, d0, d1, span: (hi - lo) + 2 * pad || 1 }
 })
@@ -256,12 +282,16 @@ const barTitle = (p: LPPosition) => {
     return `Range: ${fmtPrice(lo)} – ${fmtPrice(hi)}\nLower ${loPct.toFixed(1)}% · Upper +${hiPct.toFixed(1)}% from current`
 }
 
+const highlightLower = computed(() => props.highlightPool?.toLowerCase() ?? null)
+const inHighlightedPool = (p: LPPosition) =>
+    !!highlightLower.value && p.pool.address.toLowerCase() === highlightLower.value
+
 const rows = computed(() => {
     const a = axis.value
     if (!a) return []
     // sort by PRICE descending → higher price on top (chart-like)
     const sorted = [...live.value].sort((p, q) => priceLo(q) - priceLo(p))
-    return sorted.map((p, i) => {
+    const realRows = sorted.map((p, i) => {
         const inRange = a.currentTick >= p.tickLower && a.currentTick < p.tickUpper
         const x0 = tickToX(p.tickLower)
         const x1 = tickToX(p.tickUpper)
@@ -274,6 +304,8 @@ const rows = computed(() => {
         const bevelH = Math.max(1, thick * 0.35) // dark bottom bevel height
         return {
             id: p.id,
+            prospective: false,
+            inPool: inHighlightedPool(p),
             date: openedShort(p),
             since: sinceInRange(p),
             sinceNow: p.status === 'in-range',
@@ -294,8 +326,59 @@ const rows = computed(() => {
             trackHeat: trackHeat(heat),
             title: barTitle(p),
             open: isOpen(p.id),
+            prospLo: priceLo(p), // sort key for merging the prospective row
         }
     })
+
+    // append the prospective (planned) entry as a distinct row, if provided
+    const prosp = props.prospective
+    if (prosp) {
+        const prLo = tickToPrice(prosp.tickLower, a.d0, a.d1)
+        const prHi = tickToPrice(prosp.tickUpper, a.d0, a.d1)
+        const now = tickToPrice(a.currentTick, a.d0, a.d1)
+        const inRange = a.currentTick >= prosp.tickLower && a.currentTick < prosp.tickUpper
+        const x0 = tickToX(prosp.tickLower)
+        const x1 = tickToX(prosp.tickUpper)
+        const width = prLo > 0 ? (prHi / prLo - 1) * 100 : null
+        const loPct = now > 0 ? ((prLo - now) / now) * 100 : 0
+        const hiPct = now > 0 ? ((prHi - now) / now) * 100 : 0
+        const prospRow = {
+            id: '__prospective__',
+            prospective: true,
+            inPool: false,
+            date: 'planned',
+            since: '',
+            sinceNow: false,
+            x: x0,
+            w: Math.max(2, x1 - x0),
+            y: 0,          // y is reassigned after the price-sort below
+            barY: 0,
+            thick: ROW_H * 0.74, // fixed medium thickness — it has no density
+            glossH: 1,
+            bevelH: 1,
+            inRange,
+            color: 'var(--gold)',
+            width,
+            value: null as number | null,
+            ret: null as number | null,
+            apr: null as number | null,
+            rowHeat: 'transparent',
+            trackHeat: 'var(--panel)',
+            title: `Planned range: ${fmtPrice(prLo)} – ${fmtPrice(prHi)}\nLower ${loPct.toFixed(1)}% · Upper +${hiPct.toFixed(1)}% from current`,
+            open: false,
+            prospLo: prLo,
+        }
+        realRows.push(prospRow)
+    }
+
+    // re-sort by price desc (so the prospective row lands in price order), then
+    // reassign row Y positions and bar vertical centering.
+    realRows.sort((p, q) => q.prospLo - p.prospLo)
+    realRows.forEach((r, i) => {
+        r.y = TOP + i * (ROW_H + ROW_GAP)
+        r.barY = r.y + (ROW_H - r.thick) / 2
+    })
+    return realRows
 })
 
 const priceCovered = computed(() => rows.value.some((b) => b.inRange))
@@ -386,44 +469,62 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
                     <text :x="RET_X" :y="HEAD_H - 4" text-anchor="end" class="rb-colhead">Return</text>
                 </g>
 
-                <g v-for="b in rows" :key="b.id" class="rb-row" :class="{ open: b.open }" role="button" tabindex="0"
-                    @click="emit('toggle', b.id)" @keydown.enter="emit('toggle', b.id)">
+                <g v-for="b in rows" :key="b.id" class="rb-row"
+                    :class="{ open: b.open, prospective: b.prospective, inpool: b.inPool }"
+                    :role="b.prospective ? undefined : 'button'" :tabindex="b.prospective ? undefined : 0"
+                    @click="!b.prospective && emit('toggle', b.id)"
+                    @keydown.enter="!b.prospective && emit('toggle', b.id)">
                     <!-- subtle row-level heat wash (always visible, never washed out) -->
                     <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" :fill="b.rowHeat" />
                     <rect :x="0" :y="b.y - 2" :width="WIDTH" :height="ROW_H + 4" rx="5" class="rb-hit"
                         :class="{ open: b.open }" />
-                    <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date">{{ b.date }}</text>
+                    <!-- in-pool marker: a gold dot before the id, flagging the planned pool -->
+                    <circle v-if="b.inPool" :cx="4" :cy="b.y + ROW_H / 2" r="3" class="rb-inpool-dot" />
+                    <text :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-date"
+                        :class="{ prosp: b.prospective }">{{ b.date }}</text>
                     <text :x="SINCE_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-since"
                         :class="{ live: b.sinceNow }">{{ b.since }}</text>
-                    <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ? '▾' :
-                        '▸'
-                        }}</text>
-                    <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
-                        :class="{ open: b.open }">#{{ b.id }}</text>
+                    <template v-if="!b.prospective">
+                        <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ?
+                            '▾' : '▸'
+                            }}</text>
+                        <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
+                            :class="{ open: b.open }">#{{ b.id }}</text>
+                    </template>
+                    <text v-else :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central"
+                        class="rb-plan-tag">PLAN</text>
                     <!-- track: carries the MORE VIVID heat accent where the bar doesn't cover -->
                     <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" :fill="b.trackHeat"
                         class="rb-track-base" />
-                    <!-- range bar: thickness = capital density; full 3D — drop shadow, body,
-             bright top gloss, dark bottom bevel -->
-                    <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3" class="rb-bar-shadow" />
-                    <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
-                        :opacity="b.open ? 1 : (b.inRange ? 0.92 : 0.4)">
+                    <!-- PROSPECTIVE: a dashed outlined band (hypothetical, no 3D fill) -->
+                    <rect v-if="b.prospective" :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3"
+                        class="rb-prosp-bar" :class="{ inrange: b.inRange }">
                         <title>{{ b.title }}</title>
                     </rect>
-                    <!-- bright top gloss -->
-                    <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#rb-gloss)"
-                        :opacity="b.open ? 0.6 : (b.inRange ? 0.5 : 0.2)" pointer-events="none" />
-                    <!-- dark bottom bevel for depth -->
-                    <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
-                        fill="url(#rb-bevel)" :opacity="b.open ? 0.55 : (b.inRange ? 0.45 : 0.2)"
-                        pointer-events="none" />
+                    <!-- REAL: range bar with density thickness + full 3D -->
+                    <template v-else>
+                        <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3"
+                            class="rb-bar-shadow" />
+                        <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
+                            :opacity="b.open ? 1 : (b.inRange ? 0.92 : 0.4)">
+                            <title>{{ b.title }}</title>
+                        </rect>
+                        <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#rb-gloss)"
+                            :opacity="b.open ? 0.6 : (b.inRange ? 0.5 : 0.2)" pointer-events="none" />
+                        <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
+                            fill="url(#rb-bevel)" :opacity="b.open ? 0.55 : (b.inRange ? 0.45 : 0.2)"
+                            pointer-events="none" />
+                    </template>
                     <!-- width · value · return -->
                     <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
-                        class="rb-width">{{ fmtWidth(b.width) }}</text>
+                        class="rb-width">{{
+                        fmtWidth(b.width) }}</text>
                     <text :x="VAL_X + VAL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
-                        class="rb-val">{{ fmtUsd(b.value) }}</text>
+                        class="rb-val">{{
+                            b.prospective ? '—' : fmtUsd(b.value) }}</text>
                     <text :x="RET_X" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central" class="rb-ret"
-                        :class="{ pos: (b.ret ?? 0) > 0, neg: (b.ret ?? 0) < 0 }">{{ fmtPct(b.ret) }}</text>
+                        :class="{ pos: (b.ret ?? 0) > 0, neg: (b.ret ?? 0) < 0 }">{{ b.prospective ? '' : fmtPct(b.ret)
+                        }}</text>
                 </g>
 
                 <!-- current price line — through the WHOLE ladder -->
@@ -442,6 +543,40 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
 </template>
 
 <style scoped>
+/* prospective (planned) entry — dashed gold outline, no fill, not clickable */
+.rb-prosp-bar {
+    fill: color-mix(in srgb, var(--gold) 12%, transparent);
+    stroke: var(--gold);
+    stroke-width: 1.4;
+    stroke-dasharray: 5 3;
+}
+
+.rb-prosp-bar.inrange {
+    fill: color-mix(in srgb, var(--gold) 22%, transparent);
+}
+
+.rb-row.prospective {
+    cursor: default;
+}
+
+.rb-plan-tag {
+    font-size: 9.5px;
+    fill: var(--gold);
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    font-family: var(--mono, monospace);
+}
+
+.rb-date.prosp {
+    fill: var(--gold);
+    font-weight: 600;
+}
+
+/* in-pool marker — gold dot flagging a position in the pool being planned */
+.rb-inpool-dot {
+    fill: var(--gold);
+}
+
 .range-bar {
     margin: 12px 0;
 }
