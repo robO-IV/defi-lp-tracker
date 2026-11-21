@@ -25,6 +25,11 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true,
           rewrite: (p) => p.replace(/^\/dexpaprika/, ''),
         },
+        '/kingdom': {
+          target: 'https://gateway.kingdomsubgraph.com',
+          changeOrigin: true,
+          rewrite: (p) => p.replace(/^\/kingdom/, ''),
+        }
       },
     },
   }

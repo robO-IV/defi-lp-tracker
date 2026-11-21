@@ -4,6 +4,7 @@ import { getProvider } from './blockchainService'
 import type { ChainKey } from '../config/contracts'
 import type { Dex } from '../types/positions'
 import type { PoolResult } from './poolSearchService'
+import { fetchPharaohFees7d } from './pharaohFeesService'
 
 /**
  * dexPaprikaService — pool discovery metrics from DexPaprika (by CoinPaprika),
@@ -208,6 +209,7 @@ export async function searchPoolsDexPaprika(
                 vol7dUsd: r.volume_usd_7d ?? null,
                 vol30dUsd: r.volume_usd_30d ?? null,
                 liquidity: '', // raw L1 liquidity not provided; not needed (we have TVL)
+                feesUsd7d: null, // enriched separately via pharaohFeesService (realized fees)
             }
         })
 
@@ -224,5 +226,38 @@ export async function searchPoolsDexPaprika(
         )
     }
 
-    return results.slice(0, limit)
+    results = results.slice(0, limit)
+
+    // Enrich Pharaoh pools with REALIZED trailing-7d fees from the kingdom indexer,
+    // so fee-yield reflects dynamic fees instead of the base tier. Best-effort: on
+    // failure the fees stay null and the UI falls back to the estimate.
+    if (t.dex === 'pharaoh-cl' && results.length) {
+        try {
+            const fees = await fetchPharaohFees7d(results.map((r) => r.address))
+            for (const r of results) {
+                const f = fees.get(r.address.toLowerCase())
+                if (f != null) r.feesUsd7d = f
+            }
+        } catch { /* leave feesUsd7d null → estimate */ }
+    }
+
+    return results
 }
+
+/*
+ * ── Vite proxy to add (vite.config.ts), mirroring the CoinGecko `/cg-api` proxy:
+ *
+ *   server: {
+ *     proxy: {
+ *       '/dexpaprika': {
+ *         target: 'https://api.dexpaprika.com',
+ *         changeOrigin: true,
+ *         rewrite: (p) => p.replace(/^\/dexpaprika/, ''),
+ *       },
+ *     },
+ *   }
+ *
+ * Then set in .env:  VITE_DEXPAPRIKA_KEY=api_yourkey   (optional; keyless works)
+ * The key is sent only from the dev server to DexPaprika, never in the bundle.
+ * (For a deployed public build, proxy server-side instead — see project doc.)
+ */

@@ -39,6 +39,14 @@ const loading = ref(false)
 const error = ref('')
 const fetched = ref(false)
 
+// numeric filters (client-side, over the fetched universe — no refetch).
+// TVL minimum defaults to $10k to cut the dust-pool long tail before results show.
+const minTvl = ref<number>(10_000)
+// Fee-yield min/max (optional, APR %) — refine after the fact. Blank = no bound.
+// A number <input> coerces these to number, so the type is string | number.
+const minFeeYield = ref<string | number>('')
+const maxFeeYield = ref<string | number>('')
+
 const dexLabel = (d: Dex) => (d === 'pharaoh-cl' ? 'Pharaoh CL' : d === 'uniswap-v3' ? 'Uniswap V3' : d)
 const chainLabel = (c: ChainKey) => (c === 'avalanche' ? 'Avalanche' : 'Ethereum')
 
@@ -62,7 +70,7 @@ async function loadChain() {
     loading.value = true
     error.value = ''
     try {
-        allPools.value = await searchPoolsAllDexes(chain.value, 100)
+        allPools.value = await searchPoolsAllDexes(chain.value, 50)
         fetched.value = true
     } catch (e) {
         error.value = (e as Error).message
@@ -70,8 +78,10 @@ async function loadChain() {
     } finally {
         loading.value = false
     }
-    // clear filters + selection on a chain change (old tokens may not exist here)
+    // clear token + fee-yield filters & selection on a chain change (old tokens may
+    // not exist here). Keep the TVL floor — it's a standing preference.
     token0.value = ''; token1.value = ''; freeText.value = ''
+    minFeeYield.value = ''; maxFeeYield.value = ''
     selected.value = new Set()
 }
 // fetch when the user picks (or re-picks) a chain — never on mount. The initial
@@ -79,8 +89,9 @@ async function loadChain() {
 watch(chain, loadChain)
 
 // ── filtered view ──
-// Priority: free-text (address/symbol) > token0(+token1) dropdowns > all pools.
-const results = computed<PoolResult[]>(() => {
+// Priority: free-text (address/symbol) > token0(+token1) dropdowns > all pools,
+// THEN apply the TVL floor + optional fee-yield band on top.
+const baseResults = computed<PoolResult[]>(() => {
     const pools = allPools.value
     const ft = freeText.value.trim().toLowerCase()
     if (ft) {
@@ -102,6 +113,30 @@ const results = computed<PoolResult[]>(() => {
         return true
     })
 })
+// a fee-yield bound ref can hold '' | string | number (number inputs coerce);
+// return a finite number or null, never call string methods on it.
+const numBound = (v: unknown): number | null => {
+    if (v === '' || v == null) return null
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+}
+const results = computed<PoolResult[]>(() => {
+    const lo = numBound(minFeeYield.value)
+    const hi = numBound(maxFeeYield.value)
+    const tvlFloor = Number(minTvl.value) || 0
+    return baseResults.value.filter((p) => {
+        // TVL floor (a pool with null TVL can't clear a positive floor)
+        if (tvlFloor > 0 && (p.tvlUsd == null || p.tvlUsd < tvlFloor)) return false
+        // fee-yield band (only when a bound is set; null yield excluded if a min is set)
+        if (lo != null || hi != null) {
+            const y = feeYieldAprOf(p)
+            if (y == null) return false
+            if (lo != null && y < lo) return false
+            if (hi != null && y > hi) return false
+        }
+        return true
+    })
+})
 
 // results carry USD/volume metrics (every dex is "rich" now).
 const hasMetrics = computed(() => results.value.some((r) => r.tvlUsd != null))
@@ -113,10 +148,27 @@ const volumeUnavailable = computed(() =>
 // Vol/TVL ratio = capital efficiency / turnover: how hard the liquidity works
 // (high = lots of volume per $ of TVL → more fees per $ deposited). Derived, not
 // stored. Uses 7d volume as the representative window.
-type SortKey = 'vol24h' | 'vol7d' | 'vol30d' | 'tvl' | 'ratio'
-const sortKey = ref<SortKey>('vol7d') // 7-day volume is the default
+type SortKey = 'vol24h' | 'vol7d' | 'vol30d' | 'tvl' | 'ratio' | 'feeyield'
+const sortKey = ref<SortKey>('tvl') // default to TVL (stable, familiar anchor)
 const ratioOf = (r: PoolResult): number | null =>
     r.vol7dUsd != null && r.tvlUsd != null && r.tvlUsd > 0 ? r.vol7dUsd / r.tvlUsd : null
+// Fee yield (APR-like): 7d fees ÷ TVL, annualized. REAL when we have realized
+// fees (feesUsd7d, Pharaoh via kingdom indexer — dynamic fees included); else an
+// ESTIMATE from volume × base fee-tier. feeTier is hundredths-of-a-bip, so the
+// fee FRACTION is feeTier / 1e6. Even "real" still ignores your range and the
+// pool's liquidity depth, so it's a comparative signal, not a promised APR.
+const fees7dOf = (r: PoolResult): { usd: number; real: boolean } | null => {
+    if (r.feesUsd7d != null) return { usd: r.feesUsd7d, real: true }
+    if (r.vol7dUsd != null && r.feeTier) return { usd: r.vol7dUsd * (r.feeTier / 1_000_000), real: false }
+    return null
+}
+const feeYieldAprOf = (r: PoolResult): number | null => {
+    const f = fees7dOf(r)
+    if (!f || r.tvlUsd == null || r.tvlUsd <= 0) return null
+    return (f.usd / r.tvlUsd) * (365 / 7) * 100 // annualized %
+}
+// whether a row's fee yield is REAL (realized) vs an estimate
+const feeYieldIsReal = (r: PoolResult): boolean => r.feesUsd7d != null
 const sortVal = (r: PoolResult, k: SortKey): number | null => {
     switch (k) {
         case 'vol24h': return r.vol24hUsd
@@ -124,6 +176,7 @@ const sortVal = (r: PoolResult, k: SortKey): number | null => {
         case 'vol30d': return r.vol30dUsd
         case 'tvl': return r.tvlUsd
         case 'ratio': return ratioOf(r)
+        case 'feeyield': return feeYieldAprOf(r)
     }
 }
 // rows sorted by the active key, desc; nulls sink to the bottom
@@ -139,9 +192,10 @@ const sortedResults = computed(() =>
 )
 function setSort(k: SortKey) { sortKey.value = k }
 const fmtRatio = (n: number | null) => (n == null ? '—' : n.toFixed(2) + '×')
+const fmtApr = (n: number | null) => (n == null ? '—' : n >= 1000 ? Math.round(n) + '%' : n.toFixed(1) + '%')
 const SORT_LABELS: Record<SortKey, string> = {
     vol24h: '24h volume', vol7d: '7-day volume', vol30d: '30-day volume',
-    tvl: 'TVL', ratio: 'Vol/TVL ratio',
+    tvl: 'TVL', ratio: 'Vol/TVL ratio', feeyield: 'fee yield',
 }
 const sortLabel = computed(() => SORT_LABELS[sortKey.value])
 
@@ -180,11 +234,45 @@ const compareRows = computed(() => {
         { label: 'Dex', vals: cols.map((p) => dexLabel(p.dex)) },
         { label: 'Fee', vals: cols.map((p) => fmtFeeTier(p.feeTier)) },
         { label: 'TVL', vals: cols.map((p) => fmtUsd(p.tvlUsd)) },
-        { label: 'Vol 24h', vals: cols.map((p) => fmtUsd(p.vol24hUsd)) },
         { label: 'Vol 7d', vals: cols.map((p) => fmtUsd(p.vol7dUsd)) },
-        { label: 'Vol 30d', vals: cols.map((p) => fmtUsd(p.vol30dUsd)) },
         { label: 'Vol/TVL', vals: cols.map((p) => fmtRatio(ratioOf(p))) },
+        // the decision-relevant comparative math (not in the plain list):
+        { label: 'Fee yield', vals: cols.map((p) => (feeYieldIsReal(p) ? '' : '~') + fmtApr(feeYieldAprOf(p))), emphasize: true },
+        { label: '$/wk per $1k', vals: cols.map((p) => fmtPerWeekPer1k(p)), emphasize: true },
     ]
+})
+
+// $ earned per week per $1,000 deployed, from est. fee yield. Concrete framing of
+// the same estimate: feeYieldApr% / 100 × $1000 / 52.
+function fmtPerWeekPer1k(p: PoolResult): string {
+    const apr = feeYieldAprOf(p)
+    if (apr == null) return '—'
+    const perWeek = (apr / 100) * 1000 / 52
+    return '$' + perWeek.toFixed(2)
+}
+
+// Crossover insight: when ≥2 pools are compared, which earns most per $ (by est.
+// fee yield), and the volume multiple a lower-fee pool needs to beat a higher-fee
+// one. Answers "when does more volume at a lower fee win?"
+const compareInsight = computed<string | null>(() => {
+    const cols = comparePools.value
+    if (cols.length < 2) return null
+    const withYield = cols
+        .map((p) => ({ p, y: feeYieldAprOf(p) }))
+        .filter((x): x is { p: PoolResult; y: number } => x.y != null)
+    if (withYield.length < 2) return null
+    withYield.sort((a, b) => b.y - a.y)
+    const best = withYield[0], next = withYield[1]
+    const bestName = `${best.p.token0.symbol}/${best.p.token1.symbol} @ ${fmtFeeTier(best.p.feeTier)}`
+    // volume multiple the lower-fee pool would need to match the higher-fee one's yield
+    const lowerFee = best.p.feeTier <= next.p.feeTier ? best.p : next.p
+    const higherFee = best.p.feeTier > next.p.feeTier ? best.p : next.p
+    let crossover = ''
+    if (lowerFee.feeTier > 0 && higherFee.feeTier > 0 && lowerFee.feeTier !== higherFee.feeTier) {
+        const mult = higherFee.feeTier / lowerFee.feeTier
+        crossover = ` At its lower fee, ${lowerFee.token0.symbol}/${lowerFee.token1.symbol} (${fmtFeeTier(lowerFee.feeTier)}) needs ~${mult.toFixed(1)}× the volume of the ${fmtFeeTier(higherFee.feeTier)} pool to earn the same per $.`
+    }
+    return `Highest fee yield: ${bestName} at ${fmtApr(best.y)}.${crossover}`
 })
 
 // hand a pool to the Entry Planner
@@ -234,6 +322,33 @@ function openInPlanner(p: PoolResult) {
             </label>
             <span v-if="loading" class="d-loading subtle">loading…</span>
         </div>
+
+        <!-- numeric filters (client-side, no refetch): TVL floor + optional fee-yield band -->
+        <div v-if="fetched" class="d-filters">
+            <label class="d-ctl">
+                <span class="d-ctl-label">Min TVL</span>
+                <select v-model.number="minTvl" class="d-field d-filter-sel">
+                    <option :value="0">any</option>
+                    <option :value="1000">$1k</option>
+                    <option :value="10000">$10k</option>
+                    <option :value="50000">$50k</option>
+                    <option :value="100000">$100k</option>
+                    <option :value="500000">$500k</option>
+                    <option :value="1000000">$1M</option>
+                </select>
+            </label>
+            <label class="d-ctl">
+                <span class="d-ctl-label">Fee yield min %</span>
+                <input v-model="minFeeYield" type="number" step="any" placeholder="—"
+                    class="d-field num d-filter-num" />
+            </label>
+            <label class="d-ctl">
+                <span class="d-ctl-label">Fee yield max %</span>
+                <input v-model="maxFeeYield" type="number" step="any" placeholder="—"
+                    class="d-field num d-filter-num" />
+            </label>
+            <span class="subtle d-filter-count">{{ results.length }} of {{ baseResults.length }} pools</span>
+        </div>
         <p v-if="error" class="d-error">{{ error }}</p>
 
         <!-- Interaction model: select pools against the list (checkboxes only — the
@@ -264,7 +379,7 @@ function openInPlanner(p: PoolResult) {
                     </tr>
                 </thead>
                 <tbody>
-                    <tr v-for="row in compareRows" :key="row.label">
+                    <tr v-for="row in compareRows" :key="row.label" :class="{ 'c-emphasize': row.emphasize }">
                         <td class="l c-label">{{ row.label }}</td>
                         <td v-for="(v, i) in row.vals" :key="i" class="c-val">{{ v }}</td>
                     </tr>
@@ -276,6 +391,14 @@ function openInPlanner(p: PoolResult) {
                     </tr>
                 </tbody>
             </table>
+            <p v-if="compareInsight" class="c-insight">{{ compareInsight }}</p>
+            <p class="subtle c-caveat">
+                Fee yield = 7d fees ÷ TVL, annualized. Pharaoh rows use <strong>realized</strong> fees (dynamic
+                fees included); a <strong>~</strong> marks an estimate from volume × base fee. Either way it
+                ignores your chosen range and the pool's liquidity depth (how concentrated the competing
+                liquidity is) — a comparative signal, not a promised APR. Two pools with equal TVL can differ
+                sharply in real yield depending on where liquidity sits.
+            </p>
         </aside>
 
         <!-- results list -->
@@ -320,6 +443,10 @@ function openInPlanner(p: PoolResult) {
                                     @click="setSort('ratio')"
                                     title="7-day volume ÷ TVL — how hard the liquidity works (fees per $ deposited)">
                                     Vol/TVL<span v-if="sortKey === 'ratio'" class="sort-caret">▾</span></th>
+                                <th class="r sortable" :class="{ active: sortKey === 'feeyield' }"
+                                    @click="setSort('feeyield')"
+                                    title="Estimated fee yield: (7d volume × fee tier) ÷ TVL, annualized. Ignores your range and liquidity depth — a comparative signal, not a promised APR.">
+                                    Fee&nbsp;yield<span v-if="sortKey === 'feeyield'" class="sort-caret">▾</span></th>
                             </template>
                             <th></th>
                         </tr>
@@ -345,6 +472,11 @@ function openInPlanner(p: PoolResult) {
                                 </td>
                                 <td class="r" :class="{ 'col-active': sortKey === 'ratio' }">{{ fmtRatio(ratioOf(p)) }}
                                 </td>
+                                <td class="r feeyield-cell"
+                                    :class="{ 'col-active': sortKey === 'feeyield', real: feeYieldIsReal(p) }"
+                                    :title="feeYieldIsReal(p) ? 'Realized fees (dynamic fees included)' : 'Estimated from volume × base fee tier'">
+                                    {{
+                                        feeYieldIsReal(p) ? '' : '~' }}{{ fmtApr(feeYieldAprOf(p)) }}</td>
                             </template>
                             <td class="r">
                                 <button class="d-open" @click="openInPlanner(p)"
@@ -355,8 +487,10 @@ function openInPlanner(p: PoolResult) {
                     </tbody>
                 </table>
                 <p v-if="hasMetrics && !volumeUnavailable && results.length" class="subtle d-note">
-                    Sorted by <strong>{{ sortLabel }}</strong> — click a column to re-sort. <strong>Vol/TVL</strong>
-                    is 7-day volume ÷ TVL (how hard the liquidity works). Check rows to compare →
+                    Sorted by <strong>{{ sortLabel }}</strong> — click a column to re-sort.
+                    <strong>Fee yield</strong> = 7d fees ÷ TVL, annualized. <strong>Gold</strong> = realized fees
+                    (Pharaoh, dynamic fees included); <strong>~</strong> = estimated from volume × base fee.
+                    Ignores your range &amp; liquidity depth — comparison, not a promised APR. Check rows to compare →
                 </p>
                 <p v-if="volumeUnavailable && results.length" class="subtle d-note">
                     No daily volume history for some rows, so volume shows “—”.
@@ -388,6 +522,31 @@ function openInPlanner(p: PoolResult) {
     align-items: flex-end;
     flex-wrap: wrap;
     margin-bottom: 12px;
+}
+
+.d-filters {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--line) 18%, transparent);
+}
+
+.d-filter-sel {
+    min-width: 80px;
+}
+
+.d-filter-num {
+    max-width: 90px;
+}
+
+.d-filter-count {
+    font-size: 11px;
+    padding-bottom: 6px;
+    margin-left: auto;
 }
 
 .d-ctl {
@@ -598,6 +757,42 @@ function openInPlanner(p: PoolResult) {
     color: var(--muted);
     padding-right: 12px;
     white-space: nowrap;
+}
+
+.d-ctable tr.c-emphasize td.c-val {
+    color: var(--gold);
+    font-weight: 600;
+}
+
+.d-ctable tr.c-emphasize td.c-label {
+    color: color-mix(in srgb, var(--gold) 70%, var(--muted));
+}
+
+.feeyield-cell {
+    color: var(--muted);
+}
+
+/* estimate: muted */
+.feeyield-cell.real {
+    color: var(--gold);
+    font-weight: 600;
+}
+
+/* realized: gold */
+.c-insight {
+    font-size: 12px;
+    line-height: 1.5;
+    margin: 10px 0 6px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--gold) 6%, transparent);
+    border: 1px solid color-mix(in srgb, var(--gold) 25%, var(--line));
+}
+
+.c-caveat {
+    font-size: 10.5px;
+    line-height: 1.5;
+    margin: 0;
 }
 
 .d-table {

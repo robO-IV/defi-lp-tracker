@@ -35,6 +35,10 @@ export interface PoolResult {
     vol7dUsd: number | null
     vol30dUsd: number | null
     liquidity: string         // raw liquidity (always present)
+    // REALIZED trailing-7d fees in USD (actual fees collected, dynamic fees
+    // included). Only populated where a realized-fee source exists — Pharaoh via
+    // the kingdom indexer. null → fee yield falls back to the base-tier estimate.
+    feesUsd7d: number | null
 }
 
 // anchor tokens for lean-dex (Pharaoh) default view — symbol families so
@@ -123,7 +127,9 @@ export function dexesOnChain(chain: ChainKey): Dex[] {
  */
 export async function searchPoolsAllDexes(
     chain: ChainKey,
-    perDex = 100,
+    perDex = 50, // 50 per dex is ample for browse + dropdowns, and keeps the
+    // Uniswap day-data enrichment small/fast (fewer pools → fewer
+    // chunked queries). 100 mostly adds latency, not usefulness.
 ): Promise<PoolResult[]> {
     const dexes = dexesOnChain(chain)
     const settled = await Promise.allSettled(
@@ -167,7 +173,7 @@ async function gql<T>(subgraphId: string, query: string, variables: Record<strin
     const res = await axios.post(
         subgraphUrl(subgraphId),
         { query, variables },
-        { headers: { 'Content-Type': 'application/json' }, timeout: 20_000 },
+        { headers: { 'Content-Type': 'application/json' }, timeout: 30_000 }, // slow gateway tolerance
     )
     if (res.data.errors?.length) throw new Error(res.data.errors[0].message)
     return res.data.data as T
@@ -197,6 +203,7 @@ function normalize(p: RawPool, t: SearchTarget): PoolResult {
         vol7dUsd: null,
         vol30dUsd: null,
         liquidity: p.liquidity,
+        feesUsd7d: null, // Uniswap subgraph: could add poolDayData.feesUSD later
     }
 }
 
@@ -236,12 +243,23 @@ async function enrichTrailingVolume(
     }
   `
     type DayRow = { date: number; volumeUSD: string; pool: { id: string } }
-    const data = await gql<{ poolDayDatas: DayRow[] }>(subgraphId, q, {
-        ids,
-        since,
-        first: 1000, // 30 days × up to ~33 pools; date_gte keeps it bounded
-    })
-    const rows = data.poolDayDatas ?? []
+    // CHUNK the pools: ~31 day-rows per pool means a single 1000-row query only
+    // covers ~32 pools before it truncates (and a 150-pool query is also slow
+    // enough that the gateway can cancel it — which left Uniswap with TVL but no
+    // volume). So we split into batches that each fit well under the row cap and
+    // run them in parallel. 25 pools × ~31 days ≈ 775 rows — safely under 1000.
+    const CHUNK = 25
+    const chunks: string[][] = []
+    for (let i = 0; i < ids.length; i += CHUNK) chunks.push(ids.slice(i, i + CHUNK))
+    const rows: DayRow[] = []
+    const batches = await Promise.all(
+        chunks.map((chunkIds) =>
+            gql<{ poolDayDatas: DayRow[] }>(subgraphId, q, { ids: chunkIds, since, first: 1000 })
+                .then((d) => d.poolDayDatas ?? [])
+                .catch(() => [] as DayRow[]), // one slow batch shouldn't null out the rest
+        ),
+    )
+    for (const b of batches) rows.push(...b)
 
     const nowSec = Math.floor(Date.now() / 1000)
     const d1 = nowSec - 1 * 86_400
@@ -298,11 +316,12 @@ export async function searchPools(
 
     // How many pools to pull from the subgraph before client-side ranking/filter:
     //  - query: wide set to substring-filter client-side
-    //  - rich browse: over-fetch (TVL is a noisy/garbageable sort key), then
-    //    re-rank by real recent volume and trim to `limit`
+    //  - rich browse: modest over-fetch (3× the shown limit) so volume re-ranking
+    //    has candidates, WITHOUT a 150-pool query that a slow subgraph (the
+    //    Avalanche Uniswap deployment) may cancel. Capped so it stays fast.
     //  - lean browse: wide set — anchor-token pairs aren't necessarily in the
     //    top-liquidity slice, so we must scan deep to find them client-side
-    const fetchFirst = query ? 1000 : t.rich ? 150 : 1000
+    const fetchFirst = query ? 1000 : t.rich ? Math.min(90, limit * 3) : 1000
 
     // Build the query for a given richness. We try `rich` first (USD fields,
     // ranked by TVL); if the subgraph's schema lacks those fields it errors, and

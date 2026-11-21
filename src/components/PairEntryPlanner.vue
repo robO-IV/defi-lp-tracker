@@ -3,7 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import type { ChainKey } from '../config/contracts'
 import { getPoolMeta, type PoolMeta } from '../services/blockchainService'
 import { getCurrentPrice, getCurrentPriceAge } from '../services/priceService'
-import { requiredSplit, humanPriceToTick } from '../services/clEntryMath'
+import { requiredSplit, humanPriceToTick, tickToHumanPrice } from '../services/clEntryMath'
 import { usePositionsStore } from '../stores/positionsStore'
 import PlannerRangeBar from './PlannerRangeBar.vue'
 
@@ -146,49 +146,127 @@ watch(meta, async (m) => {
 })
 const n = (s: string) => { const v = parseFloat(s); return Number.isNaN(v) ? 0 : v }
 
-// ── total deployable $ = value of held pair tokens + plain cash (or targetUsd override) ──
+// ── total deployable $ = value of held pair tokens + plain cash ──
 const heldUsd = computed(() => {
     let sum = n(cashUsd.value) // cash counts at face value
     if (usd0.value != null) sum += n(have0.value) * usd0.value
     if (usd1.value != null) sum += n(have1.value) * usd1.value
     return sum
 })
-const deployUsd = computed(() => {
-    const t = n(targetUsd.value)
-    return t > 0 ? t : heldUsd.value
+
+// Baseline position size when NO deploy-$ target is set: ANCHOR ON HELD TOKENS.
+// Size the position so your held token(s) stay put and you only BUY the
+// complementary side to hit the ratio — the natural "1 WAVAX → buy PHAR" entry
+// (one buy), not "deploy all my cash too." It's the smallest deploy that doesn't
+// require selling any held token: total = max over held sides of heldUsd_i / frac_i.
+// (If you hold nothing, fall back to cash as the deployable amount.)
+const baselineDeployUsd = computed(() => {
+    if (!split.value || usd0.value == null || usd1.value == null) return heldUsd.value
+    const heldUsd0 = n(have0.value) * usd0.value
+    const heldUsd1 = n(have1.value) * usd1.value
+    const f0 = split.value.frac0, f1 = split.value.frac1
+    let floor = 0
+    if (heldUsd0 > 0 && f0 > 0) floor = Math.max(floor, heldUsd0 / f0)
+    if (heldUsd1 > 0 && f1 > 0) floor = Math.max(floor, heldUsd1 / f1)
+    // no held pair tokens → size by cash (buy both sides from cash)
+    if (floor <= 0) return n(cashUsd.value)
+    return floor
 })
 
-// ── the target split (beginner: % input; custom: derived from range) ──
+// deploy total: explicit target (the "deploy this much / max-out" control, now in
+// BOTH modes) if set, else the held-anchored baseline.
+const deployUsd = computed(() => {
+    const t = n(targetUsd.value)
+    return t > 0 ? t : baselineDeployUsd.value
+})
+
+// ── the target split ──
+// In CL the token ratio is PHYSICALLY a function of the range vs. current price,
+// so whenever a range is set the split is DERIVED from it (requiredSplit) — in
+// BOTH modes. This keeps the bar, the ratio, and the trades consistent.
+// Beginner without a range yet falls back to the manual target %.
+const hasRange = computed(() => {
+    const pa = n(lowerPrice.value), pb = n(upperPrice.value)
+    return pa > 0 && pb > 0 && pa !== pb
+})
 const split = computed(() => {
     const p = currentPrice.value
     if (p == null) return null
+    // a range (set directly or via a width preset) always drives the split
+    if (hasRange.value) {
+        const pa = n(lowerPrice.value), pb = n(upperPrice.value)
+        const s = requiredSplit(p, pa, pb)
+        return { ...s, source: 'range' as const }
+    }
+    // beginner, no range yet → manual target % (so trades show before a width pick)
     if (mode.value === 'beginner') {
         const f0 = Math.min(1, Math.max(0, n(targetPct0.value) / 100))
         return { frac0: f0, frac1: 1 - f0, source: 'target' as const }
     }
-    const pa = n(lowerPrice.value), pb = n(upperPrice.value)
-    if (pa <= 0 || pb <= 0) return null
-    const s = requiredSplit(p, pa, pb)
-    return { ...s, source: 'range' as const }
+    return null
 })
 
-// ── result: target token amounts, and the trades to reach them from holdings ──
+// ── result: target amounts + cash-first trades to reach them from holdings ──
+// Trade rule (agreed): CASH FIRST, then SELL as fallback, never sell a token the
+// position doesn't need. Buys are funded by cash; a held token is sold only when
+// cash can't cover the remaining buys. Each trade is shown in token amount + USD.
 const result = computed(() => {
     if (!split.value || usd0.value == null || usd1.value == null || usd0.value <= 0 || usd1.value <= 0) return null
     const totalUsd = deployUsd.value
     if (totalUsd <= 0) return null
-    // target USD in each token, then amounts
+
+    const p0 = usd0.value, p1 = usd1.value
+    // target USD/amount in each token
     const targetUsd0 = totalUsd * split.value.frac0
     const targetUsd1 = totalUsd * split.value.frac1
-    const target0 = targetUsd0 / usd0.value
-    const target1 = targetUsd1 / usd1.value
-    // held amounts
+    const target0 = targetUsd0 / p0
+    const target1 = targetUsd1 / p1
+    // held pair-token amounts + their USD value
     const held0 = n(have0.value)
     const held1 = n(have1.value)
-    // the trades (in token amounts): positive = must BUY, negative = must SELL
-    const need0 = target0 - held0
-    const need1 = target1 - held1
-    return { totalUsd, targetUsd0, targetUsd1, target0, target1, held0, held1, need0, need1 }
+    const heldUsd0 = held0 * p0
+    const heldUsd1 = held1 * p1
+    const cash = n(cashUsd.value)
+
+    // USD delta per token: + = need to BUY this much, − = hold excess
+    const dUsd0 = targetUsd0 - heldUsd0
+    const dUsd1 = targetUsd1 - heldUsd1
+    const buyUsdTotal = Math.max(0, dUsd0) + Math.max(0, dUsd1)
+    const excessUsdTotal = Math.max(0, -dUsd0) + Math.max(0, -dUsd1) // held above target
+
+    // cash-first: cash covers buys; only the SHORTFALL (buys cash can't cover) is
+    // funded by selling the excess token. Excess beyond that shortfall is KEPT.
+    const cashForBuys = Math.min(cash, buyUsdTotal)
+    const buyFundedBySell = Math.max(0, buyUsdTotal - cashForBuys)
+    const cashLeftover = Math.max(0, cash - buyUsdTotal)
+    // the amount of excess we actually sell = only what's needed to fund buys
+    const sellUsdNeeded = Math.min(excessUsdTotal, buyFundedBySell)
+    const keptExcessUsd = Math.max(0, excessUsdTotal - sellUsdNeeded)
+    const noSellNeeded = sellUsdNeeded <= 1e-6
+
+    // per-token trade list (token amount + USD). Buys funded by cash first; a sell
+    // appears ONLY for the portion of excess needed to cover unfunded buys.
+    type Trade = { token: 0 | 1; symbol: string; side: 'buy' | 'sell'; amount: number; usd: number }
+    const trades: Trade[] = []
+    // buys (each short token)
+    if (dUsd0 > 1e-6) trades.push({ token: 0, symbol: meta.value?.symbol0 ?? '', side: 'buy', amount: dUsd0 / p0, usd: dUsd0 })
+    if (dUsd1 > 1e-6) trades.push({ token: 1, symbol: meta.value?.symbol1 ?? '', side: 'buy', amount: dUsd1 / p1, usd: dUsd1 })
+    // sell only the needed slice of the excess token (if any). Pick whichever token
+    // is in excess (at most one side is, given a two-token split).
+    if (sellUsdNeeded > 1e-6) {
+        if (-dUsd0 > 1e-6) trades.push({ token: 0, symbol: meta.value?.symbol0 ?? '', side: 'sell', amount: sellUsdNeeded / p0, usd: sellUsdNeeded })
+        else if (-dUsd1 > 1e-6) trades.push({ token: 1, symbol: meta.value?.symbol1 ?? '', side: 'sell', amount: sellUsdNeeded / p1, usd: sellUsdNeeded })
+    }
+
+    // which symbol holds the kept excess (for the note)
+    const excessSymbol = -dUsd0 > 1e-6 ? (meta.value?.symbol0 ?? '') : (meta.value?.symbol1 ?? '')
+
+    return {
+        totalUsd, targetUsd0, targetUsd1, target0, target1, held0, held1,
+        need0: target0 - held0, need1: target1 - held1, // legacy
+        trades, cash, cashForBuys, buyFundedBySell, cashLeftover,
+        noSellNeeded, keptExcessUsd, excessSymbol, buyUsdTotal,
+    }
 })
 
 // ── custom: $/tick + range width ──
@@ -201,20 +279,73 @@ const tickRange = computed(() => {
     return { tLo: Math.min(tLo, tHi), tHi: Math.max(tLo, tHi) }
 })
 const perTick = computed(() => {
-    if (mode.value !== 'custom' || !result.value || !tickRange.value) return null
+    // mode-agnostic: works whenever there's a sized result AND a range. Beginner
+    // gains a range via the width presets, so $/tick (and the overlay) work there.
+    if (!result.value || !tickRange.value) return null
     const span = tickRange.value.tHi - tickRange.value.tLo
     if (span <= 0) return null
     return result.value.totalUsd / span
 })
 const widthPct = computed(() => {
-    if (mode.value !== 'custom') return null
     const pa = n(lowerPrice.value), pb = n(upperPrice.value)
     const lo = Math.min(pa, pb), hi = Math.max(pa, pb)
     if (lo <= 0 || hi <= lo) return null
-    return (hi / lo - 1) * 100   // intrinsic width, matches the ladder's definition
+    return (hi / lo - 1) * 100   // intrinsic width (upper/lower−1), matches the ladder
 })
+// The SAME range, expressed as ± from current price (how the presets think). This
+// reconciles "±25%" preset with the "66.7% width" metric — they're one range.
+// Reported as the mean of the two side distances (symmetric for a centered band,
+// and honest for a skewed one).
+const pctFromCurrent = computed(() => {
+    const p = currentPrice.value
+    if (p == null) return null
+    const pa = n(lowerPrice.value), pb = n(upperPrice.value)
+    const lo = Math.min(pa, pb), hi = Math.max(pa, pb)
+    if (lo <= 0 || hi <= lo || p <= 0) return null
+    const down = (1 - lo / p) * 100 // how far below current the lower bound is
+    const up = (hi / p - 1) * 100   // how far above current the upper bound is
+    return { down, up, symmetric: Math.abs(down - up) < 0.6 }
+})
+// ── quick-width presets (±% around current price) — both modes ──
+// Beginner uses these to GET a range at all (centered on current price); Custom
+// uses them as a shortcut over typing. Snapped to the pool's tick spacing so the
+// bounds land on valid tick boundaries.
+const WIDTH_PRESETS = [1, 5, 10, 25] // ± percent
+// compute the tick-snapped bounds a given ±% preset would produce (pure)
+function presetBounds(pct: number): { lo: string; hi: string } | null {
+    const p = currentPrice.value
+    if (p == null || !meta.value) return null
+    const spacing = meta.value.tickSpacing || 1
+    const d0 = meta.value.decimals0, d1 = meta.value.decimals1
+    const snap = (price: number, dir: 'down' | 'up') => {
+        const t = humanPriceToTick(price, d0, d1)
+        return dir === 'down' ? Math.floor(t / spacing) * spacing : Math.ceil(t / spacing) * spacing
+    }
+    const tLo = snap(p * (1 - pct / 100), 'down')
+    const tHi = snap(p * (1 + pct / 100), 'up')
+    return { lo: tickToHumanPrice(tLo, d0, d1).toPrecision(6), hi: tickToHumanPrice(tHi, d0, d1).toPrecision(6) }
+}
+function applyWidthPreset(pct: number) {
+    const b = presetBounds(pct)
+    if (!b) return
+    lowerPrice.value = b.lo
+    upperPrice.value = b.hi
+}
+// Active preset is DERIVED from the current bounds (not a stored flag), so it
+// highlights correctly on the first click and clears itself the moment a bound
+// is edited to anything that no longer matches a preset. No watcher race.
+const activePreset = computed<number | null>(() => {
+    const lo = n(lowerPrice.value), hi = n(upperPrice.value)
+    if (lo <= 0 || hi <= 0) return null
+    for (const pct of WIDTH_PRESETS) {
+        const b = presetBounds(pct)
+        if (b && Math.abs(n(b.lo) - lo) < 1e-9 && Math.abs(n(b.hi) - hi) < 1e-9) return pct
+    }
+    return null
+})
+
 const rangePos = computed(() => {
-    if (mode.value !== 'custom' || currentPrice.value == null) return null
+    if (currentPrice.value == null) return null
     const pa = n(lowerPrice.value), pb = n(upperPrice.value)
     const lo = Math.min(pa, pb), hi = Math.max(pa, pb)
     if (lo <= 0 || hi <= lo) return null
@@ -411,10 +542,12 @@ onMounted(async () => {
             <!-- beginner: target ratio + $ -->
             <div v-if="mode === 'beginner'" class="pl-mode-in">
                 <span class="pl-label">Target</span>
-                <input v-model="targetPct0" type="number" step="any" class="pl-field pl-pct num" />
-                <span class="subtle">% in {{ meta.symbol0 }} by $</span>
+                <input v-model="targetPct0" type="number" step="any" class="pl-field pl-pct num" :disabled="hasRange"
+                    :title="hasRange ? 'Range sets the ratio — clear the width to set it manually' : ''" />
+                <span class="subtle" :class="{ 'pl-muted-out': hasRange }">% in {{ meta.symbol0 }} by $</span>
                 <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
-                <span class="subtle">to deploy <em class="pl-hint">— blank uses all you hold</em></span>
+                <span class="subtle">to deploy <em class="pl-hint">— blank: buy to match what you hold</em></span>
+                <span v-if="hasRange" class="subtle pl-ratio-note">ratio set by the range below</span>
             </div>
 
             <!-- custom: range (tick-stepped) -->
@@ -426,33 +559,63 @@ onMounted(async () => {
                 <span class="subtle">{{ priceUnit }}</span>
             </div>
 
+            <!-- deploy-$ target (both modes): blank = anchor on holdings (buy the
+           complementary side only); a value = size to that total (the max-out). -->
+            <div v-if="mode === 'custom'" class="pl-mode-in">
+                <span class="pl-label">Deploy</span>
+                <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
+                <span class="subtle">total <em class="pl-hint">— blank: buy to match what you hold; set a value to size
+                        up</em></span>
+            </div>
+
+            <!-- quick-width presets (±% around current price) — both modes -->
+            <div v-if="currentPrice != null" class="pl-presets">
+                <span class="pl-label">{{ mode === 'beginner' ? 'Range' : 'Quick width' }}</span>
+                <button v-for="pct in WIDTH_PRESETS" :key="pct" class="pl-preset"
+                    :class="{ active: activePreset === pct }" @click="applyWidthPreset(pct)">±{{ pct }}%</button>
+                <span class="subtle pl-preset-hint">
+                    {{ mode === 'beginner' ? 'the range sets your token ratio' : 'or type bounds above' }}
+                </span>
+                <button v-if="hasRange" class="pl-clear-range" @click="lowerPrice = ''; upperPrice = ''"
+                    title="Clear the range (back to manual ratio in beginner)">clear</button>
+            </div>
+
             <!-- ── OUTPUT ── -->
             <div v-if="result && split" class="pl-out num">
-                <!-- trades: always phrased as a direction, never a negative qty -->
+                <!-- trades: cash-first, token amount + USD, source-tagged. Never a negative qty -->
                 <div class="pl-trade">
                     <span class="pl-label">Trades to enter</span>
                     <ul class="pl-trade-list">
-                        <li v-if="abs(result.need0) < 1e-9 && abs(result.need1) < 1e-9" class="ok">
-                            Holdings already match — no swap needed.
+                        <li v-if="result.trades.length === 0" class="ok">
+                            Holdings already match the target — no trade needed.
                         </li>
                         <template v-else>
-                            <li v-if="result.need0 > 1e-9"><strong>Buy {{ fmtAmt(result.need0) }} {{ meta.symbol0
-                                    }}</strong> <span class="subtle">(~{{ fmtUsd(result.need0 * (usd0 ?? 0)) }})</span>
+                            <li v-for="t in result.trades" :key="t.token + t.side">
+                                <strong :class="t.side === 'sell' ? 'pl-sell' : 'pl-buy'">
+                                    {{ t.side === 'buy' ? 'Buy' : 'Sell' }} {{ fmtAmt(t.amount) }} {{ t.symbol }}
+                                </strong>
+                                <span class="subtle">(~{{ fmtUsd(t.usd) }})</span>
+                                <span v-if="t.side === 'buy' && result.cash > 0" class="pl-src">from cash</span>
+                                <span v-else-if="t.side === 'sell'" class="pl-src fallback">to fund the rest</span>
                             </li>
-                            <li v-else-if="result.need0 < -1e-9"><strong>Sell {{ fmtAmt(result.need0) }} {{ meta.symbol0
-                                    }}</strong> <span class="subtle">(~{{ fmtUsd(abs(result.need0) * (usd0 ?? 0))
-                                    }})</span></li>
-                            <li v-if="result.need1 > 1e-9"><strong>Buy {{ fmtAmt(result.need1) }} {{ meta.symbol1
-                                    }}</strong> <span class="subtle">(~{{ fmtUsd(result.need1 * (usd1 ?? 0)) }})</span>
-                            </li>
-                            <li v-else-if="result.need1 < -1e-9"><strong>Sell {{ fmtAmt(result.need1) }} {{ meta.symbol1
-                                    }}</strong> <span class="subtle">(~{{ fmtUsd(abs(result.need1) * (usd1 ?? 0))
-                                    }})</span></li>
                         </template>
                     </ul>
-                    <p v-if="cashNum > 0" class="subtle pl-3note">Your cash is included in the deployable total — fund
-                        the buys above from
-                        it.</p>
+                    <!-- cash summary: how cash is applied, and what's kept -->
+                    <p v-if="result.cash > 0 && result.noSellNeeded" class="subtle pl-3note">
+                        Cash covers the buys{{ result.cashLeftover > 0.01 ? ` — ${fmtUsd(result.cashLeftover)} left
+                        over` : '' }}. No {{
+                        meta.symbol0 }}/{{ meta.symbol1 }} sold.
+                    </p>
+                    <p v-else-if="result.buyFundedBySell > 0.01" class="subtle pl-3note">
+                        <template v-if="result.cash > 0">Cash funds {{ fmtUsd(result.cashForBuys) }} of the buys; the
+                            sell covers the remaining {{ fmtUsd(result.buyFundedBySell) }}.</template>
+                        <template v-else>No cash set — the sell funds the buy to reach the ratio. Add cash to avoid
+                            selling.</template>
+                    </p>
+                    <p v-if="result.keptExcessUsd > 0.01" class="subtle pl-3note">
+                        You'd keep {{ fmtUsd(result.keptExcessUsd) }} of {{ result.excessSymbol }} (beyond what this
+                        position needs).
+                    </p>
                 </div>
 
                 <div class="pl-grid">
@@ -471,20 +634,26 @@ onMounted(async () => {
                         <span class="pl-label">Position value</span>
                         {{ fmtUsd(result.totalUsd) }}
                     </div>
-                    <div v-if="mode === 'custom' && widthPct != null">
+                    <div v-if="widthPct != null">
                         <span class="pl-label">Range width</span>
                         {{ widthPct.toFixed(1) }}%
-                        <span class="sub">lower→upper span</span>
+                        <span v-if="pctFromCurrent" class="sub">
+                            <template v-if="pctFromCurrent.symmetric">±{{ pctFromCurrent.up.toFixed(0) }}% from
+                                current</template>
+                            <template v-else>−{{ pctFromCurrent.down.toFixed(0) }}% / +{{ pctFromCurrent.up.toFixed(0)
+                                }}% from current</template>
+                        </span>
+                        <span v-else class="sub">lower→upper span</span>
                     </div>
-                    <div v-if="mode === 'custom' && perTick != null">
+                    <div v-if="perTick != null">
                         <span class="pl-label">Concentration</span>
                         {{ fmtUsd(perTick) }} / tick
                         <span class="sub">tighter range = higher $/tick</span>
                     </div>
                 </div>
 
-                <!-- range position bar (custom) -->
-                <div v-if="mode === 'custom' && rangePos != null" class="pl-range">
+                <!-- range position bar (shows once a range is set, either mode) -->
+                <div v-if="rangePos != null" class="pl-range">
                     <div class="pl-range-track">
                         <div class="pl-range-now" :style="{ left: rangePos * 100 + '%' }"></div>
                     </div>
@@ -575,6 +744,68 @@ onMounted(async () => {
 
 .pl-deploy-in {
     max-width: 90px;
+}
+
+/* quick-width presets */
+.pl-presets {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.pl-preset {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 5px;
+    padding: 4px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: var(--mono, monospace);
+}
+
+.pl-preset:hover {
+    border-color: var(--gold);
+}
+
+.pl-preset.active {
+    background: color-mix(in srgb, var(--gold) 16%, transparent);
+    border-color: var(--gold);
+    color: var(--gold);
+    font-weight: 600;
+}
+
+.pl-preset-hint {
+    font-size: 10.5px;
+    margin-left: 4px;
+}
+
+.pl-clear-range {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    text-decoration: underline;
+}
+
+.pl-clear-range:hover {
+    color: var(--text);
+}
+
+.pl-muted-out {
+    opacity: 0.5;
+}
+
+.pl-ratio-note {
+    font-size: 10.5px;
+    color: var(--gold);
+}
+
+.pl-field:disabled {
+    opacity: 0.45;
 }
 
 .pl-hint {
@@ -728,6 +959,20 @@ onMounted(async () => {
 
 .pl-trade-list strong {
     color: var(--gold);
+}
+
+.pl-trade-list strong.pl-sell {
+    color: var(--amber);
+}
+
+.pl-src {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-left: 6px;
+}
+
+.pl-src.fallback {
+    color: var(--amber);
 }
 
 .pl-3note {
