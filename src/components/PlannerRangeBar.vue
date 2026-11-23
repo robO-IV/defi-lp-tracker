@@ -24,9 +24,12 @@ const props = defineProps<{
         perTickUsd: number | null // the planned position's $/tick (from the Planner)
     }
     highlightPool?: string | null // pool address being planned (flag its rows)
+    exitIds?: Set<string>         // position ids checked to EXIT (fund the new position)
 }>()
+const emit = defineEmits<{ (e: 'toggle-exit', id: string): void }>()
 
 const live = computed(() => props.positions.filter((p) => p.liquidity > 0n))
+const isExiting = (id: string) => !!props.exitIds?.has(id)
 
 // ── axis (same formula as the Tier-3 bar) — spans real + prospective ticks ──
 const axis = computed(() => {
@@ -46,13 +49,15 @@ const axis = computed(() => {
 })
 
 // ── layout (trimmed: no SINCE, no Value, no Return) ──
+const EXIT_W = 20       // exit checkbox column (existing-position rows only)
 const DATE_W = 58
 const ID_W = 76
 const WIDTH_W = 56
 const PERTICK_W = 88
 const GAP = 8
 const WIDTH = 820
-const ID_X = DATE_W + GAP
+const DATE_X = EXIT_W + GAP
+const ID_X = DATE_X + DATE_W + GAP
 const TRACK_X = ID_X + ID_W + GAP
 const RIGHT_COLS = WIDTH_W + GAP + PERTICK_W
 const TRACK_W = WIDTH - TRACK_X - GAP - RIGHT_COLS
@@ -115,6 +120,7 @@ const rows = computed(() => {
         return {
             id: p.id,
             prospective: false,
+            exiting: isExiting(p.id),
             inPool: inHighlightedPool(p),
             date: openedShort(p),
             x: tickToX(p.tickLower),
@@ -136,6 +142,7 @@ const rows = computed(() => {
     out.push({
         id: '__plan__',
         prospective: true,
+        exiting: false,
         inPool: false,
         date: 'planned',
         x: tickToX(pr.tickLower),
@@ -227,37 +234,44 @@ const axisNow = computed(() => fmtPrice(tickToPrice(axis.value.currentTick, axis
 
             <!-- column headers -->
             <g>
-                <text :x="0" :y="HEAD_H - 2" class="prb-colhead">Opened</text>
+                <text :x="0" :y="HEAD_H - 2" class="prb-colhead">Exit</text>
+                <text :x="DATE_X" :y="HEAD_H - 2" class="prb-colhead">Opened</text>
                 <text :x="ID_X + 12" :y="HEAD_H - 2" class="prb-colhead">NFP#</text>
                 <text :x="WIDTH_X + WIDTH_W" :y="HEAD_H - 2" text-anchor="end" class="prb-colhead">Width</text>
                 <text :x="PERTICK_X" :y="HEAD_H - 2" text-anchor="end" class="prb-colhead">$/tick</text>
             </g>
 
-            <g v-for="b in rows" :key="b.id" :class="{ prospective: b.prospective }">
+            <g v-for="b in rows" :key="b.id" :class="{ prospective: b.prospective, exiting: b.exiting }">
+                <!-- EXIT checkbox (existing rows only): click to fund the new position from this one -->
+                <g v-if="!b.prospective" class="prb-exit" role="button" tabindex="0" @click="emit('toggle-exit', b.id)"
+                    @keydown.enter="emit('toggle-exit', b.id)">
+                    <rect :x="0" :y="b.y + ROW_H / 2 - 7" width="14" height="14" rx="3" class="prb-exit-box"
+                        :class="{ on: b.exiting }" />
+                    <text v-if="b.exiting" :x="7" :y="b.y + ROW_H / 2 + 0.5" text-anchor="middle"
+                        dominant-baseline="central" class="prb-exit-check">✕</text>
+                </g>
                 <!-- in-pool marker -->
-                <circle v-if="b.inPool" :cx="4" :cy="b.y + ROW_H / 2" r="3" class="prb-inpool-dot" />
+                <circle v-if="b.inPool" :cx="DATE_X - 4" :cy="b.y + ROW_H / 2" r="3" class="prb-inpool-dot" />
                 <!-- existing rows show the opened date; the prospect row shows only PLAN -->
-                <text v-if="!b.prospective" :x="b.inPool ? 10 : 0" :y="b.y + ROW_H / 2" dominant-baseline="central"
-                    class="prb-date">{{ b.date }}</text>
+                <text v-if="!b.prospective" :x="DATE_X" :y="b.y + ROW_H / 2" dominant-baseline="central"
+                    class="prb-date">{{
+                    b.date }}</text>
                 <text v-if="!b.prospective" :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central"
                     class="prb-id">#{{
                     b.id }}</text>
-                <text v-else :x="0" :y="b.y + ROW_H / 2" dominant-baseline="central" class="prb-plan-tag">PLAN</text>
+                <text v-else :x="DATE_X" :y="b.y + ROW_H / 2" dominant-baseline="central"
+                    class="prb-plan-tag">PLAN</text>
 
                 <!-- track -->
                 <rect :x="TRACK_X" :y="b.y" :width="TRACK_W" :height="ROW_H" rx="3" class="prb-track" />
 
                 <!-- prospective: dashed outline; real: 3D fill -->
                 <rect v-if="b.prospective" :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3"
-                    class="prb-prosp-bar" :class="{ inrange: b.inRange }">
-                    <title>{{ b.title }}</title>
-                </rect>
+                    class="prb-prosp-bar" :class="{ inrange: b.inRange }" :aria-label="b.title" />
                 <template v-else>
                     <rect :x="b.x + 1" :y="b.barY + 3" :width="b.w" :height="b.thick" rx="3" class="prb-shadow" />
                     <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.thick" rx="3" :fill="b.color"
-                        :opacity="b.inRange ? 0.92 : 0.4">
-                        <title>{{ b.title }}</title>
-                    </rect>
+                        :opacity="b.inRange ? 0.92 : 0.4" :aria-label="b.title" />
                     <rect :x="b.x" :y="b.barY" :width="b.w" :height="b.glossH" rx="3" fill="url(#prb-gloss)"
                         :opacity="b.inRange ? 0.5 : 0.2" pointer-events="none" />
                     <rect :x="b.x" :y="b.barY + b.thick - b.bevelH" :width="b.w" :height="b.bevelH" rx="3"
@@ -389,6 +403,39 @@ const axisNow = computed(() => fmtPrice(tickToPrice(axis.value.currentTick, axis
 
 .prb-inpool-dot {
     fill: var(--gold);
+}
+
+/* exit checkbox */
+.prb-exit {
+    cursor: pointer;
+}
+
+.prb-exit-box {
+    fill: var(--panel);
+    stroke: var(--line);
+    stroke-width: 1;
+}
+
+.prb-exit:hover .prb-exit-box {
+    stroke: var(--red);
+}
+
+.prb-exit-box.on {
+    fill: color-mix(in srgb, var(--red) 20%, transparent);
+    stroke: var(--red);
+}
+
+.prb-exit-check {
+    fill: var(--red);
+    font-size: 11px;
+    font-weight: 700;
+}
+
+/* a row marked for exit dims (its capital is leaving) */
+.exiting .prb-date,
+.exiting .prb-id,
+.exiting .prb-num {
+    opacity: 0.5;
 }
 
 .prb-num {

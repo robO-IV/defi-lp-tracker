@@ -129,7 +129,10 @@ const have1 = ref('')
 const cashUsd = ref('')         // plain $ cash on hand (assumed stable), swappable into the pair
 // beginner target
 const targetPct0 = ref('50')   // target % value in token0
-const targetUsd = ref('')      // total $ to deploy (beginner). blank = use all holdings
+const targetUsd = ref('')      // total $ to deploy. blank = anchor on holdings (entry)
+// true while targetUsd holds the exit-prefilled value (not a user override). Lets
+// the rebalance prefill update/clear itself without clobbering a typed value.
+const targetUsdAutoset = ref(false)
 // custom range
 const lowerPrice = ref('')
 const upperPrice = ref('')
@@ -149,26 +152,41 @@ const n = (s: string) => { const v = parseFloat(s); return Number.isNaN(v) ? 0 :
 // ── total deployable $ = value of held pair tokens + plain cash ──
 const heldUsd = computed(() => {
     let sum = n(cashUsd.value) // cash counts at face value
-    if (usd0.value != null) sum += n(have0.value) * usd0.value
-    if (usd1.value != null) sum += n(have1.value) * usd1.value
+    // effective held = typed holdings + any exited-position tokens (rebalance)
+    if (usd0.value != null) sum += effectiveHeld0.value * usd0.value
+    if (usd1.value != null) sum += effectiveHeld1.value * usd1.value
     return sum
 })
 
-// Baseline position size when NO deploy-$ target is set: ANCHOR ON HELD TOKENS.
-// Size the position so your held token(s) stay put and you only BUY the
-// complementary side to hit the ratio — the natural "1 WAVAX → buy PHAR" entry
-// (one buy), not "deploy all my cash too." It's the smallest deploy that doesn't
-// require selling any held token: total = max over held sides of heldUsd_i / frac_i.
-// (If you hold nothing, fall back to cash as the deployable amount.)
+// Baseline position size when NO deploy-$ target is set. TWO modes:
+//
+// ENTRY (nothing being exited) — ANCHOR ON HELD TOKENS: size so your held
+// token(s) stay put and you only BUY the complementary side (the "1 WAVAX → buy
+// PHAR" one-buy entry, never selling what you hold). Smallest deploy that doesn't
+// require a sell: max over held sides of heldUsd_i / frac_i.
+//
+// REBALANCE (exiting ≥1 position) — DEPLOY THE EXIT VALUE: the exited capital IS
+// the capital for the new position, so the total is exactly what you pulled out
+// (exitedUsd), NOT your full available value. Cash and sidelined tokens do NOT
+// grow the position; they only FUND the rebalance buys (redirecting them away
+// from selling the exited token) via the cash-first trade math below. This is
+// why targetUsd is prefilled with exitedUsd on exit (overridable) — adding cash
+// then shrinks the sell to zero without inflating the deposit. Clearing the box
+// falls back here to the exit value for the same reason.
 const baselineDeployUsd = computed(() => {
     if (!split.value || usd0.value == null || usd1.value == null) return heldUsd.value
-    const heldUsd0 = n(have0.value) * usd0.value
-    const heldUsd1 = n(have1.value) * usd1.value
+
+    // rebalance: deploy exactly the exited value (sell the over-held exited token
+    // down to the ratio, or fund the buy from cash first — never grow the total)
+    if (anyExiting.value) return exitedUsd.value
+
+    // entry: anchor on holdings, never sell
+    const heldUsd0 = effectiveHeld0.value * usd0.value
+    const heldUsd1 = effectiveHeld1.value * usd1.value
     const f0 = split.value.frac0, f1 = split.value.frac1
     let floor = 0
     if (heldUsd0 > 0 && f0 > 0) floor = Math.max(floor, heldUsd0 / f0)
     if (heldUsd1 > 0 && f1 > 0) floor = Math.max(floor, heldUsd1 / f1)
-    // no held pair tokens → size by cash (buy both sides from cash)
     if (floor <= 0) return n(cashUsd.value)
     return floor
 })
@@ -221,9 +239,9 @@ const result = computed(() => {
     const targetUsd1 = totalUsd * split.value.frac1
     const target0 = targetUsd0 / p0
     const target1 = targetUsd1 / p1
-    // held pair-token amounts + their USD value
-    const held0 = n(have0.value)
-    const held1 = n(have1.value)
+    // held pair-token amounts + their USD value (effective = typed + exited tokens)
+    const held0 = effectiveHeld0.value
+    const held1 = effectiveHeld1.value
     const heldUsd0 = held0 * p0
     const heldUsd1 = held1 * p1
     const cash = n(cashUsd.value)
@@ -409,6 +427,111 @@ const prospectiveEntry = computed(() => {
 // the bar is useful when there's a prospective range (overlay's whole point)
 const canOverlay = computed(() => !!prospectiveEntry.value)
 
+// ── REBALANCE: exit selected positions to fund the new one (phase 1) ──
+// Checked positions' current TOKEN amounts become funding — added to the typed
+// holdings — flowing into the same cash-first trade math toward the new ratio.
+const exitIds = ref<Set<string>>(new Set())
+function toggleExit(id: string) {
+    const next = new Set(exitIds.value)
+    next.has(id) ? next.delete(id) : next.add(id)
+    exitIds.value = next
+}
+// clear exits when the loaded pool changes (positions may differ)
+watch([poolAddress, chain], () => { exitIds.value = new Set() })
+
+// token amounts an exited position returns, mapped to the LOADED pool's
+// token0/token1 orientation (a same-pair position may have them swapped).
+function exitedAmountsFor(p: typeof positions.positions[number]): { amt0: number; amt1: number } {
+    if (!meta.value) return { amt0: 0, amt1: 0 }
+    const v0 = p.currentValue0Usd ?? 0
+    const v1 = p.currentValue1Usd ?? 0
+    const price0 = usd0.value ?? 0
+    const price1 = usd1.value ?? 0
+    // the position's token0 — does it match the loaded pool's token0?
+    const sameOrient = p.pool.token0.symbol.toLowerCase() === meta.value.symbol0.toLowerCase()
+    const usdForLoaded0 = sameOrient ? v0 : v1
+    const usdForLoaded1 = sameOrient ? v1 : v0
+    return {
+        amt0: price0 > 0 ? usdForLoaded0 / price0 : 0,
+        amt1: price1 > 0 ? usdForLoaded1 / price1 : 0,
+    }
+}
+// total token amounts coming from all exited positions
+const exitedTokens = computed(() => {
+    let amt0 = 0, amt1 = 0
+    for (const p of samePairPositions.value) {
+        if (!exitIds.value.has(p.id)) continue
+        const e = exitedAmountsFor(p)
+        amt0 += e.amt0; amt1 += e.amt1
+    }
+    return { amt0, amt1 }
+})
+const exitedUsd = computed(() => {
+    const p0 = usd0.value ?? 0, p1 = usd1.value ?? 0
+    return exitedTokens.value.amt0 * p0 + exitedTokens.value.amt1 * p1
+})
+const anyExiting = computed(() => exitIds.value.size > 0)
+
+// EFFECTIVE held amounts = typed holdings + exited position tokens. The trade
+// math (result), heldUsd, and baseline all read these so exit capital flows in.
+const effectiveHeld0 = computed(() => n(have0.value) + exitedTokens.value.amt0)
+const effectiveHeld1 = computed(() => n(have1.value) + exitedTokens.value.amt1)
+
+// PREFILL the deploy-$ box with the exit value when positions are exited, so the
+// exit amount BECOMES the target deposit (Rob's "pull all axis together"). It's
+// overridable: once the user types their own value we stop auto-updating it, and
+// when all exits clear we remove only the auto-value (a typed override is kept).
+// With targetUsd = exitedUsd, cash no longer grows the deposit — it funds buys
+// via the cash-first math, shrinking the exited-token sell toward zero.
+watch([exitedUsd, anyExiting], ([usd, exiting]) => {
+    if (exiting) {
+        // keep in sync with the exit value unless the user has overridden it
+        if (targetUsdAutoset.value || targetUsd.value === '') {
+            targetUsd.value = usd > 0 ? usd.toFixed(2) : ''
+            targetUsdAutoset.value = true
+        }
+    } else if (targetUsdAutoset.value) {
+        // exits cleared and the box still holds our auto-value → restore entry mode
+        targetUsd.value = ''
+        targetUsdAutoset.value = false
+    }
+})
+// a manual edit to the deploy box drops the auto-flag so we stop overwriting it
+watch(targetUsd, (v) => {
+    if (!targetUsdAutoset.value) return
+    // if the new value no longer equals the exit prefill, the user typed it
+    const prefill = exitedUsd.value > 0 ? exitedUsd.value.toFixed(2) : ''
+    if (v !== prefill) targetUsdAutoset.value = false
+})
+
+// ── drift facts for an exited position (phase 1): from entry + out of range ──
+// Pair-price drift from entry: reconstruct entry price from entryValue/deposited,
+// compare to current price (both token1-per-token0). Distance out of range: where
+// current tick sits vs the position's bounds.
+function driftFor(p: typeof positions.positions[number]) {
+    const d0 = p.pool.token0.decimals, d1 = p.pool.token1.decimals
+    const curTick = meta.value?.currentTick ?? p.pool.currentTick
+    const curPrice = tickToHumanPrice(curTick, d0, d1)
+    // entry price in token1-per-token0 terms, from per-token entry USD values
+    let entryPrice: number | null = null
+    if (p.entryValue0Usd != null && p.entryValue1Usd != null && p.depositedToken0 > 0 && p.depositedToken1 > 0) {
+        const price0Entry = p.entryValue0Usd / p.depositedToken0 // USD per token0 at entry
+        const price1Entry = p.entryValue1Usd / p.depositedToken1 // USD per token1 at entry
+        if (price1Entry > 0) entryPrice = price0Entry / price1Entry // token1 per token0
+    }
+    const driftPct = entryPrice != null && entryPrice > 0 ? (curPrice / entryPrice - 1) * 100 : null
+    // distance out of range (which side, how far past the bound)
+    let outOfRange: { side: 'above' | 'below'; pct: number } | null = null
+    if (curTick >= p.tickUpper) {
+        const boundPrice = tickToHumanPrice(p.tickUpper, d0, d1)
+        outOfRange = { side: 'above', pct: boundPrice > 0 ? (curPrice / boundPrice - 1) * 100 : 0 }
+    } else if (curTick < p.tickLower) {
+        const boundPrice = tickToHumanPrice(p.tickLower, d0, d1)
+        outOfRange = { side: 'below', pct: boundPrice > 0 ? (1 - curPrice / boundPrice) * 100 : 0 }
+    }
+    return { driftPct, outOfRange }
+}
+
 // ── persistence (survive tab navigation) ──
 function saveState() {
     try {
@@ -546,7 +669,11 @@ onMounted(async () => {
                     :title="hasRange ? 'Range sets the ratio — clear the width to set it manually' : ''" />
                 <span class="subtle" :class="{ 'pl-muted-out': hasRange }">% in {{ meta.symbol0 }} by $</span>
                 <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
-                <span class="subtle">to deploy <em class="pl-hint">— blank: buy to match what you hold</em></span>
+                <span class="subtle">to deploy
+                    <em v-if="anyExiting && targetUsdAutoset" class="pl-hint pl-prefill">— prefilled with your exit
+                        value; edit to override</em>
+                    <em v-else class="pl-hint">— blank: buy to match what you hold</em>
+                </span>
                 <span v-if="hasRange" class="subtle pl-ratio-note">ratio set by the range below</span>
             </div>
 
@@ -560,12 +687,17 @@ onMounted(async () => {
             </div>
 
             <!-- deploy-$ target (both modes): blank = anchor on holdings (buy the
-           complementary side only); a value = size to that total (the max-out). -->
+           complementary side only); a value = size to that total (the max-out).
+           On rebalance it's PREFILLED with the exit value (the exit amount becomes
+           the target), so cash funds the buy instead of growing the deposit. -->
             <div v-if="mode === 'custom'" class="pl-mode-in">
                 <span class="pl-label">Deploy</span>
                 <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
-                <span class="subtle">total <em class="pl-hint">— blank: buy to match what you hold; set a value to size
-                        up</em></span>
+                <span class="subtle">total
+                    <em v-if="anyExiting && targetUsdAutoset" class="pl-hint pl-prefill">— prefilled with your exit
+                        value; edit to override</em>
+                    <em v-else class="pl-hint">— blank: buy to match what you hold; set a value to size up</em>
+                </span>
             </div>
 
             <!-- quick-width presets (±% around current price) — both modes -->
@@ -677,11 +809,40 @@ onMounted(async () => {
                 </label>
                 <div v-if="showPositions && prospectiveEntry" class="pl-overlay-bar">
                     <PlannerRangeBar :positions="samePairPositions" :prospective="prospectiveEntry"
-                        :highlight-pool="poolAddress" />
+                        :highlight-pool="poolAddress" :exit-ids="exitIds" @toggle-exit="toggleExit" />
                     <p class="subtle pl-overlay-note">
                         The dashed <strong>PLAN</strong> row is your prospective range; the gold dot flags positions
-                        in the exact pool you're planning.
+                        in the exact pool you're planning. Check <strong>Exit</strong> on a position to fund the new
+                        one from its tokens.
                     </p>
+
+                    <!-- rebalance: exiting positions fund the new one; drift facts per exit -->
+                    <div v-if="anyExiting" class="pl-rebal">
+                        <div class="pl-rebal-head">
+                            <span class="pl-label">Rebalance — exiting {{ exitIds.size }}</span>
+                            <span class="subtle">{{ fmtUsd(exitedUsd) }} in tokens → the new position</span>
+                        </div>
+                        <ul class="pl-rebal-list">
+                            <li v-for="p in samePairPositions" :key="p.id" v-show="exitIds.has(p.id)">
+                                <strong>#{{ p.id }}</strong>
+                                <span class="subtle"> {{ fmtUsd((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ?? 0))
+                                    }}</span>
+                                <template v-if="driftFor(p).driftPct != null">
+                                    · drift {{ driftFor(p).driftPct! >= 0 ? '+' : '' }}{{
+                                    driftFor(p).driftPct!.toFixed(1) }}% from entry
+                                </template>
+                                <template v-if="driftFor(p).outOfRange">
+                                    · {{ driftFor(p).outOfRange!.pct.toFixed(1) }}% {{ driftFor(p).outOfRange!.side }}
+                                    range
+                                </template>
+                                <template v-else> · in range</template>
+                            </li>
+                        </ul>
+                        <p class="subtle pl-rebal-note">
+                            Exited tokens are added to your holdings above and traded into the new range's ratio
+                            (cash-first). Drift = how far the pair price moved from where you opened.
+                        </p>
+                    </div>
                 </div>
             </div>
         </template>
@@ -812,6 +973,11 @@ onMounted(async () => {
     font-style: normal;
     font-size: 10.5px;
     opacity: 0.8;
+}
+
+.pl-prefill {
+    color: var(--gold);
+    opacity: 1;
 }
 
 .pl-label {
@@ -1051,6 +1217,40 @@ onMounted(async () => {
 .pl-overlay-note {
     font-size: 11px;
     margin: 6px 0 0;
+    line-height: 1.5;
+}
+
+/* rebalance exit summary */
+.pl-rebal {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--red) 25%, var(--line));
+    background: color-mix(in srgb, var(--red) 4%, transparent);
+}
+
+.pl-rebal-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+}
+
+.pl-rebal-list {
+    margin: 2px 0 4px;
+    padding-left: 16px;
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.pl-rebal-list strong {
+    color: var(--gold);
+}
+
+.pl-rebal-note {
+    font-size: 10.5px;
+    margin: 0;
     line-height: 1.5;
 }
 </style>
