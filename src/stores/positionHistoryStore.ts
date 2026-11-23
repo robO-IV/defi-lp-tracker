@@ -38,6 +38,35 @@ export interface Snapshot {
     inRange: boolean              // in range at ANY check-in that day (sticky OR)
     unclaimedFeesUsd: number      // unclaimed fee value (for fee run-rate deltas)
     unclaimedEmissionsUsd: number // unclaimed emissions/rewards value (for emissions run-rate)
+
+    // ── v5 RICH FIELDS (optional) ──────────────────────────────────────────
+    // Added so history can REPLAY phase-2 math (IL, P&L, drift, concentration)
+    // offline — the same pure fns (rebalanceMath) run on a live position OR a
+    // replayed row. All optional: v4 rows and any source that can't fill them
+    // (e.g. a lean live refresh) simply leave them undefined, and every pre-v5
+    // getter ignores them. The Pi fetcher fills the same fields → identical rows.
+    //
+    // Per-token current state (value split drives IL/P&L; amounts for exact replay)
+    currentValue0Usd?: number | null
+    currentValue1Usd?: number | null
+    // Pool price context at the snapshot (token1 per token0, human) + tick
+    pairPrice?: number | null
+    currentTick?: number | null
+    // The NEW-position fee-yield APR as a fraction, when a metrics source has it
+    // (Pi fetcher / enrichment). Live refresh leaves it null → projection absent.
+    feeYieldAprFrac?: number | null
+
+    // ── ENTRY ANCHOR (Option 2 — stored once, repeated per row for self-contained
+    // replay). These are entry-time facts, constant across a position's life, but
+    // carried on each row so a row is replayable in isolation (and so a Pi fetcher
+    // that only sees current state can still emit them from the live position).
+    // entryPairPrice (token1/token0) = (entryValue0Usd/deposited0)/(entryValue1Usd/deposited1).
+    entryValue0Usd?: number | null
+    entryValue1Usd?: number | null
+    depositedToken0?: number | null
+    depositedToken1?: number | null
+    // principal (entry capital, USD) and principalUsd for total-P&L replay
+    principalUsd?: number | null
 }
 
 export interface PositionRecord {
@@ -46,22 +75,83 @@ export interface PositionRecord {
     lastInRangeTs: number
     everInRange: boolean      // has it EVER been observed in range (for the since-in-range column)
     unlocked: boolean         // has it ever hit ≥2 in-range days in a 7d window
-    snapshots: Snapshot[]     // one per calendar day, capped to RETENTION_DAYS
+    snapshots: Snapshot[]     // one per calendar day, capped to retention
 }
 
-const STORAGE_KEY = 'lp:posHistory:v4' // v4: snapshots carry emissions; everInRange flag
-const RETENTION_DAYS = 30
-const RETENTION_SECS = RETENTION_DAYS * 86400
+const STORAGE_KEY = 'lp:posHistory:v5' // v5: rich snapshots (per-token value, tick, pair price, entry anchor)
+const LEGACY_KEYS = ['lp:posHistory:v4'] // migrate forward from these (data preserved)
+// Retention: localStorage keeps a rolling window; a server/file store (Pi) can
+// lift this. Exposed as a mutable module value so a future long-history mode can
+// raise it without touching the write path.
+const DEFAULT_RETENTION_DAYS = 30
+let retentionDays = DEFAULT_RETENTION_DAYS
+const retentionSecs = () => retentionDays * 86400
 const UNLOCK_WINDOW_DAYS = 7
 const UNLOCK_MIN_INRANGE_DAYS = 2
 const ALIVE_WINDOW_DAYS = 7
 
 type HistoryMap = Record<string, PositionRecord>
 
+// One observation for observeBatch. The REQUIRED fields are the v4 contract
+// (unchanged, so existing callers keep working); the OPTIONAL fields are the v5
+// rich additions. Any source — the live refresh now, the Pi fetcher later —
+// produces this same shape; whatever it can't fill it simply omits.
+export interface ObserveItem {
+    chain: ChainKey | string
+    id: string
+    inRange: boolean
+    createdAtTs: number
+    valueUsd: number
+    unclaimedFeesUsd: number
+    unclaimedEmissionsUsd: number
+    // ── v5 rich (all optional) ──
+    currentValue0Usd?: number | null
+    currentValue1Usd?: number | null
+    pairPrice?: number | null
+    currentTick?: number | null
+    feeYieldAprFrac?: number | null
+    entryValue0Usd?: number | null
+    entryValue1Usd?: number | null
+    depositedToken0?: number | null
+    depositedToken1?: number | null
+    principalUsd?: number | null
+}
+
+// Build a Snapshot row from an observation. Single source of truth for both the
+// new-record and update paths, so they never drift apart as fields are added.
+// Rich fields are copied through verbatim (undefined when the source omits them).
+function buildSnapshot(now: number, it: ObserveItem, inRange: boolean): Snapshot {
+    return {
+        ts: now,
+        valueUsd: it.valueUsd,
+        inRange,
+        unclaimedFeesUsd: it.unclaimedFeesUsd,
+        unclaimedEmissionsUsd: it.unclaimedEmissionsUsd,
+        currentValue0Usd: it.currentValue0Usd,
+        currentValue1Usd: it.currentValue1Usd,
+        pairPrice: it.pairPrice,
+        currentTick: it.currentTick,
+        feeYieldAprFrac: it.feeYieldAprFrac,
+        entryValue0Usd: it.entryValue0Usd,
+        entryValue1Usd: it.entryValue1Usd,
+        depositedToken0: it.depositedToken0,
+        depositedToken1: it.depositedToken1,
+        principalUsd: it.principalUsd,
+    }
+}
+
 function loadPersisted(): HistoryMap {
+    // v5 first; else migrate the newest legacy key forward (rich fields stay
+    // undefined on old rows — all getters tolerate that). Non-destructive: the
+    // legacy key is left in place until the first v5 persist() overwrites state.
     try {
-        const raw = localStorage.getItem(STORAGE_KEY)
-        return raw ? (JSON.parse(raw) as HistoryMap) : {}
+        const cur = localStorage.getItem(STORAGE_KEY)
+        if (cur) return JSON.parse(cur) as HistoryMap
+        for (const k of LEGACY_KEYS) {
+            const legacy = localStorage.getItem(k)
+            if (legacy) return JSON.parse(legacy) as HistoryMap
+        }
+        return {}
     } catch {
         return {}
     }
@@ -110,6 +200,40 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         recordFor: (s) => (chain: ChainKey | string, id: string): PositionRecord | null =>
             s.records[keyOf(chain, id)] ?? null,
 
+        /** All records with their composite key, for the history view's picker. */
+        allRecords: (s): { key: string; chain: string; id: string; record: PositionRecord }[] =>
+            Object.entries(s.records).map(([key, record]) => {
+                const i = key.indexOf(':')
+                return { key, chain: key.slice(0, i), id: key.slice(i + 1), record }
+            }),
+
+        /**
+         * Portfolio totals per calendar day across ALL tracked positions, for the
+         * history headline chart. For each day a position has a snapshot, take that
+         * day's value + unclaimed-fee value; sum across positions sharing the day.
+         * inRangeCount = positions in range that day (for the day marker).
+         * Sorted ascending by day. Observation-limited: a day only appears if ≥1
+         * position was snapshotted then (sparse manual refresh shows as gaps).
+         */
+        portfolioDaily: (s): { dayTs: number; valueUsd: number; feesUsd: number; inRangeCount: number; positions: number }[] => {
+            // dayKey → aggregate; keep a representative ts (start of that snapshot day)
+            const byDay = new Map<string, { dayTs: number; valueUsd: number; feesUsd: number; inRangeCount: number; positions: number }>()
+            for (const rec of Object.values(s.records)) {
+                for (const snap of rec.snapshots ?? []) {
+                    const d = new Date(snap.ts * 1000)
+                    const k = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+                    const dayTs = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000)
+                    const agg = byDay.get(k) ?? { dayTs, valueUsd: 0, feesUsd: 0, inRangeCount: 0, positions: 0 }
+                    agg.valueUsd += snap.valueUsd
+                    agg.feesUsd += snap.unclaimedFeesUsd
+                    if (snap.inRange) agg.inRangeCount += 1
+                    agg.positions += 1
+                    byDay.set(k, agg)
+                }
+            }
+            return [...byDay.values()].sort((a, b) => a.dayTs - b.dayTs)
+        },
+
         // days since last in-range sighting — NULL until the position has EVER been
         // observed in range (so the column stays blank rather than reporting
         // days-since-mint for a position never caught in range).
@@ -130,7 +254,7 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         },
 
         /** Per-position in-range presence over the window (for the card). */
-        presenceFor: (s) => (chain: ChainKey | string, id: string, windowDays = RETENTION_DAYS) => {
+        presenceFor: (s) => (chain: ChainKey | string, id: string, windowDays = retentionDays) => {
             const r = s.records[keyOf(chain, id)]
             if (!r) return null
             const st = windowInRangeValue(r.snapshots ?? [], windowDays, Date.now() / 1000)
@@ -244,19 +368,9 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         },
     },
     actions: {
-        observeBatch(
-            items: {
-                chain: ChainKey | string
-                id: string
-                inRange: boolean
-                createdAtTs: number
-                valueUsd: number
-                unclaimedFeesUsd: number
-                unclaimedEmissionsUsd: number
-            }[],
-        ) {
+        observeBatch(items: ObserveItem[]) {
             const now = Math.floor(Date.now() / 1000)
-            const cutoff = now - RETENTION_SECS
+            const cutoff = now - retentionSecs()
             const today = dayKey(now)
 
             for (const it of items) {
@@ -269,10 +383,7 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
                         lastInRangeTs: it.inRange ? now : it.createdAtTs,
                         everInRange: it.inRange,
                         unlocked: false,
-                        snapshots: [{
-                            ts: now, valueUsd: it.valueUsd, inRange: it.inRange,
-                            unclaimedFeesUsd: it.unclaimedFeesUsd, unclaimedEmissionsUsd: it.unclaimedEmissionsUsd,
-                        }],
+                        snapshots: [buildSnapshot(now, it, it.inRange)],
                     }
                 } else {
                     existing.lastSeenTs = now
@@ -283,13 +394,7 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
                     const kept = (existing.snapshots ?? [])
                         .filter((s) => s.ts >= cutoff)
                         .filter((s) => dayKey(s.ts) !== today)
-                    existing.snapshots = [
-                        ...kept,
-                        {
-                            ts: now, valueUsd: it.valueUsd, inRange: stickyInRange,
-                            unclaimedFeesUsd: it.unclaimedFeesUsd, unclaimedEmissionsUsd: it.unclaimedEmissionsUsd,
-                        },
-                    ]
+                    existing.snapshots = [...kept, buildSnapshot(now, it, stickyInRange)]
                 }
                 // UNLOCK check (one-time, sticky): ≥2 in-range days in trailing 7d
                 const rec = this.records[k]
@@ -298,6 +403,13 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
                 }
             }
             this.persist()
+        },
+
+        /** Raise (or reset) how many days of snapshots to keep. A server/file-backed
+         *  long-history mode calls this; localStorage defaults to 30. Does not prune
+         *  retroactively — the next observeBatch applies the new cutoff. */
+        setRetentionDays(days: number) {
+            retentionDays = days > 0 ? days : DEFAULT_RETENTION_DAYS
         },
 
         persist() {

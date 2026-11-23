@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import type { LPPosition, Dex } from '../types/positions'
 import { fetchAllPositions } from '../services/subgraphService'
-import { buildPosition, enrichPosition } from '../services/positionCalculator'
+import { buildPosition, enrichPosition, tickToPrice } from '../services/positionCalculator'
 import { getLivePoolState, getLivePoolStateBatch, getTickFeeGrowth, getTickFeeGrowthBatch, tickKey, type LivePoolState, type TickFeeGrowth, type TickRequest } from '../services/blockchainService'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
@@ -777,6 +777,19 @@ export const usePositionsStore = defineStore('positions', {
             valueUsd: p.currentValueUsd ?? 0,
             unclaimedFeesUsd: p.fees.totalUsd ?? 0, // for fee run-rate deltas
             unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0), // emissions run-rate
+            // ── v5 rich fields: per-token value, pool price context, and the
+            // entry anchor (Option 2) so history can replay IL / P&L / drift.
+            // feeYieldAprFrac is left out here (the live refresh has no pool
+            // metrics); the Pi fetcher fills it. All are optional on ObserveItem.
+            currentValue0Usd: p.currentValue0Usd,
+            currentValue1Usd: p.currentValue1Usd,
+            pairPrice: tickToPrice(p.pool.currentTick, p.pool.token0.decimals, p.pool.token1.decimals),
+            currentTick: p.pool.currentTick,
+            entryValue0Usd: p.entryValue0Usd,
+            entryValue1Usd: p.entryValue1Usd,
+            depositedToken0: p.depositedToken0,
+            depositedToken1: p.depositedToken1,
+            principalUsd: p.principalUsd,
           })),
         )
 
