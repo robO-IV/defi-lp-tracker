@@ -5,6 +5,7 @@ import type { Dex } from '../types/positions'
 import {
     searchPoolsAllDexes, availableChains, fmtFeeTier, type PoolResult,
 } from '../services/poolSearchService'
+import { feeYieldAprOf, feeYieldIsReal } from '../services/feeYield'
 
 /**
  * PoolDiscovery — browse/compare pools by chain to find opportunities or a pool
@@ -153,22 +154,10 @@ const sortKey = ref<SortKey>('tvl') // default to TVL (stable, familiar anchor)
 const ratioOf = (r: PoolResult): number | null =>
     r.vol7dUsd != null && r.tvlUsd != null && r.tvlUsd > 0 ? r.vol7dUsd / r.tvlUsd : null
 // Fee yield (APR-like): 7d fees ÷ TVL, annualized. REAL when we have realized
-// fees (feesUsd7d, Pharaoh via kingdom indexer — dynamic fees included); else an
-// ESTIMATE from volume × base fee-tier. feeTier is hundredths-of-a-bip, so the
-// fee FRACTION is feeTier / 1e6. Even "real" still ignores your range and the
-// pool's liquidity depth, so it's a comparative signal, not a promised APR.
-const fees7dOf = (r: PoolResult): { usd: number; real: boolean } | null => {
-    if (r.feesUsd7d != null) return { usd: r.feesUsd7d, real: true }
-    if (r.vol7dUsd != null && r.feeTier) return { usd: r.vol7dUsd * (r.feeTier / 1_000_000), real: false }
-    return null
-}
-const feeYieldAprOf = (r: PoolResult): number | null => {
-    const f = fees7dOf(r)
-    if (!f || r.tvlUsd == null || r.tvlUsd <= 0) return null
-    return (f.usd / r.tvlUsd) * (365 / 7) * 100 // annualized %
-}
-// whether a row's fee yield is REAL (realized) vs an estimate
-const feeYieldIsReal = (r: PoolResult): boolean => r.feesUsd7d != null
+// fees (feesUsd7d, Pharaoh via kingdom indexer); else an ESTIMATE from volume ×
+// base fee-tier. Extracted to services/feeYield so the Planner's days-to-recover
+// uses the identical math + real-vs-estimate semantics. (fees7dOf is used only
+// transitively via feeYieldAprOf here; imported where needed.)
 const sortVal = (r: PoolResult, k: SortKey): number | null => {
     switch (k) {
         case 'vol24h': return r.vol24hUsd

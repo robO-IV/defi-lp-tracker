@@ -5,6 +5,14 @@ import { getPoolMeta, type PoolMeta } from '../services/blockchainService'
 import { getCurrentPrice, getCurrentPriceAge } from '../services/priceService'
 import { requiredSplit, humanPriceToTick, tickToHumanPrice } from '../services/clEntryMath'
 import { usePositionsStore } from '../stores/positionsStore'
+import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { fetchPoolMetrics, type PoolResult } from '../services/poolSearchService'
+import { feeYieldAprOf } from '../services/feeYield'
+import {
+    classifyPair, pairTypeInfo, type PairType,
+    divergenceLossFromPrices, totalPnl, pnlAttribution,
+    daysToRecover, fmtRecoverTime,
+} from '../services/rebalanceMath'
 import PlannerRangeBar from './PlannerRangeBar.vue'
 
 /**
@@ -17,6 +25,7 @@ import PlannerRangeBar from './PlannerRangeBar.vue'
  */
 
 const positions = usePositionsStore()
+const history = usePositionHistoryStore()
 const LS_KEY = 'lp:entryPlanner:v1'
 
 // ── pool selection ──
@@ -25,6 +34,10 @@ const poolAddress = ref('')
 const meta = ref<PoolMeta | null>(null)
 const loading = ref(false)
 const loadError = ref('')
+// the loaded pool's rich metrics (TVL + windowed volume + realized 7d fees),
+// for the PROJECTED fee-yield APR that feeds days-to-recover. Best-effort and
+// async — null until it resolves (or if the pool isn't found in metrics).
+const poolMetrics = ref<PoolResult | null>(null)
 
 // fee tier formatter — fee() is hundredths-of-a-bip (10000 = 1%, 3000 = 0.3%,
 // 500 = 0.05%, 100 = 0.01%). Adaptive decimals so small tiers never show 0.00%.
@@ -59,6 +72,7 @@ function pickKnownPool(e: Event) {
 async function loadPool() {
     loadError.value = ''
     meta.value = null
+    poolMetrics.value = null
     if (!poolAddress.value.trim()) { loadError.value = 'Enter a pool address.'; return }
     loading.value = true
     try {
@@ -69,10 +83,22 @@ async function loadPool() {
             upperPrice.value = (currentPrice.value * 1.1).toPrecision(6)
         }
         saveState()
+        // fire-and-forget: fetch the pool's realized yield for days-to-recover. Don't
+        // block the load or fail it — a missing projection just hides that column.
+        void fetchPoolMetricsForLoaded()
     } catch (e) {
         loadError.value = (e as Error).message
     } finally {
         loading.value = false
+    }
+}
+async function fetchPoolMetricsForLoaded() {
+    const m = meta.value
+    if (!m) return
+    try {
+        poolMetrics.value = await fetchPoolMetrics(chain.value, m.pool, m.symbol0)
+    } catch {
+        poolMetrics.value = null
     }
 }
 
@@ -532,6 +558,141 @@ function driftFor(p: typeof positions.positions[number]) {
     return { driftPct, outOfRange }
 }
 
+// ── PHASE 2: honest framing (pair type, IL, P&L, days-to-recover) ──
+// Pair type is auto-classified from the loaded pool's symbols, USER-OVERRIDABLE.
+// null override → use the auto classification.
+const pairTypeOverride = ref<PairType | null>(null)
+const autoPairType = computed<PairType | null>(() =>
+    meta.value ? classifyPair(meta.value.symbol0, meta.value.symbol1) : null,
+)
+const pairType = computed<PairType | null>(() => pairTypeOverride.value ?? autoPairType.value)
+const pairTypeLabel = computed(() => (pairType.value ? pairTypeInfo(pairType.value) : null))
+// reset the override when the pool changes (a new pair may classify differently)
+watch([poolAddress, chain], () => { pairTypeOverride.value = null })
+
+// PROJECTED fee-yield APR (fraction): the new pool's realized yield. Always the
+// objective number; its caveat (pool yield at full TVL, not your $/tick share)
+// is stated in the UI. null until metrics resolve.
+const projectedAprFrac = computed<number | null>(() => {
+    if (!poolMetrics.value) return null
+    const pct = feeYieldAprOf(poolMetrics.value)
+    return pct == null ? null : pct / 100
+})
+const projectedAprIsReal = computed(() => poolMetrics.value?.feesUsd7d != null)
+// finished label string (built here, not in the template, so strict Volar doesn't
+// have to narrow a ComputedRef across two mustaches)
+const projectedAprLabel = computed(() => {
+    const base = projectedAprIsReal.value ? 'realized pool yield' : 'est. yield'
+    const a = projectedAprFrac.value
+    return a != null ? `${base} ${(a * 100).toFixed(0)}% APR` : base
+})
+
+// Full phase-2 facts for ONE exited position. Reuses driftFor's entry-price
+// reconstruction (USD-per-token at entry → token1-per-token0 pair price), then:
+//   IL   = divergenceLoss(currentPairPrice / entryPairPrice)   [full-range floor]
+//   P&L  = currentValueUsd − principalUsd (all-in, incl. market direction)
+//   recover = loss ÷ (positionValue × apr/365), for BOTH apr sources × both losses
+function phase2For(p: typeof positions.positions[number]) {
+    const d0 = p.pool.token0.decimals, d1 = p.pool.token1.decimals
+    const curTick = meta.value?.currentTick ?? p.pool.currentTick
+    const currentPairPrice = tickToHumanPrice(curTick, d0, d1)
+    // entry pair price (token1 per token0) from per-token entry USD ÷ deposited
+    let entryPairPrice: number | null = null
+    if (p.entryValue0Usd != null && p.entryValue1Usd != null && p.depositedToken0 > 0 && p.depositedToken1 > 0) {
+        const price0Entry = p.entryValue0Usd / p.depositedToken0
+        const price1Entry = p.entryValue1Usd / p.depositedToken1
+        if (price1Entry > 0) entryPairPrice = price0Entry / price1Entry
+    }
+
+    // divergence loss (IL), signed fraction of entry capital (≤ 0)
+    const ilFrac = entryPairPrice != null ? divergenceLossFromPrices(entryPairPrice, currentPairPrice) : null
+
+    // total P&L vs entry capital (USD), all-in
+    const principal = p.principalUsd
+    const current = p.currentValueUsd
+    const pnl = principal != null && current != null ? totalPnl(principal, current) : null
+
+    // attribution: how much of the P&L is AMM (IL) vs market direction
+    const attribution = pnl ? pnlAttribution(pnl.pct, ilFrac) : { il: ilFrac, directional: null }
+
+    // positive loss magnitudes for the recover clocks (0 if it's a gain)
+    const posValue = current ?? 0
+    const ilLossUsd = ilFrac != null && ilFrac < 0 ? -ilFrac * (principal ?? posValue) : 0
+    const totalLossUsd = pnl && pnl.abs < 0 ? -pnl.abs : 0
+
+    // OBSERVED apr: this position's own run-rate (unlocked + ≥2 snapshots), fraction
+    const rr = history.runRateFor(p.chain, p.id, principal, 0) // 0 = since active
+    const observedAprFrac = rr ? rr.feeAprPct / 100 : null
+
+    const recover = (lossUsd: number, aprFrac: number | null) =>
+        aprFrac != null ? daysToRecover(lossUsd, posValue, aprFrac) : null
+
+    return {
+        entryPairPrice, currentPairPrice,
+        ilFrac, pnl, attribution,
+        ilLossUsd, totalLossUsd,
+        observedAprFrac,
+        // two clocks × two apr sources
+        projIlDays: recover(ilLossUsd, projectedAprFrac.value),
+        projTotalDays: recover(totalLossUsd, projectedAprFrac.value),
+        obsIlDays: recover(ilLossUsd, observedAprFrac),
+        obsTotalDays: recover(totalLossUsd, observedAprFrac),
+        hasObserved: observedAprFrac != null,
+    }
+}
+
+// precompute phase-2 facts ONCE per exited position (keyed by id), so the
+// template reads a single object per row instead of calling phase2For 8× — and
+// so Volar narrows cleanly on that object's nullable fields.
+type Phase2 = ReturnType<typeof phase2For>
+type ExitedPos = typeof positions.positions[number]
+// one row per exited position, each carrying its precomputed phase-2 facts, so
+// the template iterates {p, f} pairs — no index-access that strict Volar
+// (noUncheckedIndexedAccess) would re-widen to possibly-undefined.
+const exitedRows = computed<{ p: ExitedPos; f: Phase2 }[]>(() =>
+    samePairPositions.value
+        .filter((p) => exitIds.value.has(p.id))
+        .map((p) => ({ p, f: phase2For(p) })),
+)
+
+// aggregate loss + value across all exited positions. Days-to-recover must be
+// recomputed from SUMMED loss and SUMMED value (you can't add two positions'
+// day counts — it's loss ÷ earn-rate, not additive). Observed APR is the
+// value-weighted mean of the positions that HAVE an observed rate.
+const exitedAgg = computed(() => {
+    let il = 0, total = 0, value = 0
+    let obsWeighted = 0, obsValue = 0
+    for (const { p, f } of exitedRows.value) {
+        il += f.ilLossUsd
+        total += f.totalLossUsd
+        value += p.currentValueUsd ?? 0
+        if (f.observedAprFrac != null) {
+            const v = p.currentValueUsd ?? 0
+            obsWeighted += f.observedAprFrac * v
+            obsValue += v
+        }
+    }
+    const observedAprFrac = obsValue > 0 ? obsWeighted / obsValue : null
+    return { il, total, value, observedAprFrac }
+})
+const exitedLosses = computed(() => ({ il: exitedAgg.value.il, total: exitedAgg.value.total }))
+const anyObserved = computed(() => exitedAgg.value.observedAprFrac != null)
+
+// one of the four recover clocks, computed from the AGGREGATE (summed loss and
+// value), so multi-position exits recover correctly.
+function recoverAgg(kind: 'projIl' | 'projTotal' | 'obsIl' | 'obsTotal'): number | null {
+    const a = exitedAgg.value
+    const loss = kind === 'projIl' || kind === 'obsIl' ? a.il : a.total
+    const apr = kind === 'projIl' || kind === 'projTotal' ? projectedAprFrac.value : a.observedAprFrac
+    if (apr == null) return null
+    return daysToRecover(loss, a.value, apr)
+}
+
+// pair-type dropdown label for the auto option (plain text, no object)
+function pairTypeInfoLabel(t: PairType | null): string {
+    return t ? pairTypeInfo(t).label : 'Unknown'
+}
+
 // ── persistence (survive tab navigation) ──
 function saveState() {
     try {
@@ -816,31 +977,112 @@ onMounted(async () => {
                         one from its tokens.
                     </p>
 
-                    <!-- rebalance: exiting positions fund the new one; drift facts per exit -->
+                    <!-- rebalance: exiting positions fund the new one; drift + phase-2 facts -->
                     <div v-if="anyExiting" class="pl-rebal">
                         <div class="pl-rebal-head">
                             <span class="pl-label">Rebalance — exiting {{ exitIds.size }}</span>
                             <span class="subtle">{{ fmtUsd(exitedUsd) }} in tokens → the new position</span>
                         </div>
+
+                        <!-- pair type (auto, overridable) + its consequence framing -->
+                        <div v-if="pairTypeLabel" class="pl-pairtype">
+                            <span class="pl-label">Pair type</span>
+                            <select v-model="pairTypeOverride" class="pl-field pl-pt-sel">
+                                <option :value="null">{{ pairTypeInfoLabel(autoPairType) }} (auto)</option>
+                                <option value="cashflow">Cashflow (stable/volatile)</option>
+                                <option value="correlation">Correlation (volatile/volatile)</option>
+                                <option value="safe-yield">Safe yield (stable/stable)</option>
+                            </select>
+                            <span class="subtle pl-pt-note">{{ pairTypeLabel.note }}</span>
+                        </div>
+
                         <ul class="pl-rebal-list">
-                            <li v-for="p in samePairPositions" :key="p.id" v-show="exitIds.has(p.id)">
-                                <strong>#{{ p.id }}</strong>
-                                <span class="subtle"> {{ fmtUsd((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ?? 0))
-                                    }}</span>
-                                <template v-if="driftFor(p).driftPct != null">
-                                    · drift {{ driftFor(p).driftPct! >= 0 ? '+' : '' }}{{
-                                    driftFor(p).driftPct!.toFixed(1) }}% from entry
-                                </template>
-                                <template v-if="driftFor(p).outOfRange">
-                                    · {{ driftFor(p).outOfRange!.pct.toFixed(1) }}% {{ driftFor(p).outOfRange!.side }}
-                                    range
-                                </template>
-                                <template v-else> · in range</template>
+                            <li v-for="{ p, f } in exitedRows" :key="p.id" class="pl-rebal-item">
+                                <div class="pl-rebal-row1">
+                                    <strong>#{{ p.id }}</strong>
+                                    <span class="subtle"> {{ fmtUsd((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ??
+                                        0)) }}</span>
+                                    <template v-if="driftFor(p).driftPct != null">
+                                        · drift {{ driftFor(p).driftPct! >= 0 ? '+' : '' }}{{
+                                        driftFor(p).driftPct!.toFixed(1) }}% from entry
+                                    </template>
+                                    <template v-if="driftFor(p).outOfRange">
+                                        · {{ driftFor(p).outOfRange!.pct.toFixed(1) }}% {{ driftFor(p).outOfRange!.side
+                                        }} range
+                                    </template>
+                                    <template v-else> · in range</template>
+                                </div>
+                                <!-- phase 2: IL + total P&L side by side, with attribution -->
+                                <div class="pl-rebal-loss">
+                                    <span v-if="f.ilFrac != null" class="pl-loss-chip" :class="{ neg: f.ilFrac < 0 }">
+                                        IL {{ (f.ilFrac * 100).toFixed(2) }}%
+                                        <span v-if="f.ilLossUsd > 0" class="subtle">(−{{ fmtUsd(f.ilLossUsd) }})</span>
+                                    </span>
+                                    <span v-if="f.pnl && f.pnl.pct != null" class="pl-loss-chip"
+                                        :class="{ neg: f.pnl.abs < 0, pos: f.pnl.abs >= 0 }">
+                                        P&amp;L {{ f.pnl.abs >= 0 ? '+' : '' }}{{ (f.pnl.pct * 100).toFixed(1) }}%
+                                        <span class="subtle">({{ f.pnl.abs >= 0 ? '+' : '−' }}{{ fmtUsd(abs(f.pnl.abs))
+                                            }})</span>
+                                    </span>
+                                    <span v-if="f.attribution.directional != null" class="subtle pl-attr">
+                                        market {{ f.attribution.directional >= 0 ? '+' : '' }}{{
+                                            (f.attribution.directional *
+                                        100).toFixed(1) }}%
+                                        · AMM {{ f.ilFrac != null ? (f.ilFrac * 100).toFixed(2) + '%' : '—' }}
+                                    </span>
+                                </div>
                             </li>
                         </ul>
+
+                        <!-- days-to-recover: two clocks (IL / total) × two APR sources -->
+                        <div v-if="(exitedLosses.il > 0 || exitedLosses.total > 0)" class="pl-recover">
+                            <div class="pl-recover-head">
+                                <span class="pl-label">Days to recover</span>
+                                <span class="subtle">earn the loss back from the new position's fees</span>
+                            </div>
+                            <table class="pl-recover-tbl">
+                                <thead>
+                                    <tr>
+                                        <th></th>
+                                        <th>IL only<span class="subtle"> (fee-recoverable)</span></th>
+                                        <th>Total P&amp;L<span class="subtle"> (market-dependent)</span></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td class="pl-rc-label">
+                                            Projected
+                                            <span class="subtle">{{ projectedAprLabel }}</span>
+                                        </td>
+                                        <td>{{ fmtRecoverTime(recoverAgg('projIl')) }}</td>
+                                        <td>{{ fmtRecoverTime(recoverAgg('projTotal')) }}</td>
+                                    </tr>
+                                    <tr v-if="anyObserved">
+                                        <td class="pl-rc-label">
+                                            Observed
+                                            <span class="subtle">your run-rate</span>
+                                        </td>
+                                        <td>{{ fmtRecoverTime(recoverAgg('obsIl')) }}</td>
+                                        <td>{{ fmtRecoverTime(recoverAgg('obsTotal')) }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                            <p class="subtle pl-recover-note">
+                                <template v-if="projectedAprFrac == null">Projected yield unavailable for this pool
+                                    yet.</template>
+                                <template v-else>Projected uses the pool's {{ projectedAprIsReal ? 'realized' :
+                                    'estimated' }} yield at full TVL — your actual $/tick share depends on competing
+                                    liquidity.</template>
+                                <template v-if="anyObserved"> Observed is your own earning rate on the exited
+                                    position(s).</template>
+                                Total-P&amp;L recovery assumes fees offset a market move, which they may not.
+                            </p>
+                        </div>
+
                         <p class="subtle pl-rebal-note">
                             Exited tokens are added to your holdings above and traded into the new range's ratio
-                            (cash-first). Drift = how far the pair price moved from where you opened.
+                            (cash-first). Drift = how far the pair price moved from where you opened;
+                            IL = divergence vs holding; P&amp;L = all-in vs your entry capital.
                         </p>
                     </div>
                 </div>
@@ -1238,7 +1480,7 @@ onMounted(async () => {
 }
 
 .pl-rebal-list {
-    margin: 2px 0 4px;
+    margin: 2px 0 6px;
     padding-left: 16px;
     font-size: 12px;
     line-height: 1.6;
@@ -1248,9 +1490,126 @@ onMounted(async () => {
     color: var(--gold);
 }
 
+.pl-rebal-item {
+    margin-bottom: 6px;
+}
+
+.pl-rebal-row1 {
+    line-height: 1.5;
+}
+
 .pl-rebal-note {
     font-size: 10.5px;
-    margin: 0;
+    margin: 6px 0 0;
+    line-height: 1.5;
+}
+
+/* pair type selector + consequence note */
+.pl-pairtype {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 2px 0 8px;
+}
+
+.pl-pt-sel {
+    max-width: 230px;
+    font-size: 11.5px;
+}
+
+.pl-pt-note {
+    font-size: 10.5px;
+    line-height: 1.4;
+    flex: 1;
+    min-width: 180px;
+}
+
+/* per-position loss chips */
+.pl-rebal-loss {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 2px 0 2px 2px;
+    font-size: 11.5px;
+}
+
+.pl-loss-chip {
+    padding: 1px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+}
+
+.pl-loss-chip.neg {
+    color: var(--amber);
+    border-color: color-mix(in srgb, var(--amber) 35%, var(--line));
+}
+
+.pl-loss-chip.pos {
+    color: var(--green);
+    border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+}
+
+.pl-attr {
+    font-size: 10px;
+}
+
+/* days-to-recover table */
+.pl-recover {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+}
+
+.pl-recover-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+}
+
+.pl-recover-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.pl-recover-tbl th,
+.pl-recover-tbl td {
+    text-align: right;
+    padding: 3px 6px;
+}
+
+.pl-recover-tbl th:first-child,
+.pl-recover-tbl td:first-child {
+    text-align: left;
+}
+
+.pl-recover-tbl thead th {
+    font-weight: 600;
+    font-size: 11px;
+    border-bottom: 1px solid var(--line);
+}
+
+.pl-recover-tbl thead th .subtle {
+    font-weight: 400;
+    display: block;
+    font-size: 9.5px;
+}
+
+.pl-rc-label .subtle {
+    display: block;
+    font-size: 9.5px;
+}
+
+.pl-recover-note {
+    font-size: 10px;
+    margin: 6px 0 0;
     line-height: 1.5;
 }
 </style>

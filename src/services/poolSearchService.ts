@@ -429,3 +429,44 @@ export function fmtFeeTier(ft: number): string {
     const d = pct >= 1 ? 2 : pct >= 0.1 ? 2 : pct >= 0.01 ? 3 : 4
     return pct.toFixed(d).replace(/\.?0+$/, '') + '%'
 }
+
+/**
+ * Fetch ONE pool's rich metrics (TVL + windowed volume + realized 7d fees) by
+ * address, for the Planner's days-to-recover projection. The Planner knows a
+ * pool address but not its dex, so we scan the chain's dexes and return the
+ * first PoolResult whose address matches (case-insensitive). Reuses searchPools,
+ * so Pharaoh comes back with realized feesUsd7d (kingdom indexer) and Uniswap
+ * with windowed volume — exactly what feeYieldAprOf needs.
+ *
+ * The browse fetch drops zero-recent-volume pools, which could hide a quiet pool
+ * the user actually holds; so if the address isn't in the browse set, we do a
+ * targeted token-query by one of the position's token symbols (search keeps
+ * every match) and look again. Best-effort: returns null if nothing matches.
+ */
+export async function fetchPoolMetrics(
+    chain: ChainKey,
+    address: string,
+    tokenSymbolHint?: string,
+): Promise<PoolResult | null> {
+    const want = address.toLowerCase()
+    const dexes = dexesOnChain(chain)
+
+    // pass 1: the normal browse set per dex (cached, cheap)
+    const browse = await Promise.allSettled(dexes.map((dex) => searchPools(dex, chain, '', 50)))
+    for (const s of browse) {
+        if (s.status !== 'fulfilled') continue
+        const hit = s.value.find((r) => r.address.toLowerCase() === want)
+        if (hit) return hit
+    }
+
+    // pass 2: targeted token search (keeps every match, incl. quiet pools)
+    if (tokenSymbolHint) {
+        const q = await Promise.allSettled(dexes.map((dex) => searchPools(dex, chain, tokenSymbolHint, 100)))
+        for (const s of q) {
+            if (s.status !== 'fulfilled') continue
+            const hit = s.value.find((r) => r.address.toLowerCase() === want)
+            if (hit) return hit
+        }
+    }
+    return null
+}
