@@ -95,6 +95,18 @@ const inRangeDensityUsd = computed(() => {
     return sum
 })
 
+// a position card asked to open its full value history (sparkline click). The
+// full-history chart is a later step; for now this ensures the card is opened in
+// the ladder so its expanded detail (incl. the sparkline) is visible. No-op if
+// already open. (Wiring to a dedicated history view comes with that build.)
+function onExpandHistory(id: string) {
+    if (!expanded.value.has(id)) {
+        const next = new Set(expanded.value)
+        next.add(id)
+        expanded.value = next
+    }
+}
+
 // which per-NFT rows are expanded (by position id)
 const expanded = ref<Set<string>>(new Set())
 function toggle(id: string) {
@@ -176,7 +188,7 @@ const avgDays = computed(() => {
             <div>
                 <span class="label">P&amp;L</span>
                 <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
-                }}</span>
+                    }}</span>
                 <span class="sub">capital only</span>
             </div>
             <div>
@@ -210,7 +222,7 @@ const avgDays = computed(() => {
                 {{ fmtPct(realizedPct) }}
                 <span class="sub">
                     {{ fmtUsd(s.unclaimedPlusRewardsUsd) }}<template v-if="avgDays != null"> over ~{{ fmtDays(avgDays)
-                    }}</template>
+                        }}</template>
                 </span>
             </div>
             <div>
@@ -264,8 +276,13 @@ const avgDays = computed(() => {
             </span>
         </div>
 
-        <!-- interactive range ladder — click a row to open its detail below -->
-        <PairRangeBar :positions="allPositions" :open-ids="expanded" @toggle="toggle" />
+        <!-- Single-position pair: no ladder needed — render the one card directly,
+             COLLAPSED (scannable). Multi-position pairs keep the ladder → click a
+             token id to open that card expanded below. -->
+        <div v-if="s.positionCount === 1 && allPositions.length === 1" class="single-card">
+            <LPPositionCard :position="allPositions[0]" :default-expanded="false" @expand-history="onExpandHistory" />
+        </div>
+        <PairRangeBar v-else :positions="allPositions" :open-ids="expanded" @toggle="toggle" />
 
         <!-- variant comparison row (only when >1 variant to compare) -->
         <div v-if="hasComparison" class="variants">
@@ -295,7 +312,8 @@ const avgDays = computed(() => {
         <!-- open position detail cards — stacked BELOW the whole ladder, so the
          range SVG is never interrupted and several can be compared at once -->
         <div v-if="openPositions.length" class="open-cards">
-            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" />
+            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true"
+                @expand-history="onExpandHistory" />
         </div>
     </div>
 </template>
@@ -584,12 +602,17 @@ const avgDays = computed(() => {
 }
 
 /* per-NFT rows */
-/* stacked open position cards, below the ladder */
+/* open position cards, below the ladder — responsive two-up so two tiers of a
+   pair compare side-by-side on a wide screen, collapsing to one when narrow. */
 .open-cards {
     margin-top: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 12px;
+}
+
+.single-card {
+    margin-top: 4px;
 }
 
 /* gold frame on open cards, matching the ladder's open-row highlight */

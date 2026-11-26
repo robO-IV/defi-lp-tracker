@@ -5,7 +5,50 @@ import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import Sparkline from './Sparkline.vue'
 const history = usePositionHistoryStore()
+
+const emit = defineEmits<{ (e: 'expand-history', id: string): void }>()
+
+// ── in-context history sparkline (GATED like heat) ──
+// Shows only once the position is UNLOCKED (≥2 in-range days in 7d) — the same
+// gate heat uses to "prove it can earn." Before that: a quiet one-line note, no
+// misleading flat line. The band is clickable to open the fuller history chart.
+const heat = computed(() => history.heatState(p.value.chain, p.value.id))
+const sparkSnaps = computed(() => {
+  const rec = history.recordFor(p.value.chain, p.value.id)
+  return rec ? [...(rec.snapshots ?? [])].sort((a, b) => a.ts - b.ts) : []
+})
+const sparkShown = computed(() => heat.value.unlocked && sparkSnaps.value.length >= 2)
+const sparkValues = computed(() => sparkSnaps.value.map((s) => s.valueUsd))
+const sparkInRange = computed(() => sparkSnaps.value.map((s) => s.inRange))
+// one reported fact beside the line: in-range days + value change over the log
+const sparkFact = computed(() => {
+  const s = sparkSnaps.value
+  if (s.length < 2) return ''
+  const days = s.length
+  const inRangeDays = s.filter((x) => x.inRange).length
+  const first = s[0].valueUsd, last = s[s.length - 1].valueUsd
+  const chg = first > 0 ? ((last - first) / first) * 100 : null
+  const chgStr = chg == null ? '' : ` · ${chg >= 0 ? '+' : ''}${chg.toFixed(1)}% value ${days}d`
+  return `In range ${inRangeDays}/${days} days${chgStr}`
+})
+
+// ── truncated pool address + copy (format matches PoolDiscovery) ──
+const addrShort = computed(() => {
+  const a = p.value.pool.address
+  return a ? `${a.slice(0, 6)}…${a.slice(-4)}` : ''
+})
+const copied = ref(false)
+async function copyAddress() {
+  try {
+    await navigator.clipboard.writeText(p.value.pool.address)
+    copied.value = true
+    setTimeout(() => { copied.value = false }, 1200)
+  } catch {
+    /* clipboard unavailable (insecure context / denied) — no-op */
+  }
+}
 
 // $/tick capital density (concentration as a number)
 const densityPerTick = computed(() => {
@@ -22,6 +65,22 @@ const feeAprPct = computed(() => {
   return (lifetimeFees / p.value.principalUsd) * (365 / days) * 100
 })
 
+// annualized emissions APR (unclaimed rewards ÷ principal ÷ age) — the position
+// analogue of the pair card's emissionsAprPct. Distinct from emissionsYieldPct,
+// which is a LIFETIME yield %, not annualized.
+const emissionsAprPct = computed(() => {
+  if (p.value.principalUsd == null || p.value.principalUsd <= 0) return null
+  const days = Math.max(1 / 24, (Date.now() / 1000 - p.value.createdAtTimestamp) / 86400)
+  return (rewardsUsd.value / p.value.principalUsd) * (365 / days) * 100
+})
+
+// Mirror the pair card: show Fee APR only when the position actually earns fees;
+// an emissions-only correlated pair's "Fee APR 0.0%" is noise. When fees are ~0,
+// the emissions APR leads instead. (FEE_EPS matches PairStrategyCard's $0.005.)
+const FEE_EPS = 0.005
+const hasFeeEarnings = computed(() => ((p.value.fees.totalUsd ?? 0) + totalClaimedUsd.value) > FEE_EPS)
+const showFeeApr = computed(() => hasFeeEarnings.value || (feeAprPct.value ?? 0) > 0.05)
+
 // projected revenue run-rates (null if not unlocked)
 const projSince = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 0))
 const proj7 = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 7))
@@ -29,8 +88,19 @@ const proj14 = computed(() => history.runRateFor(p.value.chain, p.value.id, p.va
 const fmtUsd0 = (n: number | null) =>
   n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 
-const props = defineProps<{ position: LPPosition }>()
+const props = withDefaults(defineProps<{
+  position: LPPosition
+  // ladder-opened cards (multi-position pairs) start EXPANDED — the user chose
+  // this position from the PairRangeBar. Single-position pairs render the card
+  // directly and start COLLAPSED (scannable). Caret toggles either way.
+  defaultExpanded?: boolean
+}>(), { defaultExpanded: false })
 const p = computed(() => props.position)
+
+// collapse state: headline + range + status are the scan row; the body (earn-row
+// + detail groups) hides behind the caret. Self-contained so it works wherever
+// the card is mounted.
+const expandedCard = ref(props.defaultExpanded)
 
 const pairLabel = computed(() => `${p.value.pool.token0.symbol} / ${p.value.pool.token1.symbol}`)
 const dexLabel = computed(() => (p.value.dex === 'pharaoh-cl' ? 'Pharaoh CL' : 'Uniswap V3'))
@@ -101,6 +171,10 @@ const emissionsYieldPct = computed(() => {
 })
 const hasRewards = computed(() => p.value.rewards.length > 0)
 
+// Total UNCOLLECTED (harvestable now) = unclaimed fees + unclaimed rewards. The
+// headline "what can I collect" figure; broken out separately in the expanded view.
+const uncollectedUsd = computed(() => (p.value.fees.totalUsd ?? 0) + rewardsUsd.value)
+
 // Total return: (unclaimed fees + manually-logged claimed fees + capital appreciation) ÷ principal.
 const totalReturnPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
@@ -134,6 +208,12 @@ const entrySplit = computed(() => {
   return { v0, v1, pct0: (v0 / total) * 100, pct1: (v1 / total) * 100 }
 })
 
+// fee-yield (roiPct) sub-label, built here so strict Volar doesn't have to narrow
+// a nullable ref across one interpolation (empty when there's nothing to show).
+const roiLabel = computed(() =>
+  p.value.roiPct == null || p.value.roiPct === 0 ? '' : `${p.value.roiPct.toFixed(2)}% of principal`,
+)
+
 // current composition split (% of current value per token)
 const currentSplit = computed(() => {
   const v0 = p.value.currentValue0Usd
@@ -148,186 +228,210 @@ const currentSplit = computed(() => {
 
 <template>
   <article class="panel card">
-    <header>
-      <div class="pair">
-        <strong>{{ pairLabel }}</strong>
-        <span class="tag" :class="p.dex">{{ dexLabel }}</span>
-        <span class="tag fee num">{{ feeLabel }}</span>
-        <span class="subtle num">#{{ p.id }}</span>
-      </div>
-      <span class="status" :class="statusMeta.cls">
-        <i aria-hidden="true" />{{ statusMeta.label }}
-      </span>
-    </header>
-
-    <!-- Price range bar: ticks at the edges, live price marker between them -->
-    <div class="range" v-if="p.status !== 'closed'">
-      <span class="num edge">{{ fmtPrice(priceLower) }}</span>
-      <div class="bar" role="img" :aria-label="`Current price ${fmtPrice(priceNow)} within range`">
-        <i class="marker" :class="statusMeta.cls" :style="{ left: rangePct * 100 + '%' }" />
-      </div>
-      <span class="num edge right">{{ fmtPrice(priceUpper) }}</span>
-    </div>
-    <p v-else class="subtle closed-range num">Range: {{ fmtPrice(priceLower) }} – {{ fmtPrice(priceUpper) }} (ticks {{
-      p.tickLower }} → {{ p.tickUpper }})</p>
-
-    <dl class="metrics num">
-      <div>
-        <dt>Principal at entry</dt>
-        <dd>{{ fmtUsd(p.principalUsd) }}</dd>
-        <dd class="subtle">{{ entryDate }}</dd>
-        <dd v-if="entrySplit" class="subtle">
-          {{ fmtUsd(entrySplit.v0) }} {{ p.pool.token0.symbol }} ({{ entrySplit.pct0.toFixed(0) }}%) ·
-          {{ fmtUsd(entrySplit.v1) }} {{ p.pool.token1.symbol }} ({{ entrySplit.pct1.toFixed(0) }}%)
-        </dd>
-      </div>
-      <div>
-        <dt>Current value</dt>
-        <dd>{{ fmtUsd(p.currentValueUsd) }}</dd>
-        <dd v-if="currentSplit" class="subtle">
-          {{ fmtUsd(currentSplit.v0) }} {{ p.pool.token0.symbol }} ({{ currentSplit.pct0.toFixed(0) }}%) ·
-          {{ fmtUsd(currentSplit.v1) }} {{ p.pool.token1.symbol }} ({{ currentSplit.pct1.toFixed(0) }}%)
-        </dd>
-      </div>
-      <div v-if="hasFees">
-        <dt>Unclaimed fees</dt>
-        <dd>{{ fmtUsd(p.fees.totalUsd) }}</dd>
-        <dd class="subtle">
-          {{ p.fees.uncollectedToken0.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{ p.pool.token0.symbol
-          }} ·
-          {{ p.fees.uncollectedToken1.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{ p.pool.token1.symbol
-          }}
-        </dd>
-      </div>
-      <div v-if="hasRewards">
-        <dt>Rewards (unclaimed)</dt>
-        <dd>{{ fmtUsd(rewardsUsd) }}</dd>
-        <dd class="subtle">
-          {{p.rewards.map((r) => `${r.amount.toLocaleString('en-US', {
-            maximumFractionDigits: r.amount >= 100 ? 2 : 4
-          })} ${r.symbol}`).join(' · ')}}
-        </dd>
-      </div>
-      <div v-if="feeAprPct != null">
-        <dt>Fee APR</dt>
-        <dd :class="{ pos: feeAprPct > 0 }">{{ feeAprPct.toFixed(1) }}%</dd>
-        <dd class="subtle">annualized, lifetime</dd>
-      </div>
-      <div>
-        <dt>Claimed (manual)</dt>
-        <dd>
-          <button class="claimed-toggle" @click="ledgerOpen = !ledgerOpen">
-            {{ fmtUsd(totalClaimedUsd) }} <span class="caret">{{ ledgerOpen ? '▾' : '▸' }}</span>
+    <!-- TOP ZONE: scan row. Left = identity + headline (value · return · uncollected).
+         Right = status + caret + range bar. Stacks on narrow screens. Always shown;
+         the detail body below collapses behind the caret. -->
+    <div class="top">
+      <div class="top-left">
+        <div class="pair">
+          <strong>{{ pairLabel }}</strong>
+          <button v-if="addrShort" class="addr num" :class="{ copied }" @click="copyAddress"
+            :aria-label="`Copy pool address ${p.pool.address}`" :title="copied ? 'Copied!' : p.pool.address">
+            {{ copied ? 'copied ✓' : addrShort }}
           </button>
-        </dd>
-        <dd v-if="claimEntries.length" class="subtle">{{ claimEntries.length }} {{ claimEntries.length === 1 ? 'entry' :
-          'entries' }}</dd>
+          <span class="tag" :class="p.dex">{{ dexLabel }}</span>
+          <span class="tag fee num">{{ feeLabel }}</span>
+          <span class="subtle num">#{{ p.id }}</span>
+        </div>
+        <div class="headline num">
+          <div class="hl-main">
+            <div class="hl-cap">Current value</div>
+            <div class="hl-val">{{ fmtUsd(p.currentValueUsd) }}</div>
+          </div>
+          <div class="hl-ret">
+            <span class="hl-cap">Total return</span>
+            <span class="hl-pct" :class="{ pos: (totalReturnPct ?? 0) > 0, neg: (totalReturnPct ?? 0) < 0 }">
+              {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
+            </span>
+          </div>
+          <div v-if="uncollectedUsd > 0" class="hl-collect">
+            <span class="hl-cap">Uncollected</span>
+            <span class="hl-amt">{{ fmtUsd(uncollectedUsd) }}</span>
+          </div>
+        </div>
       </div>
 
-      <div v-if="ledgerOpen" class="claims-ledger">
-        <p class="subtle claim-note">Manual ledger — not fetched. Negatives allowed for adjustments.
-        </p>
-        <ul v-if="claimEntries.length" class="claim-list num">
-          <li v-for="(entry, i) in claimEntries" :key="entry.ts">
-            <span class="subtle">{{ fmtClaimDate(entry.ts) }}</span>
-            <span>{{ fmtUsd(entry.usd) }}</span>
-            <button class="claim-del" @click="deleteClaim(i)" title="Delete this entry">×</button>
-          </li>
-        </ul>
-        <div class="claim-add">
-          <input v-model="newClaimInput" type="number" step="any" inputmode="decimal" placeholder="$ claimed"
-            class="num" @keydown.enter="addClaim" />
-          <button class="claim-save" @click="addClaim">Save</button>
+      <div class="top-right">
+        <div class="statusline">
+          <span class="status" :class="statusMeta.cls"><i aria-hidden="true" />{{ statusMeta.label }}</span>
+          <button class="caret" @click="expandedCard = !expandedCard" :aria-expanded="expandedCard"
+            :aria-label="expandedCard ? 'Hide details' : 'Show details'">
+            {{ expandedCard ? '▾ details' : '▸ details' }}
+          </button>
         </div>
-
-      </div>
-      <div v-if="hasFees">
-        <dt>Fee yield</dt>
-        <dd :class="{ pos: (p.roiPct ?? 0) > 0 }">{{ p.roiPct == null ? '—' : p.roiPct.toFixed(2) + '%' }}</dd>
-        <dd class="subtle">unclaimed fees ÷ principal</dd>
-      </div>
-      <div v-if="emissionsYieldPct != null && emissionsYieldPct > 0">
-        <dt>Emissions yield</dt>
-        <dd :class="{ pos: emissionsYieldPct > 0 }">{{ emissionsYieldPct.toFixed(2) + '%' }}</dd>
-        <dd class="subtle">unclaimed rewards ÷ principal</dd>
-      </div>
-      <div>
-        <dt>Position P&amp;L</dt>
-        <dd
-          :class="{ pos: positionPnlUsd != null && positionPnlUsd > 0, neg: positionPnlUsd != null && positionPnlUsd < 0 }">
-          {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
-        </dd>
-        <dd class="subtle">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
-          positionPnlPct.toFixed(2)
-          + '%' }} vs. entry</dd>
-      </div>
-      <div>
-        <dt>Total return</dt>
-        <dd
-          :class="{ pos: totalReturnPct != null && totalReturnPct > 0, neg: totalReturnPct != null && totalReturnPct < 0 }">
-          {{ totalReturnPct == null ? '—' : (totalReturnPct >= 0 ? '+' : '') + totalReturnPct.toFixed(2) + '%' }}
-        </dd>
-        <dd class="subtle">fees + price movement</dd>
-      </div>
-      <div>
-        <dt>Concentration</dt>
-        <dd>{{ densityPerTick == null ? '—' : fmtUsd(densityPerTick) + ' / tick' }}</dd>
-        <dd class="subtle">value per tick of range</dd>
-      </div>
-    </dl>
-    <div v-if="projSince || proj7 || proj14" class="proj-card num">
-      <span class="pc-label">Projected revenue <i>at current rate</i></span>
-      <div class="pc-rows">
-        <div v-if="projSince"><b>Since active</b> {{ fmtUsd0(projSince.annualUsd) }}/yr · {{
-          fmtUsd0(projSince.monthlyUsd) }}/mo</div>
-        <div v-if="proj7"><b>7-day rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo</div>
-        <div v-if="proj14"><b>14-day rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+        <!-- compact range bar in the scan row -->
+        <div class="range" v-if="p.status !== 'closed'">
+          <span class="num edge">{{ fmtPrice(priceLower) }}</span>
+          <div class="bar" role="img" :aria-label="`Current price ${fmtPrice(priceNow)} within range`">
+            <i class="marker" :class="statusMeta.cls" :style="{ left: rangePct * 100 + '%' }" />
+          </div>
+          <span class="num edge right">{{ fmtPrice(priceUpper) }}</span>
         </div>
+        <p v-else class="subtle closed-range num">Closed · ticks {{ p.tickLower }} → {{ p.tickUpper }}</p>
       </div>
     </div>
+
+    <!-- DETAIL BODY (behind the caret) -->
+    <div v-if="expandedCard" class="card-body">
+      <!-- EARN ROW: reported history (left) ↔ forward run-rate (right), two columns.
+         Both gated on unlock (sparkline + projection light up together). Until
+         then, a hint announces the feature. -->
+      <div v-if="sparkShown" class="earn-row num">
+        <!-- history (sparkline, click to expand) -->
+        <button class="spark" @click="emit('expand-history', p.id)" :aria-label="`Open value history for #${p.id}`">
+          <Sparkline :values="sparkValues" :in-range="sparkInRange" :width="104" :height="26"
+            :aria-label="`Value history, ${sparkFact}`" />
+          <span class="sk-fact">{{ sparkFact }}</span>
+          <span class="sk-more">expand ▸</span>
+        </button>
+        <!-- forward run-rate (projection) -->
+        <div v-if="projSince || proj7 || proj14" class="proj">
+          <span class="proj-label">Projected <i>at current rate</i></span>
+          <div class="proj-rows">
+            <div v-if="projSince"><b>Since active</b> {{ fmtUsd0(projSince.annualUsd) }}/yr · {{
+              fmtUsd0(projSince.monthlyUsd) }}/mo</div>
+            <div v-if="proj7"><b>7-day</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo</div>
+            <div v-if="proj14"><b>14-day</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+            </div>
+          </div>
+        </div>
+      </div>
+      <p v-else class="spark-locked subtle">History &amp; projected rate appear once in range ≥2 days</p>
+
+      <!-- GROUP 1 — Value & collectable ("what can I collect now") -->
+      <div class="group">
+        <div class="group-label">Value &amp; collectable</div>
+        <dl class="grid3 num">
+          <div class="cell">
+            <dt>Principal</dt>
+            <dd>{{ fmtUsd(p.principalUsd) }}</dd>
+            <dd class="sub">{{ entryDate }}</dd>
+            <dd v-if="entrySplit" class="sub">
+              {{ fmtUsd(entrySplit.v0) }} {{ p.pool.token0.symbol }} ({{ entrySplit.pct0.toFixed(0) }}%) ·
+              {{ fmtUsd(entrySplit.v1) }} {{ p.pool.token1.symbol }} ({{ entrySplit.pct1.toFixed(0) }}%)
+            </dd>
+          </div>
+          <div class="cell">
+            <dt>Position P&amp;L</dt>
+            <dd :class="{ pos: (positionPnlUsd ?? 0) > 0, neg: (positionPnlUsd ?? 0) < 0 }">
+              {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
+            </dd>
+            <dd class="sub">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
+              positionPnlPct.toFixed(2) + '%' }} vs. entry</dd>
+          </div>
+          <div class="cell">
+            <dt>Unclaimed fees</dt>
+            <dd :class="{ collect: hasFees }">{{ fmtUsd(p.fees.totalUsd) }}</dd>
+            <dd v-if="hasFees" class="sub">
+              {{ p.fees.uncollectedToken0.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{
+                p.pool.token0.symbol }} ·
+              {{ p.fees.uncollectedToken1.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{
+                p.pool.token1.symbol }}
+            </dd>
+            <dd v-if="roiLabel" class="sub">{{ roiLabel }}</dd>
+          </div>
+        </dl>
+      </div>
+
+      <!-- GROUP 2 — Yield & concentration -->
+      <div class="group">
+        <div class="group-label">Yield &amp; concentration</div>
+        <dl class="grid3 num">
+          <div v-if="feeAprPct != null && showFeeApr" class="cell">
+            <dt>Fee APR</dt>
+            <dd :class="{ pos: feeAprPct > 0 }">{{ feeAprPct.toFixed(1) }}%</dd>
+            <dd class="sub">annualized, lifetime</dd>
+          </div>
+          <div v-if="emissionsAprPct != null && emissionsAprPct > 0" class="cell">
+            <dt>Emissions APR</dt>
+            <dd class="pos">{{ emissionsAprPct.toFixed(1) }}%</dd>
+            <dd class="sub">annualized<template v-if="!showFeeApr"> · this position's yield</template></dd>
+          </div>
+          <div v-if="hasRewards" class="cell">
+            <dt>Rewards (unclaimed)</dt>
+            <dd class="collect">{{ fmtUsd(rewardsUsd) }}</dd>
+            <dd class="sub">
+              {{p.rewards.map((r) => `${r.amount.toLocaleString('en-US', {
+                maximumFractionDigits: r.amount >= 100 ? 2 :
+                  4
+              })}
+              ${r.symbol}`).join(' · ')}}
+            </dd>
+          </div>
+          <div class="cell">
+            <dt>Concentration</dt>
+            <dd>{{ densityPerTick == null ? '—' : fmtUsd(densityPerTick) + ' / tick' }}</dd>
+            <dd class="sub">value per tick of range</dd>
+          </div>
+          <div class="cell">
+            <dt>Claimed (manual)</dt>
+            <dd>
+              <button class="claimed-toggle" @click="ledgerOpen = !ledgerOpen">
+                {{ fmtUsd(totalClaimedUsd) }} <span class="ledger-caret">{{ ledgerOpen ? '▾' : '▸' }}</span>
+              </button>
+            </dd>
+            <dd v-if="claimEntries.length" class="sub">{{ claimEntries.length }} {{ claimEntries.length === 1 ? 'entry'
+              :
+              'entries' }}</dd>
+          </div>
+        </dl>
+        <div v-if="ledgerOpen" class="claims-ledger">
+          <p class="subtle claim-note">Manual ledger — not fetched. Negatives allowed for adjustments.</p>
+          <ul v-if="claimEntries.length" class="claim-list num">
+            <li v-for="(entry, i) in claimEntries" :key="entry.ts">
+              <span class="subtle">{{ fmtClaimDate(entry.ts) }}</span>
+              <span>{{ fmtUsd(entry.usd) }}</span>
+              <button class="claim-del" @click="deleteClaim(i)" title="Delete this entry">×</button>
+            </li>
+          </ul>
+          <div class="claim-add">
+            <input v-model="newClaimInput" type="number" step="any" inputmode="decimal" placeholder="$ claimed"
+              class="num" @keydown.enter="addClaim" />
+            <button class="claim-save" @click="addClaim">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- GROUP 3 — Composition (the range bar itself lives in the scan row above) -->
+      <div v-if="currentSplit || (emissionsYieldPct != null && emissionsYieldPct > 0)" class="group">
+        <div class="group-label">Composition</div>
+        <dl class="grid2 num">
+          <div v-if="currentSplit" class="cell">
+            <dt>Current composition</dt>
+            <dd class="sub">
+              {{ fmtUsd(currentSplit.v0) }} {{ p.pool.token0.symbol }} ({{ currentSplit.pct0.toFixed(0) }}%) ·
+              {{ fmtUsd(currentSplit.v1) }} {{ p.pool.token1.symbol }} ({{ currentSplit.pct1.toFixed(0) }}%)
+            </dd>
+          </div>
+          <div v-if="emissionsYieldPct != null && emissionsYieldPct > 0" class="cell">
+            <dt>Emissions yield (lifetime)</dt>
+            <dd class="pos">{{ emissionsYieldPct.toFixed(2) }}%</dd>
+            <dd class="sub">unclaimed rewards ÷ principal</dd>
+          </div>
+        </dl>
+      </div>
+    </div><!-- /card-body -->
   </article>
 </template>
 
 <style scoped>
-.proj-card {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--gold) 4%, transparent);
-}
-
-.pc-label {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-}
-
-.pc-label i {
-  font-style: normal;
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: 10px;
-}
-
-.pc-rows {
-  margin-top: 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12.5px;
-}
-
-.pc-rows b {
-  color: var(--gold);
-  font-weight: 600;
-  margin-right: 6px;
-}
-
 .card {
   padding: 16px 18px;
   margin-bottom: 12px;
+  /* make the card a size container so its internal layout responds to the CARD's
+     own width, not the viewport — essential in the two-column open-cards grid
+     where a card is ~half width but the viewport is wide. */
+  container-type: inline-size;
 }
 
 header {
@@ -497,7 +601,7 @@ header {
   color: var(--gold);
 }
 
-.claimed-toggle .caret {
+.claimed-toggle .ledger-caret {
   color: var(--muted);
   font-size: 11px;
 }
@@ -568,5 +672,295 @@ header {
 
 .claim-del:hover {
   color: var(--red);
+}
+
+/* ── Variant A glow-up + collapsible scan row ── */
+/* TOP ZONE: identity+headline (left) | status+caret+range (right).
+   The right column gets a generous min so the range bar has real width instead
+   of hugging the status line; it still leaves the headline its space (1fr). */
+.top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 0.9fr);
+  gap: 12px 24px;
+  align-items: start;
+}
+
+/* when the CARD (not the viewport) is too narrow for headline + range side by
+   side, stack the right zone below. Fires in the two-column open-cards layout. */
+@container (max-width: 560px) {
+  .top {
+    grid-template-columns: 1fr;
+  }
+}
+
+.top-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+@container (max-width: 560px) {
+  .top-right {
+    align-items: flex-start;
+  }
+}
+
+.statusline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.caret {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 1px 9px;
+  line-height: 1.5;
+}
+
+.caret:hover {
+  color: var(--gold);
+  border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
+}
+
+.top-right .range {
+  width: 100%;
+  margin: 0;
+}
+
+.card-body {
+  margin-top: 2px;
+}
+
+/* truncated pool address + copy, next to the pair name */
+.addr {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.addr:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
+}
+
+.addr.copied {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+}
+
+/* headline */
+.headline {
+  display: flex;
+  align-items: flex-end;
+  gap: 24px;
+  flex-wrap: wrap;
+  margin: 10px 0 10px;
+}
+
+.hl-cap {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+.hl-cap.sub {
+  text-transform: none;
+  letter-spacing: 0;
+  margin: 2px 0 0;
+}
+
+.hl-val {
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1;
+}
+
+.hl-ret {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.hl-pct {
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.hl-pct.pos {
+  color: var(--green);
+}
+
+.hl-pct.neg {
+  color: var(--red);
+}
+
+.hl-collect {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.hl-amt {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--gold);
+}
+
+/* EARN ROW: history (left) ↔ forward rate (right). Two columns that wrap on
+   narrow cards so neither side cramps. */
+.earn-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(200px, auto);
+  gap: 12px;
+  align-items: stretch;
+  margin: 2px 0 12px;
+}
+
+@container (max-width: 460px) {
+  .earn-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* gated sparkline band (button: click to expand history) */
+.spark {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--panel-2);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.spark:hover {
+  border-color: color-mix(in srgb, var(--gold) 35%, var(--line));
+}
+
+.spark .sk-fact {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.spark .sk-more {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--gold);
+}
+
+.spark-locked {
+  margin: 2px 0 12px;
+  font-size: 11px;
+  font-style: italic;
+}
+
+/* forward run-rate, compact, beside the sparkline */
+.proj {
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gold) 4%, transparent);
+}
+
+.proj-label {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.proj-label i {
+  font-style: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 9.5px;
+}
+
+.proj-rows {
+  margin-top: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11.5px;
+}
+
+.proj-rows b {
+  color: var(--gold);
+  font-weight: 600;
+  margin-right: 5px;
+}
+
+/* grouped sections */
+.group {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+
+.group-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+
+.grid3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.cell dt {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin: 0;
+}
+
+.cell dd {
+  margin: 3px 0 0;
+  font-size: 15px;
+}
+
+.cell dd.sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.cell dd.pos {
+  color: var(--green);
+}
+
+.cell dd.neg {
+  color: var(--red);
+}
+
+.cell dd.collect {
+  color: var(--gold);
 }
 </style>
