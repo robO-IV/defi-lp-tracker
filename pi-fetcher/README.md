@@ -110,3 +110,62 @@ step. The files are ready whenever that's built.
 - **`Cannot find module 'ethers'`** → run `npm install` in the repo root.
 - **`localStorage is not defined`** → the shim import isn't first; snapshot.ts
   must `import './shim'` on line 1 (it does — don't reorder).
+
+---
+
+## Serving history to the app (Tailscale)
+
+The daily fetcher also maintains a rolling `~/defi-history/history.json` (all days,
+one entry each, deduped). A tiny server exposes it over your Tailnet so the app can
+fetch it. Browsers can't read file shares, so this HTTP endpoint is how the Vue app
+gets the history.
+
+### One-time server setup (on the Pi)
+
+```bash
+# 1. find your Pi's Tailscale name / IP (you'll point the app at this)
+tailscale ip -4            # e.g. 100.x.y.z
+tailscale status           # shows the Pi's magicDNS name too
+
+# 2. test the server by hand first
+cd ~/defi-lp-tracker
+node_modules/.bin/tsx pi-fetcher/server.ts
+# prints "serving …/defi-history on http://0.0.0.0:8787". Leave it running and,
+# from another device on your Tailnet, open:  http://<pi-name-or-ip>:8787/history.json
+# You should get JSON back. Ctrl-C to stop the test.
+
+# 3. install it as a service so it's always on (survives reboots)
+#    EDIT the username/home paths in the unit file first if not "buttermania".
+sudo cp pi-fetcher/history-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now history-server
+systemctl status history-server          # expect "active (running)"
+```
+
+Logs: `journalctl -u history-server -f`. Restart after edits:
+`sudo systemctl restart history-server`.
+
+### Pointing the app at it
+
+The app fetches `http://<pi-tailnet-name-or-ip>:8787/history.json`. Set that URL in
+the app (an env var / config — see the app-side wiring). Both devices must be on the
+same Tailnet, and the app must be served over HTTP (local `npm run dev`) — a browser
+blocks an HTTPS page fetching an HTTP endpoint (mixed content). If you later host the
+app over HTTPS, enable Tailscale HTTPS certs on the Pi and serve the endpoint over
+https instead.
+
+### What history.json looks like
+
+```json
+{
+  "updatedAt": "2026-11-27T…",
+  "dayCount": 5,
+  "days": [
+    { "day": "2026-11-23", "fetchedAt": "…", "items": [ /* ObserveItem[] */ ] },
+    { "day": "2026-11-24", "fetchedAt": "…", "items": [ … ] }
+  ]
+}
+```
+
+The app reads `days` oldest→newest and feeds each day's `items` through
+`observeBatch`, merging the Pi's history with the browser's own.

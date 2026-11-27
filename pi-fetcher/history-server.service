@@ -1,0 +1,29 @@
+# systemd unit for the history server — serves ~/defi-history/ over the Tailnet.
+#
+# Install (on the Pi, as your user — replace buttermania if different):
+#   1. Edit the two paths below if your username/home differs.
+#   2. sudo cp pi-fetcher/history-server.service /etc/systemd/system/
+#   3. sudo systemctl daemon-reload
+#   4. sudo systemctl enable --now history-server
+#   5. systemctl status history-server     # should show "active (running)"
+#
+# It auto-starts on boot and restarts if it crashes. Logs: journalctl -u history-server
+
+[Unit]
+Description=DeFi tracker history server (serves ~/defi-history over Tailnet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=buttermania
+WorkingDirectory=/home/buttermania/defi-lp-tracker
+# full path to tsx (from `which tsx` / the local install) + the server script
+ExecStart=/home/buttermania/defi-lp-tracker/node_modules/.bin/tsx /home/buttermania/defi-lp-tracker/pi-fetcher/server.ts
+Environment=DEFI_HISTORY_PORT=8787
+Environment=DEFI_HISTORY_DIR=/home/buttermania/defi-history
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

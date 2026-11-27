@@ -1,9 +1,10 @@
 node_modules
 dist
+# Secrets and local config — never commit these
 .env
-.env.local
 .env.*
 !.env.example
-*.log
+!pi-fetcher/.env.example
+!pi-fetcher/wallets.example.json
 pi-fetcher/.env
 pi-fetcher/wallets.json

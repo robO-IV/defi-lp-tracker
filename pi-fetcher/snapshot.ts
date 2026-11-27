@@ -14,7 +14,7 @@
 
 import './shim' // MUST be first — polyfills localStorage, loads .env, sets bases
 
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { buildEnrichedPositions, type PriceLookup } from '../src/services/buildEnrichedPositions'
@@ -128,6 +128,33 @@ async function run() {
     console.warn(`[snapshot] ${allErrors.length} non-fatal error(s):`)
     for (const e of allErrors) console.warn(`  - ${e}`)
   }
+
+  // ── maintain the rolling combined history.json (what the app fetches) ──
+  // One entry per calendar day; re-running the same day REPLACES that day's entry
+  // (never duplicates). The app reads days in order and feeds items through
+  // observeBatch. Best-effort: a corrupt existing file is rebuilt from today.
+  const historyFile = resolve(dir, 'history.json')
+  type DayEntry = { day: string; fetchedAt: string; items: typeof allItems }
+  let days: DayEntry[] = []
+  if (existsSync(historyFile)) {
+    try {
+      const prev = JSON.parse(readFileSync(historyFile, 'utf8'))
+      if (Array.isArray(prev?.days)) days = prev.days as DayEntry[]
+    } catch {
+      console.warn('[snapshot] history.json was unreadable — rebuilding from today.')
+    }
+  }
+  // drop any existing entry for today, then append today's
+  days = days.filter((d) => d.day !== day)
+  days.push({ day, fetchedAt: startedAt, items: allItems })
+  days.sort((a, b) => a.day.localeCompare(b.day)) // oldest → newest
+  const combined = {
+    updatedAt: new Date().toISOString(),
+    dayCount: days.length,
+    days,
+  }
+  writeFileSync(historyFile, JSON.stringify(combined))
+  console.info(`[snapshot] history.json now spans ${days.length} day(s) → ${historyFile}`)
 }
 
 run().catch((e) => {
