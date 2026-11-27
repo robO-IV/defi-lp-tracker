@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import type { ChainKey } from '../config/contracts'
 import { useClaimsStore } from './claimsStore'
+import { readEnv } from '../config/env'
 
 /**
  * positionHistoryStore — per-position memory across refreshes (localStorage), so
@@ -32,12 +33,21 @@ import { useClaimsStore } from './claimsStore'
  * fill in over the following days/weeks.
  */
 
+/** Where a snapshot's value reading came from. 'pi' = the objective 00:00 UTC
+ *  daily fetch (what HISTORY CHARTS plot); 'manual' = a live in-app refresh (an
+ *  ad-hoc time of day). Liveness/heat use BOTH; charts prefer 'pi'. */
+export type SnapshotSource = 'pi' | 'manual'
+
 export interface Snapshot {
     ts: number                    // unix seconds of the (last) refresh that day
     valueUsd: number              // position current value at that refresh
     inRange: boolean              // in range at ANY check-in that day (sticky OR)
     unclaimedFeesUsd: number      // unclaimed fee value (for fee run-rate deltas)
     unclaimedEmissionsUsd: number // unclaimed emissions/rewards value (for emissions run-rate)
+    // v6: which reading this is. 'pi' = objective 00:00 UTC daily snapshot; 'manual'
+    // = live in-app refresh. Charts prefer pi (manual fills gaps); liveness uses all.
+    // Optional for back-compat; undefined is treated as 'manual' (pre-Pi rows).
+    source?: SnapshotSource
 
     // ── v5 RICH FIELDS (optional) ──────────────────────────────────────────
     // Added so history can REPLAY phase-2 math (IL, P&L, drift, concentration)
@@ -78,8 +88,8 @@ export interface PositionRecord {
     snapshots: Snapshot[]     // one per calendar day, capped to retention
 }
 
-const STORAGE_KEY = 'lp:posHistory:v5' // v5: rich snapshots (per-token value, tick, pair price, entry anchor)
-const LEGACY_KEYS = ['lp:posHistory:v4'] // migrate forward from these (data preserved)
+const STORAGE_KEY = 'lp:posHistory:v6' // v6: UTC day-bucketing + source tag (pi/manual)
+const LEGACY_KEYS = ['lp:posHistory:v5', 'lp:posHistory:v4'] // migrate forward (data preserved)
 // Retention: localStorage keeps a rolling window; a server/file store (Pi) can
 // lift this. Exposed as a mutable module value so a future long-history mode can
 // raise it without touching the write path.
@@ -115,6 +125,10 @@ export interface ObserveItem {
     depositedToken0?: number | null
     depositedToken1?: number | null
     principalUsd?: number | null
+    // v6: 'pi' (objective 00:00 UTC fetch) or 'manual' (live refresh). Defaults to
+    // 'manual' when a caller omits it (the in-app refresh), so only the Pi path
+    // need set it. Charts prefer pi readings; liveness uses all.
+    source?: SnapshotSource
 }
 
 // Build a Snapshot row from an observation. Single source of truth for both the
@@ -127,6 +141,7 @@ function buildSnapshot(now: number, it: ObserveItem, inRange: boolean): Snapshot
         inRange,
         unclaimedFeesUsd: it.unclaimedFeesUsd,
         unclaimedEmissionsUsd: it.unclaimedEmissionsUsd,
+        source: it.source ?? 'manual', // omitted ⇒ a live in-app refresh
         currentValue0Usd: it.currentValue0Usd,
         currentValue1Usd: it.currentValue1Usd,
         pairPrice: it.pairPrice,
@@ -140,16 +155,45 @@ function buildSnapshot(now: number, it: ObserveItem, inRange: boolean): Snapshot
     }
 }
 
+/**
+ * v6 migration: re-bucket a record's snapshots to UTC days and tag untagged rows.
+ * Earlier versions bucketed by LOCAL day; near a date boundary two local-day rows
+ * could now fall in the same UTC day (keep the latest ts, sticky-OR inRange) or a
+ * row could shift to the adjacent UTC day. Pre-v6 rows are tagged 'manual' (they
+ * predate the Pi). Idempotent: already-UTC data passes through unchanged.
+ */
+function migrateRecordToUtc(rec: PositionRecord): PositionRecord {
+    const byUtcDay = new Map<string, Snapshot>()
+    for (const s of rec.snapshots ?? []) {
+        const dk = dayKey(s.ts) // now UTC
+        const tagged: Snapshot = { ...s, source: s.source ?? 'manual' }
+        const prior = byUtcDay.get(dk)
+        if (!prior) { byUtcDay.set(dk, tagged); continue }
+        // merge collisions: keep the latest reading, OR the in-range flag, prefer a pi source
+        byUtcDay.set(dk, {
+            ...(tagged.ts >= prior.ts ? tagged : prior),
+            inRange: prior.inRange || tagged.inRange,
+            source: prior.source === 'pi' || tagged.source === 'pi' ? 'pi' : 'manual',
+        })
+    }
+    return { ...rec, snapshots: [...byUtcDay.values()].sort((a, b) => a.ts - b.ts) }
+}
+
 function loadPersisted(): HistoryMap {
-    // v5 first; else migrate the newest legacy key forward (rich fields stay
-    // undefined on old rows — all getters tolerate that). Non-destructive: the
-    // legacy key is left in place until the first v5 persist() overwrites state.
+    // v6 first; else migrate the newest legacy key (v5/v4) forward, re-bucketing to
+    // UTC and tagging rows. Non-destructive: the legacy key is left in place until
+    // the first v6 persist() overwrites state.
     try {
         const cur = localStorage.getItem(STORAGE_KEY)
         if (cur) return JSON.parse(cur) as HistoryMap
         for (const k of LEGACY_KEYS) {
             const legacy = localStorage.getItem(k)
-            if (legacy) return JSON.parse(legacy) as HistoryMap
+            if (legacy) {
+                const old = JSON.parse(legacy) as HistoryMap
+                const migrated: HistoryMap = {}
+                for (const [key, rec] of Object.entries(old)) migrated[key] = migrateRecordToUtc(rec)
+                return migrated
+            }
         }
         return {}
     } catch {
@@ -158,10 +202,13 @@ function loadPersisted(): HistoryMap {
 }
 
 const keyOf = (chain: ChainKey | string, id: string) => `${chain}:${id}`
-const dayKey = (ts: number) => {
-    const d = new Date(ts * 1000)
-    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-}
+// "Same day" is UTC everywhere — matching the Pi fetcher (cron 00:00 UTC, files
+// named by toISOString). The on-chain data is UTC-native and a daily financial
+// snapshot must anchor to one objective clock, not the viewer's local timezone
+// (which would bucket the Pi's 00:00 UTC reading under the viewer's "yesterday").
+const dayKey = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 10) // YYYY-MM-DD (UTC)
+// unix-seconds timestamp for 00:00 UTC of the day a ts falls in (for chart x-axis)
+const dayStartUtc = (ts: number) => Math.floor(Date.parse(`${dayKey(ts)}T00:00:00Z`) / 1000)
 
 /** distinct in-range CALENDAR DAYS within the trailing window */
 function inRangeDaysInWindow(snaps: Snapshot[], windowDays: number, now: number): number {
@@ -200,6 +247,32 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         recordFor: (s) => (chain: ChainKey | string, id: string): PositionRecord | null =>
             s.records[keyOf(chain, id)] ?? null,
 
+        /**
+         * CHART SERIES for one position: one objective point per UTC day, Pi reading
+         * PREFERRED, a manual refresh FILLING a day the Pi missed (Rob's Option 2).
+         * This is what the sparkline + the expand modal plot — a regular daily line,
+         * not the lumpy every-refresh set. (Liveness/heat still read raw snapshots.)
+         * Each point carries the full snapshot so the modal can show drift/IL/etc.
+         * Returned oldest→newest.
+         */
+        chartSeriesFor: (s) => (chain: ChainKey | string, id: string): Snapshot[] => {
+            const rec = s.records[keyOf(chain, id)]
+            if (!rec?.snapshots?.length) return []
+            // one entry per UTC day: a 'pi' row wins; else the latest reading that day
+            const byDay = new Map<string, Snapshot>()
+            for (const snap of rec.snapshots) {
+                const dk = dayKey(snap.ts)
+                const prior = byDay.get(dk)
+                if (!prior) { byDay.set(dk, snap); continue }
+                const priorPi = prior.source === 'pi'
+                const snapPi = snap.source === 'pi'
+                if (snapPi && !priorPi) byDay.set(dk, snap)            // pi beats manual
+                else if (snapPi === priorPi && snap.ts > prior.ts) byDay.set(dk, snap) // same source → latest
+                // else keep prior (prior is pi, snap is manual → keep pi)
+            }
+            return [...byDay.values()].sort((a, b) => a.ts - b.ts)
+        },
+
         /** All records with their composite key, for the history view's picker. */
         allRecords: (s): { key: string; chain: string; id: string; record: PositionRecord }[] =>
             Object.entries(s.records).map(([key, record]) => {
@@ -220,9 +293,8 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
             const byDay = new Map<string, { dayTs: number; valueUsd: number; feesUsd: number; inRangeCount: number; positions: number }>()
             for (const rec of Object.values(s.records)) {
                 for (const snap of rec.snapshots ?? []) {
-                    const d = new Date(snap.ts * 1000)
-                    const k = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-                    const dayTs = Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000)
+                    const k = dayKey(snap.ts)          // UTC day bucket
+                    const dayTs = dayStartUtc(snap.ts) // 00:00 UTC of that day
                     const agg = byDay.get(k) ?? { dayTs, valueUsd: 0, feesUsd: 0, inRangeCount: 0, positions: 0 }
                     agg.valueUsd += snap.valueUsd
                     agg.feesUsd += snap.unclaimedFeesUsd
@@ -410,6 +482,97 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
          *  retroactively — the next observeBatch applies the new cutoff. */
         setRetentionDays(days: number) {
             retentionDays = days > 0 ? days : DEFAULT_RETENTION_DAYS
+        },
+
+        /**
+         * Ingest days of history captured ELSEWHERE (the Pi fetcher's
+         * history.json) at their REAL timestamps — NOT "now". observeBatch stamps
+         * everything Date.now(), which is right for a live refresh but wrong here:
+         * replaying old days through it would collapse them onto today. So this
+         * places each day's items at that day's noon-UTC timestamp, one snapshot
+         * per position per calendar day, and SKIPS any (position, day) already
+         * present — so re-syncing never duplicates and never clobbers a
+         * browser-captured day. Best-effort; malformed entries are ignored.
+         */
+        ingestHistoricalDays(
+            days: { day: string; items: ObserveItem[] }[],
+        ): number {
+            let added = 0
+            for (const d of days) {
+                if (!d?.day || !Array.isArray(d.items)) continue
+                // 00:00 UTC of that calendar day — these ARE the objective Pi
+                // readings, so they sit at the day's start (matches the Pi's cron).
+                const ts = Math.floor(Date.parse(`${d.day}T00:00:00Z`) / 1000)
+                if (!Number.isFinite(ts)) continue
+                const dk = dayKey(ts)
+                for (const it of d.items) {
+                    if (!it?.id || !it?.chain) continue
+                    const k = keyOf(it.chain, it.id)
+                    const rec = this.records[k]
+                    // These come from the Pi's history.json → tag 'pi' (objective).
+                    const piItem: ObserveItem = { ...it, source: 'pi', createdAtTs: it.createdAtTs ?? ts }
+                    // If a row already exists for that UTC day: a 'pi' row is already
+                    // authoritative → skip; a 'manual' row should be REPLACED by this
+                    // pi reading (pi preferred). No row → add.
+                    const existingIdx = (rec?.snapshots ?? []).findIndex((s) => dayKey(s.ts) === dk)
+                    if (rec && existingIdx >= 0) {
+                        if (rec.snapshots[existingIdx].source === 'pi') continue // already authoritative
+                        rec.snapshots[existingIdx] = buildSnapshot(ts, piItem, it.inRange) // manual → pi
+                        if (it.inRange) { rec.everInRange = true; rec.lastInRangeTs = Math.max(rec.lastInRangeTs, ts) }
+                        added++
+                        continue
+                    }
+                    const snap = buildSnapshot(ts, piItem, it.inRange)
+                    if (!rec) {
+                        this.records[k] = {
+                            firstSeenTs: ts,
+                            lastSeenTs: ts,
+                            lastInRangeTs: it.inRange ? ts : (it.createdAtTs ?? ts),
+                            everInRange: it.inRange,
+                            unlocked: false,
+                            snapshots: [snap],
+                        }
+                    } else {
+                        rec.snapshots = [...(rec.snapshots ?? []), snap].sort((a, b) => a.ts - b.ts)
+                        rec.firstSeenTs = Math.min(rec.firstSeenTs, ts)
+                        rec.lastSeenTs = Math.max(rec.lastSeenTs, ts)
+                        if (it.inRange) { rec.everInRange = true; rec.lastInRangeTs = Math.max(rec.lastInRangeTs, ts) }
+                    }
+                    added++
+                }
+                // recompute UNLOCK for touched positions over the merged history
+                for (const it of d.items) {
+                    if (!it?.id || !it?.chain) continue
+                    const rec = this.records[keyOf(it.chain, it.id)]
+                    if (rec && !rec.unlocked &&
+                        inRangeDaysInWindow(rec.snapshots, UNLOCK_WINDOW_DAYS, Math.floor(Date.now() / 1000)) >= UNLOCK_MIN_INRANGE_DAYS) {
+                        rec.unlocked = true
+                    }
+                }
+            }
+            if (added > 0) this.persist()
+            return added
+        },
+
+        /**
+         * Pull the Pi fetcher's combined history.json over the Tailnet and merge
+         * it in. Best-effort: if VITE_HISTORY_URL isn't set, or the Pi is
+         * unreachable (VPN on, off the Tailnet, server down), it quietly does
+         * nothing — the app's own browser history still works. Called once on app
+         * load. Returns the number of snapshots added (0 on any miss).
+         */
+        async syncFromRemote(): Promise<number> {
+            const url = readEnv('VITE_HISTORY_URL')
+            if (!url) return 0
+            try {
+                const res = await fetch(url, { cache: 'no-cache' })
+                if (!res.ok) return 0
+                const data = (await res.json()) as { days?: { day: string; items: ObserveItem[] }[] }
+                if (!Array.isArray(data?.days)) return 0
+                return this.ingestHistoricalDays(data.days)
+            } catch {
+                return 0 // unreachable / parse error — silent, app continues
+            }
         },
 
         persist() {

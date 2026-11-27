@@ -51,6 +51,7 @@ function toObserveItem(p: LPPosition): ObserveItem {
     valueUsd: p.currentValueUsd ?? 0,
     unclaimedFeesUsd: p.fees.totalUsd ?? 0,
     unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+    source: 'pi', // objective 00:00 UTC daily reading — charts prefer these
     // v5 rich fields (same as the app's observeBatch caller)
     currentValue0Usd: p.currentValue0Usd,
     currentValue1Usd: p.currentValue1Usd,

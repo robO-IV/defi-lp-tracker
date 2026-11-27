@@ -1,5 +1,12 @@
 <script setup lang="ts">
 import Dashboard from './components/Dashboard.vue'
+import { onMounted } from 'vue'
+import { usePositionHistoryStore } from './stores/positionHistoryStore'  // adjust path
+
+const history = usePositionHistoryStore()
+onMounted(() => {
+  history.syncFromRemote()  // best-effort; silent if the Pi is unreachable
+})
 </script>
 
 <template>
