@@ -1,5 +1,6 @@
 import axios, { AxiosError } from 'axios'
 import { COINGECKO_ID_FALLBACK, CHAINS, type ChainKey } from '../config/contracts'
+import { readEnv } from '../config/env'
 
 /**
  * priceService — CoinGecko current + historical prices.
@@ -15,8 +16,11 @@ import { COINGECKO_ID_FALLBACK, CHAINS, type ChainKey } from '../config/contract
  * persist them). Backoff: retries on HTTP 429 with exponential delay.
  */
 
-//const CG = 'https://api.coingecko.com/api/v3'
-const CG = '/cg-api'
+// Base URL: defaults to the Vite dev proxy path '/cg-api' (unchanged for the app).
+// A headless/non-browser context (the Pi fetcher) sets VITE_CG_BASE to the direct
+// CoinGecko URL so the same code runs without the proxy. import.meta.env is read
+// defensively so this file also loads under plain Node.
+const CG = readEnv('VITE_CG_BASE') ?? '/cg-api'
 const LS_KEY = 'lp-tracker:price-cache:v1'
 
 const mem = new Map<string, number>()

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { readEnv } from '../config/env'
 
 /**
  * pharaohFeesService — REALIZED trailing-7d swap fees per Pharaoh pool, from the
@@ -23,8 +24,7 @@ import axios from 'axios'
  * caller falls back to the base-tier fee ESTIMATE. The feature never breaks.
  */
 
-const KINGDOM_BASE =
-    (import.meta.env.VITE_KINGDOM_BASE as string | undefined) ?? '/kingdom'
+const KINGDOM_BASE = readEnv('VITE_KINGDOM_BASE') ?? '/kingdom'
 const AVAX_CHAIN_ID = 43114
 const SEVEN_DAYS_SEC = 7 * 86_400
 
@@ -126,5 +126,9 @@ export async function fetchPharaohFees7d(addresses: string[]): Promise<Map<strin
 /*
  * ── Vite proxy to add (vite.config.ts), beside /dexpaprika and /cg-api:
  *
-
+ *   '/kingdom': {
+ *     target: 'https://gateway.kingdomsubgraph.com',
+ *     changeOrigin: true,
+ *     rewrite: (p) => p.replace(/^\/kingdom/, ''),
+ *   }
  */

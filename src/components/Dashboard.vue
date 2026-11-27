@@ -5,7 +5,6 @@ import LPPositions from './LPPositions.vue'
 import LendingBorrowing from './LendingBorrowing.vue'
 import Docs from './Docs.vue'
 import ToolBox from './ToolBox.vue'
-import PositionHistory from './PositionHistory.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
 import DefiBand from './DefiBand.vue'
@@ -14,8 +13,6 @@ import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
 
 const market = useMarketStore()
 const tab = ref<'lp' | 'lending' | 'toolbox' | 'docs'>('lp')
-// within the LP tab: live positions vs. their recorded history (snapshot log)
-const lpView = ref<'live' | 'history'>('live')
 const positions = usePositionsStore()
 </script>
 
@@ -66,18 +63,9 @@ const positions = usePositionsStore()
     </nav>
   </div>
 
-  <!-- LP tab: a light sub-toggle flips between the live positions and their
-       recorded history (the snapshot log). Secondary to the main tabs. -->
-  <template v-if="tab === 'lp'">
-    <div class="lp-subtabs" role="tablist" aria-label="LP view">
-      <button role="tab" :aria-selected="lpView === 'live'" :class="{ active: lpView === 'live' }"
-        @click="lpView = 'live'">Live</button>
-      <button role="tab" :aria-selected="lpView === 'history'" :class="{ active: lpView === 'history' }"
-        @click="lpView = 'history'">History</button>
-    </div>
-    <LPPositions v-show="lpView === 'live'" />
-    <PositionHistory v-if="lpView === 'history'" />
-  </template>
+  <!-- LP tab: live positions. History is now AMBIENT — in-context inside each
+       position/pair card (sparklines, collapse) — so no separate History view. -->
+  <LPPositions v-if="tab === 'lp'" />
   <LendingBorrowing v-else-if="tab === 'lending'" />
   <ToolBox v-else-if="tab === 'toolbox'" />
   <Docs v-else-if="tab === 'docs'" />
@@ -179,28 +167,5 @@ const positions = usePositionsStore()
 .tabs button.active {
   color: var(--text);
   border-bottom-color: var(--gold);
-}
-
-/* LP sub-toggle: lighter/secondary to the main tabs (pill, not underline) */
-.lp-subtabs {
-  display: flex;
-  gap: 6px;
-  margin: 0 0 14px;
-}
-
-.lp-subtabs button {
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--muted);
-  padding: 3px 12px;
-  font-size: 12px;
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-.lp-subtabs button.active {
-  color: var(--text);
-  border-color: var(--gold);
-  background: color-mix(in srgb, var(--gold) 10%, transparent);
 }
 </style>

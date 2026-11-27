@@ -5,6 +5,7 @@ import type { ChainKey } from '../config/contracts'
 import type { Dex } from '../types/positions'
 import type { PoolResult } from './poolSearchService'
 import { fetchPharaohFees7d } from './pharaohFeesService'
+import { readEnv } from '../config/env'
 
 /**
  * dexPaprikaService — pool discovery metrics from DexPaprika (by CoinPaprika),
@@ -31,9 +32,8 @@ import { fetchPharaohFees7d } from './pharaohFeesService'
 
 // Base URL: a dev proxy path keeps the key out of the client bundle. If an env
 // override is set (e.g. for a direct call in a trusted/local context), use it.
-const DEXPAPRIKA_BASE =
-    (import.meta.env.VITE_DEXPAPRIKA_BASE as string | undefined) ?? '/dexpaprika'
-const DEXPAPRIKA_KEY = import.meta.env.VITE_DEXPAPRIKA_KEY as string | undefined
+const DEXPAPRIKA_BASE = readEnv('VITE_DEXPAPRIKA_BASE') ?? '/dexpaprika'
+const DEXPAPRIKA_KEY = readEnv('VITE_DEXPAPRIKA_KEY')
 
 // ── DexPaprika → our dex identity mapping ──
 // dexName is the API filter value; dex is our internal Dex union; chain is the

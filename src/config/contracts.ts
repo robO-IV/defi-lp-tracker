@@ -139,6 +139,8 @@
  * =============================================================================
  */
 
+import { readEnv } from './env'
+
 export type ChainKey = 'ethereum' | 'avalanche'
 
 export const CHAINS: Record<
@@ -178,7 +180,10 @@ export function alchemyBases(rpcUrl: string) {
 }
 
 // ── The Graph (decentralized network gateway) ───────────────────────────────
-export const GRAPH_GATEWAY = 'https://gateway.thegraph.com/api'
+// Direct gateway by default (the subgraph call is not proxied in the app). A
+// deploy can override via VITE_GRAPH_GATEWAY if the endpoint ever moves.
+export const GRAPH_GATEWAY =
+  readEnv('VITE_GRAPH_GATEWAY') ?? 'https://gateway.thegraph.com/api'
 
 export const SUBGRAPH_IDS = {
   // Canonical Uniswap V3 Ethereum mainnet subgraph (Uniswap docs).
@@ -191,7 +196,7 @@ export const SUBGRAPH_IDS = {
 } as const
 
 export const subgraphUrl = (subgraphId: string): string => {
-  const key = import.meta.env.VITE_GRAPH_API_KEY
+  const key = readEnv('VITE_GRAPH_API_KEY')
   return `${GRAPH_GATEWAY}/${key}/subgraphs/id/${subgraphId}`
 }
 

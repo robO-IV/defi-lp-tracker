@@ -1,20 +1,15 @@
 import { defineStore } from 'pinia'
 import type { LPPosition, Dex } from '../types/positions'
-import { fetchAllPositions } from '../services/subgraphService'
-import { buildPosition, enrichPosition, tickToPrice } from '../services/positionCalculator'
-import { getLivePoolState, getLivePoolStateBatch, getTickFeeGrowth, getTickFeeGrowthBatch, tickKey, type LivePoolState, type TickFeeGrowth, type TickRequest } from '../services/blockchainService'
+import { tickToPrice } from '../services/positionCalculator'
 import { useWalletStore } from './walletStore'
 import { usePriceStore } from './priceStore'
-import { fetchPharaohPositions } from '../services/pharaohService'
-import { buildPharaohPosition } from '../services/positionCalculator'
 import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
-import { primeCurrentPrices } from '../services/priceService'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
-import { fetchGaugeRewards, fetchGaugeRewardsBatch, resetGaugeCache, type GaugeReward } from '../services/pharaohGaugeService'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 import { usePositionHistoryStore } from './positionHistoryStore'
+import { buildEnrichedPositions } from '../services/buildEnrichedPositions'
 
 // ─────────────────────────────────────────────────────────────────────────
 // Types for strategiesByPair (tier-3 "by pair" strategy console).
@@ -579,184 +574,25 @@ export const usePositionsStore = defineStore('positions', {
       this.errors = []
       lending.resetErrors()
       try {
-        resetGaugeCache() // clear cached gauge rewards; re-fetched below
-
-        // ── 1) LP positions per selected chain:dex ──────────────────────────
-        let built: LPPosition[] = []
-
-        for (const chain of wallet.chains) {
-          try {
-            if (chain === 'avalanche') {
-              // Pharaoh CL — only if avalanche:pharaoh is checked
-              if (wallet.wants('avalanche', 'pharaoh')) {
-                const { positions: rawPharaoh, errors: pErrors } = await fetchPharaohPositions(wallet.address)
-                this.errors.push(...pErrors)
-                console.info(`[refresh] (avalanche) Pharaoh returned ${rawPharaoh.length} position(s)`, rawPharaoh)
-                built.push(...rawPharaoh.map((r) => buildPharaohPosition(r)))
-              }
-              // Avalanche Uniswap — only if avalanche:uniswap is checked
-              if (wallet.wants('avalanche', 'uniswap')) {
-                const { positions: raws, errors } = await fetchAllPositions('avalanche', wallet.address)
-                this.errors.push(...errors)
-                console.info(`[refresh] (avalanche) Uniswap returned ${raws.length} position(s)`, raws)
-                built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
-              }
-            } else {
-              // Non-Avalanche chains: Uniswap via subgraph — only if <chain>:uniswap checked
-              if (wallet.wants(chain, 'uniswap')) {
-                const { positions: raws, errors } = await fetchAllPositions(chain, wallet.address)
-                this.errors.push(...errors)
-                console.info(`[refresh] (${chain}) Uniswap returned ${raws.length} position(s)`, raws)
-                built.push(...raws.map(({ target, raw }) => buildPosition(target, raw)))
-              }
-            }
-          } catch (e) {
-            this.errors.push(`${chain}: failed to load — ${(e as Error).message}`)
-          }
-        }
-
-        // prime current prices in one batched call per chain
-        const priceByChain = new Map<ChainKey, Set<string>>()
-        for (const p of built) {
-          if (!priceByChain.has(p.chain)) priceByChain.set(p.chain, new Set())
-          priceByChain.get(p.chain)!.add(p.pool.token0.address)
-          priceByChain.get(p.chain)!.add(p.pool.token1.address)
-        }
-        await Promise.all(
-          [...priceByChain.entries()].map(([chain, addrs]) => primeCurrentPrices(chain, [...addrs])),
-        )
+        // ── 1–4) LP positions: enumerate → build → prime → batch → enrich.
+        // Extracted to buildEnrichedPositions so the headless Pi fetcher runs the
+        // SAME pipeline. Behaviour is identical; errors flow back via onError.
+        const { positions: enriched } = await buildEnrichedPositions({
+          address: wallet.address,
+          chains: wallet.chains,
+          wants: (chain, protocol) => wallet.wants(chain, protocol),
+          prices,
+          onError: (msg) => this.errors.push(msg),
+        })
 
         // TEMP: DLMM test (multicall verification) — remove or gate behind a
-        // checkbox after verifying. Fetches only on Avalanche.
+        // checkbox after verifying. Fetches only on Avalanche. (App-only.)
         if (wallet.chains.includes('avalanche')) {
           const { positions: dlmm, errors: dlmmErrors } = await fetchDlmmPositions(wallet.address)
           this.dlmmPositions = dlmm
           this.errors.push(...dlmmErrors)
           console.log('DLMM COMMITTED', dlmm.length, dlmm)
         }
-
-        // ── 2) live pool state for active positions ────────────────────────
-        const activePools = [
-          ...new Map(
-            built
-              .filter((p) => p.liquidity > 0n)
-              .map((p) => [`${p.chain}:${p.pool.address}`, { chain: p.chain, address: p.pool.address }]),
-          ).values(),
-        ]
-        // BATCH live pool state (slot0 + 2 globals × pools → 1 Multicall3 per chain)
-        let liveByPool = new Map<string, LivePoolState>()
-        try {
-          liveByPool = await getLivePoolStateBatch(
-            activePools.map(({ chain, address }) => ({ chain, poolAddress: address })),
-          )
-        } catch (e) {
-          this.errors.push(`Batched pool read failed: ${(e as Error).message}. Falling back to per-pool.`)
-        }
-        // fallback: fetch any pool the batch didn't return
-        await Promise.all(
-          activePools
-            .filter(({ chain, address }) => !liveByPool.has(`${chain}:${address}`))
-            .map(async ({ chain, address }) => {
-              try {
-                liveByPool.set(`${chain}:${address}`, await getLivePoolState(chain, address))
-              } catch (e) {
-                this.errors.push(`RPC pool read failed (${chain} ${address.slice(0, 10)}…): ${(e as Error).message}`)
-              }
-            }),
-        )
-
-        // ── 2b) BATCH all tick fee-growth reads into one Multicall3 per chain ──
-        // (2 ticks × N positions → 1 call). Only for active positions whose pool
-        // state loaded. Falls back to per-position reads inside the loop if a
-        // tick is missing from the batch.
-        const tickRequests: TickRequest[] = []
-        for (const p of built) {
-          if (p.liquidity > 0n && liveByPool.get(`${p.chain}:${p.pool.address}`)) {
-            tickRequests.push({ chain: p.chain, poolAddress: p.pool.address, tick: p.tickLower })
-            tickRequests.push({ chain: p.chain, poolAddress: p.pool.address, tick: p.tickUpper })
-          }
-        }
-        let tickBatch = new Map<string, TickFeeGrowth>()
-        try {
-          tickBatch = await getTickFeeGrowthBatch(tickRequests)
-        } catch (e) {
-          this.errors.push(`Batched tick read failed: ${(e as Error).message}. Falling back to per-position.`)
-        }
-
-        // ── 2c) BATCH gauge rewards (Pharaoh/Avalanche) — 3 staged multicalls ──
-        // gaugeForPool → getRewardTokens → earned, across all positions at once,
-        // instead of per-position fan-out. Keyed `${pool}:${tokenId}`. Pricing
-        // stays per-token in the loop (CoinGecko, not RPC).
-        let gaugeBatch = new Map<string, GaugeReward[]>()
-        if (wallet.wants('avalanche', 'pharaoh')) {
-          const gaugeReqs = built
-            .filter((p) => p.chain === 'avalanche')
-            .map((p) => ({ poolAddress: p.pool.address, tokenId: p.id }))
-          try {
-            gaugeBatch = await fetchGaugeRewardsBatch(gaugeReqs)
-          } catch (e) {
-            this.errors.push(`Batched gauge read failed: ${(e as Error).message}. Falling back to per-position.`)
-          }
-        }
-
-        // ── 3 + 4) per-position enrichment ─────────────────────────────────
-        const enriched = await Promise.all(
-          built.map(async (p) => {
-            const live = liveByPool.get(`${p.chain}:${p.pool.address}`) ?? null
-
-            let lowerFG: TickFeeGrowth | null = null
-            let upperFG: TickFeeGrowth | null = null
-            if (live && p.liquidity > 0n) {
-              // read from the batch; fall back to a single call only if absent
-              lowerFG = tickBatch.get(tickKey(p.pool.address, p.tickLower)) ?? null
-              upperFG = tickBatch.get(tickKey(p.pool.address, p.tickUpper)) ?? null
-              if (lowerFG == null || upperFG == null) {
-                try {
-                  const [lo, up] = await Promise.all([
-                    lowerFG ?? getTickFeeGrowth(p.chain, p.pool.address, p.tickLower),
-                    upperFG ?? getTickFeeGrowth(p.chain, p.pool.address, p.tickUpper),
-                  ])
-                  lowerFG = lo
-                  upperFG = up
-                } catch {
-                  this.errors.push(`Tick read failed for position #${p.id}; uncollected fees omitted.`)
-                }
-              }
-            }
-
-            const [p0Now, p1Now, p0Entry, p1Entry] = await Promise.all([
-              prices.current(p.chain, p.pool.token0.address),
-              prices.current(p.chain, p.pool.token1.address),
-              prices.historical(p.chain, p.pool.token0.address, p.createdAtTimestamp, p.pool.token0.symbol),
-              prices.historical(p.chain, p.pool.token1.address, p.createdAtTimestamp, p.pool.token1.symbol),
-            ])
-
-            // gauge rewards (Pharaoh on Avalanche). Read from the batched map;
-            // only if the batch returned nothing for this position (a miss, not
-            // a genuine "no rewards") do we fall back to a per-position read.
-            // Pricing stays here (CoinGecko, not batched RPC).
-            if (p.chain === 'avalanche' && wallet.wants('avalanche', 'pharaoh')) {
-              const gaugeKey = `${p.pool.address.toLowerCase()}:${p.id}`
-              let rawRewards = gaugeBatch.get(gaugeKey)
-              if (rawRewards === undefined) {
-                // position wasn't in the batch at all → fall back
-                rawRewards = await fetchGaugeRewards(p.pool.address, p.id)
-              }
-              p.rewards = await Promise.all(
-                rawRewards.map(async (r) => {
-                  const price = await prices.current(p.chain, r.token)
-                  return { ...r, usd: price != null ? r.amount * price : null }
-                }),
-              )
-            }
-
-            if (p0Now == null || p1Now == null) {
-              this.errors.push(`Missing current price for ${p.pool.token0.symbol}/${p.pool.token1.symbol} (position #${p.id}).`)
-            }
-
-            return enrichPosition(p, live, lowerFG, upperFG, p0Now, p1Now, p0Entry, p1Entry)
-          }),
-        )
 
         // ── 5) commit LP (closed positions filtered out) ───────────────────
         this.positions = enriched

@@ -1,0 +1,8 @@
+[
+  {
+    "address": "0xYOUR_WALLET_ADDRESS_HERE",
+    "chains": [
+      { "chain": "avalanche", "protocols": ["pharaoh"] }
+    ]
+  }
+]
