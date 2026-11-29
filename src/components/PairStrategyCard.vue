@@ -95,18 +95,6 @@ const inRangeDensityUsd = computed(() => {
     return sum
 })
 
-// a position card asked to open its full value history (sparkline click). The
-// full-history chart is a later step; for now this ensures the card is opened in
-// the ladder so its expanded detail (incl. the sparkline) is visible. No-op if
-// already open. (Wiring to a dedicated history view comes with that build.)
-function onExpandHistory(id: string) {
-    if (!expanded.value.has(id)) {
-        const next = new Set(expanded.value)
-        next.add(id)
-        expanded.value = next
-    }
-}
-
 // which per-NFT rows are expanded (by position id)
 const expanded = ref<Set<string>>(new Set())
 function toggle(id: string) {
@@ -280,7 +268,7 @@ const avgDays = computed(() => {
              COLLAPSED (scannable). Multi-position pairs keep the ladder → click a
              token id to open that card expanded below. -->
         <div v-if="s.positionCount === 1 && allPositions.length === 1" class="single-card">
-            <LPPositionCard :position="allPositions[0]" :default-expanded="false" @expand-history="onExpandHistory" />
+            <LPPositionCard :position="allPositions[0]" :default-expanded="false" />
         </div>
         <PairRangeBar v-else :positions="allPositions" :open-ids="expanded" @toggle="toggle" />
 
@@ -312,8 +300,7 @@ const avgDays = computed(() => {
         <!-- open position detail cards — stacked BELOW the whole ladder, so the
          range SVG is never interrupted and several can be compared at once -->
         <div v-if="openPositions.length" class="open-cards">
-            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true"
-                @expand-history="onExpandHistory" />
+            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true" />
         </div>
     </div>
 </template>

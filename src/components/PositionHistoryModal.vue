@@ -1,0 +1,611 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import type { LPPosition } from '../types/positions'
+import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { useClaimsStore } from '../stores/claimsStore'
+import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
+
+/**
+ * PositionHistoryModal — the sparkline's "expand". A focused overlay for ONE
+ * position: value + unclaimed-fees over time (two lines, shared UTC-daily axis,
+ * in-range day markers) plus the reported history facts. Plots chartSeriesFor()
+ * — one objective point per UTC day, Pi-preferred, manual filling gaps — so the
+ * line is regular, not the lumpy every-refresh set.
+ *
+ * All REPORTED history (what happened), never projected. Dates are UTC (the
+ * series is UTC-bucketed to match the Pi), so labels agree with the buckets.
+ * Dependency-free inline SVG (house style), aria-label not SVG <title>.
+ */
+const props = defineProps<{ position: LPPosition }>()
+const emit = defineEmits<{ (e: 'close'): void }>()
+
+const history = usePositionHistoryStore()
+const claims = useClaimsStore()
+const p = computed(() => props.position)
+
+const series = computed(() => history.chartSeriesFor(p.value.chain, p.value.id))
+
+// Manual claim entries for this position (browser-only ledger). ts is in MILLIS
+// (claimsStore convention) — convert to seconds to compare against snapshot ts.
+// A claim is just realized income — it carries no fee/emission kind, so it folds
+// into the COMBINED unclaimed-income total below, never specifically into fees.
+// (Nudging a claim into the fee bucket made an emissions-only pool look like it
+// earned fee APR — which it doesn't.)
+const claimEntries = computed(() =>
+    (claims.entriesFor(p.value.chain, p.value.id) ?? []).map((e) => ({ tsSec: e.ts / 1000, usd: e.usd })),
+)
+// CUMULATIVE income earned as of a day's timestamp = everything still unclaimed
+// that day (fees + emissions, valued equally in USD) + everything harvested by
+// then. A harvest moves value unclaimed→claimed, so the sum doesn't dip — no
+// post-harvest cliff. Best-effort (ledger is browser-only; the Pi can't know your
+// harvests, so this folding happens here at display time). We read the unclaimed
+// total as fees+emissions so an emissions-only pool charts honestly and a claim
+// is never mis-attributed to fees.
+function cumulativeIncomeAt(snapTs: number, unclaimedTotal: number): number {
+    let claimedByThen = 0
+    for (const c of claimEntries.value) if (c.tsSec <= snapTs) claimedByThen += c.usd
+    return unclaimedTotal + claimedByThen
+}
+const pairLabel = computed(() => `${p.value.pool.token0.symbol} / ${p.value.pool.token1.symbol}`)
+
+// ── formatters (UTC dates — the series is UTC-bucketed) ──
+const fmtUsd = (n: number | null | undefined) =>
+    n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: n >= 1000 ? 0 : 2 })
+const fmtDay = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const fmtPct = (f: number | null) => (f == null ? '—' : (f >= 0 ? '+' : '') + (f * 100).toFixed(1) + '%')
+
+// ── chart geometry: TWO stacked panels sharing one UTC x-axis ──
+// PRIMARY (top): the capital story in dollars — value (liquidity) and total
+//   return (value + cumulative income), with a dotted breakeven line at principal.
+//   Profitable when total-return rides above breakeven.
+// SECONDARY (bottom): the income engine on its own small scale — cumulative income
+//   plus a dotted forward projection at the current run-rate. This accrual is what
+//   lifts total-return above value up top.
+// Both y-axes ZOOM to their data (so trend fills the height) but the zoom is
+// SOFTENED: a padding floor + a minimum visible dollar range keep a few-dollar
+// wiggle on a ~$1,200 position reading as small, not stretched into a cliff.
+const W = 640
+const PAD_L = 52, PAD_R = 10
+const plotW = W - PAD_L - PAD_R
+// top panel
+const TOP_T = 14, TOP_H = 150
+// bottom panel (gap between)
+const BOT_T = TOP_T + TOP_H + 30, BOT_H = 70
+const H = BOT_T + BOT_H + 24 // room for the x-axis labels under the bottom panel
+
+const PAD_FRAC = 0.28      // 28% headroom/footroom — generous, so noise isn't a cliff
+const MIN_SPAN_FRAC = 0.04 // min visible range = 4% of the band's magnitude…
+const MIN_SPAN_ABS = 5     // …but never tighter than $5, so tiny moves stay small
+
+// Padded [min,max] for a series, with a softened floor. A nearly-flat series is
+// given a band sized to its own magnitude (not a hairline) so it reads as "barely
+// moved," and every range gets at least PAD_FRAC headroom.
+function rangeFor(vals: number[], extra: number[] = []): { min: number; max: number } {
+    const all = [...vals, ...extra]
+    if (all.length === 0) return { min: 0, max: 1 }
+    let lo = Math.min(...all), hi = Math.max(...all)
+    const magnitude = Math.max(Math.abs(hi), Math.abs(lo), 1)
+    const minSpan = Math.max(magnitude * MIN_SPAN_FRAC, MIN_SPAN_ABS)
+    let span = hi - lo
+    if (span < minSpan) {               // too tight → widen symmetrically to the floor
+        const mid = (hi + lo) / 2
+        lo = mid - minSpan / 2
+        hi = mid + minSpan / 2
+        span = minSpan
+    }
+    const pad = span * PAD_FRAC
+    return { min: lo - pad, max: hi + pad }
+}
+// x maps over the FULL timeline incl. projected days (projDays extends the axis).
+function xAt(i: number, n: number, projDays = 0): number {
+    const total = (n - 1) + projDays
+    if (total <= 0) return PAD_L + plotW / 2
+    return PAD_L + (i / total) * plotW
+}
+// y within a given panel (top/bottom) for value v in range r.
+function yInPanel(v: number, r: { min: number; max: number }, top: number, h: number): number {
+    const span = r.max - r.min || 1
+    return top + h - ((v - r.min) / span) * h
+}
+function polyline(pts: { i: number; v: number }[], n: number, r: { min: number; max: number }, top: number, h: number, projDays = 0): string {
+    return pts.map((p) => `${xAt(p.i, n, projDays).toFixed(1)},${yInPanel(p.v, r, top, h).toFixed(1)}`).join(' ')
+}
+
+const chart = computed(() => {
+    const s = series.value
+    if (s.length === 0) return null
+    const n = s.length
+    const values = s.map((x) => x.valueUsd)
+    // CUMULATIVE income (unclaimed fees + emissions that day + harvested by then) so
+    // a harvest doesn't read as a crash. Rises monotonically. Fees and emissions are
+    // summed (valued equally) so an emissions-only pool charts honestly.
+    const income = s.map((x) => cumulativeIncomeAt(x.ts, x.unclaimedFeesUsd + (x.unclaimedEmissionsUsd ?? 0)))
+    // TOTAL RETURN = liquidity value + everything earned. Rides above value; the gap
+    // between the two lines IS your cumulative earnings.
+    const totalRet = s.map((x, i) => x.valueUsd + income[i])
+    // BREAKEVEN = principal (entry capital). Profitable when total-return > this.
+    const principal = s[s.length - 1].principalUsd ?? null
+
+    // ── PRIMARY panel range: value + total-return + the breakeven line all share it,
+    // so breakeven is always visible even if both lines sit above or below it.
+    const topExtra = principal != null ? [principal] : []
+    const topR = rangeFor([...values, ...totalRet], topExtra)
+
+    // ── SECONDARY panel: cumulative income + a forward projection at run-rate.
+    const rr = history.runRateFor(p.value.chain, p.value.id, principal, 0)
+    const lastIncome = income[income.length - 1]
+    const lastTs = s[s.length - 1].ts
+    // project ~ the span of history forward (min 3d, max 14d) so the dotted line has
+    // visible reach without dominating. Daily rate from the "since active" run-rate.
+    let projDays = 0
+    let projLine = ''
+    let projEndLabel = ''
+    if (rr && rr.annualUsd > 0) {
+        const histDays = Math.max(1, (lastTs - s[0].ts) / 86400)
+        projDays = Math.min(14, Math.max(3, Math.round(histDays)))
+        const dailyRate = rr.annualUsd / 365
+        const projEnd = lastIncome + dailyRate * projDays
+        // two points: last actual income → projected end (placed projDays beyond last)
+        const incRproj = rangeFor([...income, projEnd]) // widen bottom range to fit forecast
+        projLine = polyline(
+            [{ i: n - 1, v: lastIncome }, { i: (n - 1) + projDays, v: projEnd }],
+            n, incRproj, BOT_T, BOT_H, projDays,
+        )
+        projEndLabel = fmtUsd(projEnd)
+        // income line must share the SAME range as the projection so they align
+        return buildReturn(s, n, values, income, totalRet, topR, incRproj, principal, projDays, projLine, projEndLabel, rr)
+    }
+    // no projection (not unlocked / no run-rate): income on its own padded range
+    const incR = rangeFor(income)
+    return buildReturn(s, n, values, income, totalRet, topR, incR, principal, 0, '', '', null)
+})
+
+// Assembles the chart payload. Split out so the projection/no-projection branches
+// share one return shape (keeps the template's bindings identical either way).
+function buildReturn(
+    s: typeof series.value, n: number,
+    values: number[], income: number[], totalRet: number[],
+    topR: { min: number; max: number }, incR: { min: number; max: number },
+    principal: number | null, projDays: number, projLine: string, projEndLabel: string,
+    rr: ReturnType<typeof history.runRateFor>,
+) {
+    const breakevenY = principal != null ? yInPanel(principal, topR, TOP_T, TOP_H) : null
+    return {
+        // top panel
+        valueLine: polyline(values.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
+        returnLine: polyline(totalRet.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
+        breakevenY,
+        breakevenLabel: principal != null ? fmtUsd(principal) : '',
+        topMaxLabel: fmtUsd(topR.max), topMinLabel: fmtUsd(topR.min),
+        topMaxY: TOP_T + 3, topMinY: TOP_T + TOP_H,
+        // bottom panel
+        incomeLine: polyline(income.map((v, i) => ({ i, v })), n, incR, BOT_T, BOT_H, projDays),
+        projLine, projEndLabel, hasProj: projLine !== '',
+        projRateLabel: rr ? `${fmtUsd(rr.monthlyUsd)}/mo at current rate` : '',
+        botMaxLabel: fmtUsd(incR.max), botMinLabel: fmtUsd(Math.max(0, incR.min)),
+        botTop: BOT_T, botBottom: BOT_T + BOT_H,
+        incomePeakLabel: fmtUsd(Math.max(...income)),
+        // shared x-axis geometry
+        plotLeft: PAD_L, plotRight: W - PAD_R,
+        // in-range day dots ride the VALUE line in the top panel
+        dots: s.map((x, i) => ({
+            x: xAt(i, n, projDays),
+            y: yInPanel(x.valueUsd, topR, TOP_T, TOP_H),
+            inRange: x.inRange,
+            pi: x.source === 'pi',
+            label: `${fmtDay(x.ts)}: ${fmtUsd(x.valueUsd)}${x.inRange ? ' · in range' : ' · out'}${x.source === 'pi' ? '' : ' · manual'}`,
+        })),
+        first: s[0], last: s[s.length - 1],
+    }
+}
+
+// ── reported facts (from the latest charted point) ──
+const facts = computed(() => {
+    const s = series.value
+    if (s.length === 0) return null
+    const last = s[s.length - 1]
+    const inRangeDays = s.filter((x) => x.inRange).length
+    const totalDays = s.length
+    const piCount = s.filter((x) => x.source === 'pi').length
+    let entryPairPrice: number | null = null
+    if (last.entryValue0Usd != null && last.entryValue1Usd != null &&
+        last.depositedToken0 != null && last.depositedToken0 > 0 &&
+        last.depositedToken1 != null && last.depositedToken1 > 0) {
+        const p0 = last.entryValue0Usd / last.depositedToken0
+        const p1 = last.entryValue1Usd / last.depositedToken1
+        if (p1 > 0) entryPairPrice = p0 / p1
+    }
+    const driftPct = entryPairPrice != null && last.pairPrice != null && entryPairPrice > 0
+        ? last.pairPrice / entryPairPrice - 1 : null
+    const ilFrac = entryPairPrice != null && last.pairPrice != null
+        ? divergenceLossFromPrices(entryPairPrice, last.pairPrice) : null
+    const pnl = last.principalUsd != null && last.valueUsd != null
+        ? totalPnl(last.principalUsd, last.valueUsd) : null
+    const inRangePct = totalDays > 0 ? inRangeDays / totalDays : null
+    // pre-format display strings here so the template does NO nullable arithmetic
+    // (strict Volar won't carry v-if narrowing into nested interpolations reliably).
+    return {
+        inRangeDays, totalDays, piCount, manualCount: totalDays - piCount,
+        inRangeLabel: `${inRangeDays}/${totalDays} days`,
+        inRangePctLabel: inRangePct != null ? `${(inRangePct * 100).toFixed(0)}% of logged days` : '',
+        driftLabel: driftPct != null ? fmtPct(driftPct) : null,
+        ilLabel: ilFrac != null ? `${(ilFrac * 100).toFixed(2)}%` : null,
+        ilNeg: ilFrac != null && ilFrac < 0,
+        pnlLabel: pnl && pnl.pct != null ? fmtPct(pnl.pct) : null,
+        pnlNeg: pnl != null && pnl.abs < 0,
+        pnlPos: pnl != null && pnl.abs >= 0,
+        sourceLabel: `${piCount} daily · ${totalDays - piCount} manual`,
+        lastValueLabel: fmtUsd(last.valueUsd),
+        // unclaimed income breakdown — name only the streams that are actually
+        // nonzero so an emissions-only pool reads "emissions", not "$0 fees".
+        lastIncomeLabel: unclaimedIncomeLabel(last.unclaimedFeesUsd, last.unclaimedEmissionsUsd ?? 0),
+    }
+})
+
+// Builds the "unclaimed …" subline for the Value-now fact. Shows whichever of
+// fees / emissions is nonzero; both if both; falls back to "$0" when neither.
+function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
+    const parts: string[] = []
+    if (feesUsd > 0.005) parts.push(`fees ${fmtUsd(feesUsd)}`)
+    if (emisUsd > 0.005) parts.push(`emissions ${fmtUsd(emisUsd)}`)
+    return parts.length ? parts.join(' · ') : 'none'
+}
+</script>
+
+<template>
+    <div class="hm-backdrop" @click.self="emit('close')">
+        <div class="hm-panel" role="dialog" aria-modal="true" :aria-label="`${pairLabel} history`">
+            <header class="hm-head">
+                <div>
+                    <strong>{{ pairLabel }}</strong>
+                    <span class="subtle num"> #{{ p.id }}</span>
+                </div>
+                <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
+            </header>
+
+            <template v-if="chart && facts">
+                <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
+                    :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`">
+                    <!-- ── PRIMARY panel: value, total return, breakeven ── -->
+                    <!-- panel frame (faint top & bottom rules) -->
+                    <line :x1="chart.plotLeft" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMaxY"
+                        class="hm-grid" />
+                    <line :x1="chart.plotLeft" :y1="chart.topMinY" :x2="chart.plotRight" :y2="chart.topMinY"
+                        class="hm-grid" />
+                    <text :x="chart.plotLeft - 6" :y="chart.topMaxY + 3" text-anchor="end" class="hm-axis-y">{{
+                        chart.topMaxLabel }}</text>
+                    <text :x="chart.plotLeft - 6" :y="chart.topMinY" text-anchor="end" class="hm-axis-y">{{
+                        chart.topMinLabel }}</text>
+                    <!-- breakeven (principal): profitable when total-return rides above this -->
+                    <template v-if="chart.breakevenY != null">
+                        <line :x1="chart.plotLeft" :y1="chart.breakevenY" :x2="chart.plotRight" :y2="chart.breakevenY"
+                            class="hm-breakeven" />
+                        <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
+                            class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
+                    </template>
+                    <polyline :points="chart.valueLine" class="hm-line-value" />
+                    <polyline :points="chart.returnLine" class="hm-line-return" />
+                    <circle v-for="(d, i) in chart.dots" :key="i" :cx="d.x" :cy="d.y" :r="d.pi ? 3 : 2.4"
+                        :class="d.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="d.label" />
+
+                    <!-- ── SECONDARY panel: cumulative income + run-rate projection ── -->
+                    <text :x="chart.plotLeft" :y="chart.botTop - 8" text-anchor="start" class="hm-panel-label">Income
+                        earned (fees +
+                        emissions)</text>
+                    <line :x1="chart.plotLeft" :y1="chart.botTop" :x2="chart.plotRight" :y2="chart.botTop"
+                        class="hm-grid" />
+                    <line :x1="chart.plotLeft" :y1="chart.botBottom" :x2="chart.plotRight" :y2="chart.botBottom"
+                        class="hm-grid" />
+                    <text :x="chart.plotLeft - 6" :y="chart.botTop + 3" text-anchor="end" class="hm-axis-y">{{
+                        chart.botMaxLabel }}</text>
+                    <text :x="chart.plotLeft - 6" :y="chart.botBottom" text-anchor="end" class="hm-axis-y">{{
+                        chart.botMinLabel }}</text>
+                    <polyline v-if="chart.hasProj" :points="chart.projLine" class="hm-line-proj" />
+                    <polyline :points="chart.incomeLine" class="hm-line-fee" />
+
+                    <!-- shared UTC x-axis -->
+                    <text :x="chart.plotLeft" :y="H - 6" text-anchor="start" class="hm-axis">{{ fmtDay(chart.first.ts)
+                        }}</text>
+                    <text :x="W - PAD_R" :y="H - 6" text-anchor="end" class="hm-axis">{{ fmtDay(chart.last.ts) }}
+                        (UTC)</text>
+                </svg>
+
+                <div class="hm-legend subtle">
+                    <span class="hm-key hm-key-return">Total return</span>
+                    <span class="hm-key hm-key-value">Value</span>
+                    <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
+                    <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
+                    <span class="hm-key hm-key-in">● in-range day</span>
+                    <span class="hm-basis">{{ facts.sourceLabel }}</span>
+                </div>
+
+                <div class="hm-facts">
+                    <div class="hm-fact">
+                        <span class="hm-fact-label">In range</span>
+                        <strong>{{ facts.inRangeLabel }}</strong>
+                        <span class="sub">{{ facts.inRangePctLabel }}</span>
+                    </div>
+                    <div class="hm-fact" v-if="facts.driftLabel != null">
+                        <span class="hm-fact-label">Drift from entry</span>
+                        <strong>{{ facts.driftLabel }}</strong>
+                        <span class="sub">pair price vs open</span>
+                    </div>
+                    <div class="hm-fact" v-if="facts.ilLabel != null">
+                        <span class="hm-fact-label">Divergence (IL)</span>
+                        <strong :class="{ neg: facts.ilNeg }">{{ facts.ilLabel }}</strong>
+                        <span class="sub">vs holding</span>
+                    </div>
+                    <div class="hm-fact" v-if="facts.pnlLabel != null">
+                        <span class="hm-fact-label">P&amp;L</span>
+                        <strong :class="{ neg: facts.pnlNeg, pos: facts.pnlPos }">{{ facts.pnlLabel }}</strong>
+                        <span class="sub">all-in vs entry</span>
+                    </div>
+                    <div class="hm-fact">
+                        <span class="hm-fact-label">Value now</span>
+                        <strong>{{ facts.lastValueLabel }}</strong>
+                        <span class="sub">unclaimed {{ facts.lastIncomeLabel }}</span>
+                    </div>
+                </div>
+                <p class="subtle hm-note">
+                    Top: total return (liquidity value + all income) vs. value alone — the gap between them is
+                    what you've earned, and the position is net profitable once total return rises above the
+                    dotted breakeven (your principal). Bottom: cumulative income (unclaimed fees + emissions,
+                    valued equally, plus logged harvests), with a dotted forward projection at the current
+                    run-rate — the only forward-looking element here; everything else is reported history. One
+                    objective point per UTC day (a manual refresh fills a day the daily snapshot missed). A claim
+                    counts as income, never specifically as a fee, and the projection only knows harvests you've
+                    logged. In-range days are reported history, not a prediction of how a new range would behave.
+                </p>
+            </template>
+
+            <p v-else class="subtle hm-empty">
+                No history yet for this position. It fills in as daily snapshots accumulate.
+            </p>
+        </div>
+    </div>
+</template>
+
+<style scoped>
+.hm-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    background: color-mix(in srgb, #000 55%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+
+.hm-panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 20px;
+    width: 100%;
+    max-width: 700px;
+    max-height: 90vh;
+    overflow: auto;
+    box-shadow: 0 10px 40px color-mix(in srgb, #000 40%, transparent);
+}
+
+.hm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+}
+
+.hm-head strong {
+    font-size: 15px;
+}
+
+.hm-close {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    padding: 2px 9px;
+    line-height: 1.4;
+}
+
+.hm-close:hover {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
+}
+
+.hm-svg {
+    display: block;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+}
+
+/* top panel: total return is the headline (solid gold); value is the reference
+   (thinner, muted). The vertical gap between them is cumulative earnings. */
+.hm-line-return {
+    fill: none;
+    stroke: var(--gold);
+    stroke-width: 2;
+}
+
+.hm-line-value {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.4;
+    opacity: 0.8;
+}
+
+/* breakeven at principal — faint neutral dashed reference */
+.hm-breakeven {
+    stroke: var(--muted);
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+    opacity: 0.5;
+}
+
+.hm-breakeven-label {
+    font-size: 9px;
+    fill: var(--muted);
+    opacity: 0.8;
+}
+
+/* bottom panel: income solid green; projection the same green, dotted, forward */
+.hm-line-fee {
+    fill: none;
+    stroke: var(--green);
+    stroke-width: 1.6;
+}
+
+.hm-line-proj {
+    fill: none;
+    stroke: var(--green);
+    stroke-width: 1.4;
+    stroke-dasharray: 2 3;
+    opacity: 0.6;
+}
+
+.hm-panel-label {
+    font-size: 9.5px;
+    fill: var(--muted);
+    opacity: 0.85;
+    letter-spacing: 0.02em;
+}
+
+.hm-dot-in {
+    fill: var(--green);
+}
+
+.hm-dot-out {
+    fill: var(--muted);
+    opacity: 0.6;
+}
+
+.hm-axis {
+    font-size: 10px;
+    fill: var(--muted);
+}
+
+.hm-axis-y {
+    font-size: 9.5px;
+    fill: var(--muted);
+    opacity: 0.75;
+}
+
+.hm-grid {
+    stroke: var(--line);
+    stroke-width: 1;
+    opacity: 0.35;
+}
+
+.hm-legend {
+    display: flex;
+    gap: 14px;
+    margin-top: 6px;
+    font-size: 10.5px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.hm-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.hm-key::before {
+    content: '';
+    width: 12px;
+    height: 2px;
+    display: inline-block;
+}
+
+.hm-key-return::before {
+    background: var(--gold);
+}
+
+.hm-key-value::before {
+    background: var(--muted);
+}
+
+.hm-key-fee::before {
+    background: var(--green);
+}
+
+.hm-key-proj::before {
+    background: var(--green);
+    opacity: 0.6;
+    height: 0;
+    border-top: 1.5px dotted var(--green);
+}
+
+.hm-key-proj {
+    opacity: 0.8;
+}
+
+.hm-key-in::before {
+    content: none;
+}
+
+.hm-key-in {
+    color: var(--green);
+}
+
+.hm-key em {
+    font-style: normal;
+    opacity: 0.7;
+}
+
+.hm-basis {
+    margin-left: auto;
+    color: var(--muted);
+}
+
+.hm-facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 10px 16px;
+    margin-top: 14px;
+    font-size: 13px;
+}
+
+.hm-fact-label {
+    display: block;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.hm-fact strong {
+    font-size: 14px;
+}
+
+.hm-fact strong.neg {
+    color: var(--amber);
+}
+
+.hm-fact strong.pos {
+    color: var(--green);
+}
+
+.hm-fact .sub {
+    display: block;
+    font-size: 10px;
+    color: var(--muted);
+}
+
+.hm-note {
+    font-size: 10.5px;
+    margin: 12px 0 0;
+    line-height: 1.5;
+}
+
+.hm-empty {
+    padding: 24px;
+    text-align: center;
+    font-size: 13px;
+}
+</style>

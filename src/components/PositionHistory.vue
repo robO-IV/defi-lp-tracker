@@ -7,7 +7,7 @@ import {
 } from '../services/rebalanceMath'
 
 /**
- * PositionHistoryView — reads the v5 snapshot log (positionHistoryStore) and
+ * PositionHistory — reads the v5 snapshot log (positionHistoryStore) and
  * shows (1) a portfolio headline chart: total value + unclaimed-fee value across
  * the logged days, with in-range days marked; and (2) a per-position drilldown
  * (pick a position → its value, fee accrual, in-range days, and drift replayed
@@ -30,7 +30,10 @@ const positions = usePositionsStore()
 // ── formatters (house style) ──
 const fmtUsd = (n: number | null | undefined) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: n >= 1000 ? 0 : 2 })
-const fmtDay = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+// History is a UTC-daily series (bucketed at 00:00 UTC to match the Pi), so its
+// axis labels are UTC too — otherwise a 00:00-UTC point would show as the viewer's
+// "yesterday evening" and disagree with the bucket it belongs to.
+const fmtDay = (ts: number) => new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
 const fmtPct = (f: number | null) => (f == null ? '—' : (f >= 0 ? '+' : '') + (f * 100).toFixed(1) + '%')
 
 // ── portfolio series ──

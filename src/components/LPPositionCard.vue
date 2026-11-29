@@ -6,9 +6,11 @@ import { tickToPrice } from '../services/positionCalculator'
 
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import Sparkline from './Sparkline.vue'
+import PositionHistoryModal from './PositionHistoryModal.vue'
 const history = usePositionHistoryStore()
 
-const emit = defineEmits<{ (e: 'expand-history', id: string): void }>()
+// self-contained history modal, opened by the sparkline click
+const showHistory = ref(false)
 
 // ── in-context history sparkline (GATED like heat) ──
 // Shows only once the position is UNLOCKED (≥2 in-range days in 7d) — the same
@@ -57,29 +59,56 @@ const densityPerTick = computed(() => {
   return p.value.currentValueUsd / span
 })
 
-// annualized fee APR (lifetime fees ÷ principal ÷ age)
+// annualized fee APR (true swap fees ÷ principal ÷ age). Uses ONLY fees.totalUsd
+// (unclaimed swap fees). Manually-logged claims are NOT added here: a claim carries
+// no fee/emission kind, and folding harvests in made an emissions-only pool's PHAR
+// harvest read as fee APR. Claims are tracked as realized income (realizedIncomeUsd),
+// not attributed to fees.
 const feeAprPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd <= 0) return null
   const days = Math.max(1 / 24, (Date.now() / 1000 - p.value.createdAtTimestamp) / 86400)
-  const lifetimeFees = (p.value.fees.totalUsd ?? 0) + totalClaimedUsd.value
+  const lifetimeFees = p.value.fees.totalUsd ?? 0
   return (lifetimeFees / p.value.principalUsd) * (365 / days) * 100
 })
 
 // annualized emissions APR (unclaimed rewards ÷ principal ÷ age) — the position
-// analogue of the pair card's emissionsAprPct. Distinct from emissionsYieldPct,
-// which is a LIFETIME yield %, not annualized.
+// analogue of the pair card's emissionsAprPct. The CURRENT unclaimed rate; the
+// lifetime, all-streams figure is totalYieldAprPct.
 const emissionsAprPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd <= 0) return null
   const days = Math.max(1 / 24, (Date.now() / 1000 - p.value.createdAtTimestamp) / 86400)
   return (rewardsUsd.value / p.value.principalUsd) * (365 / days) * 100
 })
 
-// Mirror the pair card: show Fee APR only when the position actually earns fees;
-// an emissions-only correlated pair's "Fee APR 0.0%" is noise. When fees are ~0,
-// the emissions APR leads instead. (FEE_EPS matches PairStrategyCard's $0.005.)
+// Mirror the pair card: show Fee APR only when the position actually earns swap
+// fees; an emissions-only correlated pair's "Fee APR 0.0%" is noise. When fees are
+// ~0, the emissions APR leads instead. (FEE_EPS matches PairStrategyCard's $0.005.)
+// Judged on true swap fees ONLY — a logged harvest (which could be emissions) must
+// not flip an emissions-only pool into showing a Fee APR.
 const FEE_EPS = 0.005
-const hasFeeEarnings = computed(() => ((p.value.fees.totalUsd ?? 0) + totalClaimedUsd.value) > FEE_EPS)
+const hasFeeEarnings = computed(() => (p.value.fees.totalUsd ?? 0) > FEE_EPS)
 const showFeeApr = computed(() => hasFeeEarnings.value || (feeAprPct.value ?? 0) > 0.05)
+
+// BLENDED total-yield APR — all income streams as one lifetime number, the
+// apples-to-apples figure against a DEX UI's "lifetime APR". Per-stream APRs above
+// each read a single CURRENT unclaimed rate (what's accruing now); this folds in
+// everything the position has earned: unclaimed fees + unclaimed rewards + every
+// logged harvest (claimed, kind-agnostic — a claim is realized income whatever its
+// source). Annualized over position age. This is where claimed harvests re-enter
+// the rate math after the Fee-APR fix pulled them out — otherwise harvested PHAR
+// would vanish from every APR and the number would read far below the DEX's.
+const totalYieldAprPct = computed(() => {
+  if (p.value.principalUsd == null || p.value.principalUsd <= 0) return null
+  const days = Math.max(1 / 24, (Date.now() / 1000 - p.value.createdAtTimestamp) / 86400)
+  const lifetimeIncome = (p.value.fees.totalUsd ?? 0) + rewardsUsd.value + totalClaimedUsd.value
+  return (lifetimeIncome / p.value.principalUsd) * (365 / days) * 100
+})
+// Only worth showing once there's real income to annualize (and it differs from a
+// per-stream APR enough to add signal rather than noise).
+const showTotalYieldApr = computed(() =>
+  totalYieldAprPct.value != null &&
+  ((p.value.fees.totalUsd ?? 0) + rewardsUsd.value + totalClaimedUsd.value) > FEE_EPS,
+)
 
 // projected revenue run-rates (null if not unlocked)
 const projSince = computed(() => history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 0))
@@ -125,7 +154,8 @@ const entryDate = computed(() =>
   new Date(p.value.createdAtTimestamp * 1000).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }),
 )
 
-// ── Manual claimed-fee ledger (now centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
+// ── Manual claims ledger (harvested income — fees or emissions, kind-agnostic;
+// centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
 const claims = useClaimsStore()
 const newClaimInput = ref<string>('')
 const ledgerOpen = ref(false)
@@ -165,17 +195,15 @@ const hasFees = computed(() => (p.value.fees.totalUsd ?? 0) > 0)
 const rewardsUsd = computed(() =>
   p.value.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0),
 )
-const emissionsYieldPct = computed(() => {
-  if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
-  return (rewardsUsd.value / p.value.principalUsd) * 100
-})
 const hasRewards = computed(() => p.value.rewards.length > 0)
 
 // Total UNCOLLECTED (harvestable now) = unclaimed fees + unclaimed rewards. The
 // headline "what can I collect" figure; broken out separately in the expanded view.
 const uncollectedUsd = computed(() => (p.value.fees.totalUsd ?? 0) + rewardsUsd.value)
 
-// Total return: (unclaimed fees + manually-logged claimed fees + capital appreciation) ÷ principal.
+// Total return: (unclaimed fees + unclaimed rewards + manually-logged claims +
+// capital appreciation) ÷ principal. A grand total, so claim kind doesn't matter
+// here — a logged harvest is realized income whether it was fees or emissions.
 const totalReturnPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
   const unclaimed = p.value.fees.totalUsd ?? 0
@@ -278,6 +306,15 @@ const currentSplit = computed(() => {
           <span class="num edge right">{{ fmtPrice(priceUpper) }}</span>
         </div>
         <p v-else class="subtle closed-range num">Closed · ticks {{ p.tickLower }} → {{ p.tickUpper }}</p>
+        <!-- current composition: the complement to where price sits in the range.
+             As price drifts toward an edge, the mix tilts into that token. Dollar
+             split on hover; the at-a-glance percentages sit under the bar. -->
+        <div v-if="currentSplit" class="composition num" aria-label="Current token composition"
+          :title="`${fmtUsd(currentSplit.v0)} ${p.pool.token0.symbol} · ${fmtUsd(currentSplit.v1)} ${p.pool.token1.symbol}`">
+          <span class="comp-seg">{{ currentSplit.pct0.toFixed(0) }}% {{ p.pool.token0.symbol }}</span>
+          <span class="comp-dot">·</span>
+          <span class="comp-seg">{{ currentSplit.pct1.toFixed(0) }}% {{ p.pool.token1.symbol }}</span>
+        </div>
       </div>
     </div>
 
@@ -288,7 +325,7 @@ const currentSplit = computed(() => {
          then, a hint announces the feature. -->
       <div v-if="sparkShown" class="earn-row num">
         <!-- history (sparkline, click to expand) -->
-        <button class="spark" @click="emit('expand-history', p.id)" :aria-label="`Open value history for #${p.id}`">
+        <button class="spark" @click="showHistory = true" :aria-label="`Open value history for #${p.id}`">
           <Sparkline :values="sparkValues" :in-range="sparkInRange" :width="104" :height="26"
             :aria-label="`Value history, ${sparkFact}`" />
           <span class="sk-fact">{{ sparkFact }}</span>
@@ -347,15 +384,20 @@ const currentSplit = computed(() => {
       <div class="group">
         <div class="group-label">Yield &amp; concentration</div>
         <dl class="grid3 num">
+          <div v-if="showTotalYieldApr && totalYieldAprPct != null" class="cell">
+            <dt>Total yield APR</dt>
+            <dd class="pos">{{ totalYieldAprPct.toFixed(1) }}%</dd>
+            <dd class="sub">lifetime · all income incl. claimed</dd>
+          </div>
           <div v-if="feeAprPct != null && showFeeApr" class="cell">
             <dt>Fee APR</dt>
             <dd :class="{ pos: feeAprPct > 0 }">{{ feeAprPct.toFixed(1) }}%</dd>
-            <dd class="sub">annualized, lifetime</dd>
+            <dd class="sub">current unclaimed rate</dd>
           </div>
           <div v-if="emissionsAprPct != null && emissionsAprPct > 0" class="cell">
             <dt>Emissions APR</dt>
             <dd class="pos">{{ emissionsAprPct.toFixed(1) }}%</dd>
-            <dd class="sub">annualized<template v-if="!showFeeApr"> · this position's yield</template></dd>
+            <dd class="sub">current unclaimed rate</dd>
           </div>
           <div v-if="hasRewards" class="cell">
             <dt>Rewards (unclaimed)</dt>
@@ -364,8 +406,7 @@ const currentSplit = computed(() => {
               {{p.rewards.map((r) => `${r.amount.toLocaleString('en-US', {
                 maximumFractionDigits: r.amount >= 100 ? 2 :
                   4
-              })}
-              ${r.symbol}`).join(' · ')}}
+              })} ${r.symbol}`).join(' · ')}}
             </dd>
           </div>
           <div class="cell">
@@ -381,8 +422,7 @@ const currentSplit = computed(() => {
               </button>
             </dd>
             <dd v-if="claimEntries.length" class="sub">{{ claimEntries.length }} {{ claimEntries.length === 1 ? 'entry'
-              :
-              'entries' }}</dd>
+              : 'entries' }}</dd>
           </div>
         </dl>
         <div v-if="ledgerOpen" class="claims-ledger">
@@ -402,25 +442,10 @@ const currentSplit = computed(() => {
         </div>
       </div>
 
-      <!-- GROUP 3 — Composition (the range bar itself lives in the scan row above) -->
-      <div v-if="currentSplit || (emissionsYieldPct != null && emissionsYieldPct > 0)" class="group">
-        <div class="group-label">Composition</div>
-        <dl class="grid2 num">
-          <div v-if="currentSplit" class="cell">
-            <dt>Current composition</dt>
-            <dd class="sub">
-              {{ fmtUsd(currentSplit.v0) }} {{ p.pool.token0.symbol }} ({{ currentSplit.pct0.toFixed(0) }}%) ·
-              {{ fmtUsd(currentSplit.v1) }} {{ p.pool.token1.symbol }} ({{ currentSplit.pct1.toFixed(0) }}%)
-            </dd>
-          </div>
-          <div v-if="emissionsYieldPct != null && emissionsYieldPct > 0" class="cell">
-            <dt>Emissions yield (lifetime)</dt>
-            <dd class="pos">{{ emissionsYieldPct.toFixed(2) }}%</dd>
-            <dd class="sub">unclaimed rewards ÷ principal</dd>
-          </div>
-        </dl>
-      </div>
     </div><!-- /card-body -->
+
+    <!-- history overlay (opened by the sparkline click; self-contained) -->
+    <PositionHistoryModal v-if="showHistory" :position="p" @close="showHistory = false" />
   </article>
 </template>
 
@@ -552,6 +577,38 @@ header {
 .closed-range {
   margin: 12px 0 4px;
   font-size: 12.5px;
+}
+
+/* current composition — sits directly under the range bar as its complement.
+   The bar shows WHERE price is in the range; this shows the MIX that position
+   implies. Muted and compact so it reads as a caption, not a headline number. */
+.composition {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: default;
+}
+
+.comp-seg {
+  white-space: nowrap;
+}
+
+.comp-dot {
+  opacity: 0.5;
+}
+
+.top-right .composition {
+  align-self: stretch;
+  justify-content: flex-end;
+}
+
+@container (max-width: 560px) {
+  .top-right .composition {
+    justify-content: flex-start;
+  }
 }
 
 .metrics {
