@@ -4,6 +4,8 @@ import type { PairStrategy, PairTier } from '../stores/positionsStore'
 import type { LPPosition } from '../types/positions'
 import LPPositionCard from './LPPositionCard.vue'
 import PairRangeBar from './PairRangeBar.vue'
+import Sparkline from './Sparkline.vue'
+import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 
 const props = defineProps<{ strategy: PairStrategy }>()
@@ -12,6 +14,28 @@ const history = usePositionHistoryStore()
 
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
+
+// ── detail collapse: the headline scan row is always visible; the deep metrics /
+// history / projection / variants live behind the caret. The pair card is the
+// primary unit now, so it stays mounted — only its DETAIL collapses.
+const expandedPair = ref(true)
+
+// ── pair history sparkline (value trail, summed across the pair's positions) ──
+// Uses the new pairDailyFor getter: one Pi-preferred point per UTC day, summed.
+const pairDaily = computed(() => history.pairDailyFor(pairKeys.value))
+const sparkShown = computed(() => pairDaily.value.length >= 2)
+const sparkValues = computed(() => pairDaily.value.map((d) => d.valueUsd))
+const sparkInRange = computed(() => pairDaily.value.map((d) => d.inRange))
+const sparkFact = computed(() => {
+    const d = pairDaily.value
+    if (d.length < 2) return ''
+    const first = d[0].valueUsd, last = d[d.length - 1].valueUsd
+    const chg = first > 0 ? (last / first - 1) * 100 : 0
+    const inRangeDays = d.filter((x) => x.inRange).length
+    return `${d.length}d · ${chg >= 0 ? '+' : ''}${chg.toFixed(1)}% value · in range ${inRangeDays}/${d.length}`
+})
+// opens the pair history modal (built next); self-contained like the LP card
+const showPairHistory = ref(false)
 
 // Show Fee APR only when the pair actually earns fees. For an emissions-only
 // correlated pair (0 swap fees), "Fee APR 0.0%" is noise — the emissions rate
@@ -68,15 +92,25 @@ const fmtDaysAgo = (d: number | null) =>
 // Only unlocked positions contribute (runRateFor returns null otherwise).
 function pairProjection(windowDays: number): {
     annualUsd: number; monthlyUsd: number
-    feeAnnualUsd: number; emissionsAnnualUsd: number; contributing: number
+    feeAnnualUsd: number; emissionsAnnualUsd: number; claimedAnnualUsd: number; contributing: number
 } | null {
-    let annual = 0, feeAnnual = 0, emisAnnual = 0, contributing = 0
+    let annual = 0, feeAnnual = 0, emisAnnual = 0, claimedAnnual = 0, contributing = 0
     for (const p of allPositions.value) {
         const rr = history.runRateFor(p.chain, p.id, p.principalUsd ?? null, windowDays)
-        if (rr) { annual += rr.annualUsd; feeAnnual += rr.feeAnnualUsd; emisAnnual += rr.emissionsAnnualUsd; contributing++ }
+        if (rr) {
+            annual += rr.annualUsd
+            feeAnnual += rr.feeAnnualUsd
+            emisAnnual += rr.emissionsAnnualUsd
+            claimedAnnual += rr.claimedAnnualUsd
+            contributing++
+        }
     }
     if (contributing === 0) return null
-    return { annualUsd: annual, monthlyUsd: annual / 12, feeAnnualUsd: feeAnnual, emissionsAnnualUsd: emisAnnual, contributing }
+    return {
+        annualUsd: annual, monthlyUsd: annual / 12,
+        feeAnnualUsd: feeAnnual, emissionsAnnualUsd: emisAnnual, claimedAnnualUsd: claimedAnnual,
+        contributing,
+    }
 }
 const projSinceActive = computed(() => pairProjection(0))
 const proj7 = computed(() => pairProjection(7))
@@ -160,113 +194,164 @@ const avgDays = computed(() => {
 
 <template>
     <div class="pair-strategy">
-        <!-- pair header -->
-        <div class="pair-head">
-            <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
-            <span class="pos-count num">{{ s.positionCount }} positions</span>
-            <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
+        <!-- ── HEADLINE scan row (always visible) ── identity + the four scan
+             numbers (value · total return · uncollected · in-range) + the pair
+             value sparkline. Mirrors the LP position card one level up. -->
+        <div class="pair-scan">
+            <div class="pair-scan-left">
+                <div class="pair-head">
+                    <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
+                    <span class="pos-count num">{{ s.positionCount }} pos</span>
+                    <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
+                </div>
+                <div class="pair-hl num">
+                    <div class="phl">
+                        <span class="phl-cap">Value</span>
+                        <span class="phl-val">{{ fmtUsd(s.currentValueUsd) }}</span>
+                    </div>
+                    <div class="phl">
+                        <span class="phl-cap">Total return</span>
+                        <span class="phl-pct"
+                            :class="{ pos: (s.totalReturnPct ?? 0) > 0, neg: (s.totalReturnPct ?? 0) < 0 }">{{
+                            fmtPct(s.totalReturnPct) }}</span>
+                    </div>
+                    <div v-if="s.unclaimedPlusRewardsUsd > 0" class="phl">
+                        <span class="phl-cap">Uncollected</span>
+                        <span class="phl-amt">{{ fmtUsd(s.unclaimedPlusRewardsUsd) }}</span>
+                    </div>
+                    <div v-if="s.pctInRange != null" class="phl">
+                        <span class="phl-cap">In range</span>
+                        <span class="phl-amt">{{ fmtPct(s.pctInRange) }}</span>
+                    </div>
+                </div>
+            </div>
+            <div class="pair-scan-right">
+                <button class="pair-caret" @click="expandedPair = !expandedPair" :aria-expanded="expandedPair"
+                    :aria-label="expandedPair ? 'Hide pair details' : 'Show pair details'">
+                    {{ expandedPair ? '▾ details' : '▸ details' }}
+                </button>
+                <button v-if="sparkShown" class="pair-spark" @click="showPairHistory = true"
+                    :aria-label="`Open pair history — ${sparkFact}`">
+                    <Sparkline :values="sparkValues" :in-range="sparkInRange" :width="132" :height="30"
+                        :aria-label="`Pair value history, ${sparkFact}`" />
+                    <span class="pair-sk-fact">{{ sparkFact }}</span>
+                </button>
+                <p v-else class="pair-spark-locked subtle">History appears once ≥2 daily snapshots accumulate</p>
+            </div>
         </div>
 
-        <!-- pair summary metrics -->
-        <div class="pair-metrics num">
-            <div>
-                <span class="label">Value</span> {{ fmtUsd(s.currentValueUsd) }}
-                <span class="sub">principal {{ fmtUsd(s.principalUsd) }}</span>
-            </div>
-            <div>
-                <span class="label">P&amp;L</span>
-                <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
-                    }}</span>
-                <span class="sub">capital only</span>
-            </div>
-            <div>
-                <span class="label">Total return</span>
-                <span :class="{ pos: (s.totalReturnPct ?? 0) > 0, neg: (s.totalReturnPct ?? 0) < 0 }">{{
-                    fmtPct(s.totalReturnPct) }}</span>
-                <span class="sub">incl. fees + emissions</span>
-            </div>
-            <div>
-                <span class="label">Fees (unclaimed · claimed)</span>
-                {{ fmtUsd(s.unclaimedFeesUsd) }} · {{ fmtUsd(s.claimedUsd) }}
-                <span v-if="unclaimedFeeAssets.length" class="sub qty">{{ qtyLabel(unclaimedFeeAssets) }}</span>
-                <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions<template
-                        v-if="unclaimedEmissionAssets.length"> · {{ qtyLabel(unclaimedEmissionAssets)
-                        }}</template></span>
-            </div>
-            <!-- Fee APR: suppressed when there are no fees — an emissions-only pair's
+        <!-- ── DETAIL (behind the caret) ── -->
+        <div v-if="expandedPair" class="pair-detail">
+            <!-- pair summary metrics -->
+            <div class="pair-metrics num">
+                <div>
+                    <span class="label">Value</span> {{ fmtUsd(s.currentValueUsd) }}
+                    <span class="sub">principal {{ fmtUsd(s.principalUsd) }}</span>
+                </div>
+                <div>
+                    <span class="label">P&amp;L</span>
+                    <span :class="{ pos: s.pnlUsd > 0, neg: s.pnlUsd < 0 }">{{ fmtUsd(s.pnlUsd) }} {{ fmtPct(s.pnlPct)
+                        }}</span>
+                    <span class="sub">capital only</span>
+                </div>
+                <div>
+                    <span class="label">Total return</span>
+                    <span :class="{ pos: (s.totalReturnPct ?? 0) > 0, neg: (s.totalReturnPct ?? 0) < 0 }">{{
+                        fmtPct(s.totalReturnPct) }}</span>
+                    <span class="sub">incl. fees + emissions</span>
+                </div>
+                <div>
+                    <span class="label">Fees (unclaimed · claimed)</span>
+                    {{ fmtUsd(s.unclaimedFeesUsd) }} · {{ fmtUsd(s.claimedUsd) }}
+                    <span v-if="unclaimedFeeAssets.length" class="sub qty">{{ qtyLabel(unclaimedFeeAssets) }}</span>
+                    <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions<template
+                            v-if="unclaimedEmissionAssets.length"> · {{ qtyLabel(unclaimedEmissionAssets)
+                            }}</template></span>
+                </div>
+                <!-- Fee APR: suppressed when there are no fees — an emissions-only pair's
                  value is its emissions rate, so showing "0.0%" is noise. -->
-            <div v-if="showFeeApr">
-                <span class="label">Fee APR</span>
-                <span class="pos">{{ fmtApr(s.feeAprPct) }}</span>
-                <span class="sub">annualized</span>
+                <div v-if="showFeeApr">
+                    <span class="label">Fee APR</span>
+                    <span class="pos">{{ fmtApr(s.feeAprPct) }}</span>
+                    <span class="sub">annualized</span>
+                </div>
+                <div v-if="(s.emissionsAprPct ?? 0) > 0">
+                    <span class="label">Emissions APR</span>
+                    <span class="pos">{{ fmtApr(s.emissionsAprPct) }}</span>
+                    <span class="sub">annualized<template v-if="!showFeeApr"> · this pair's yield</template></span>
+                </div>
+                <div>
+                    <span class="label">Earned (realized)</span>
+                    {{ fmtPct(realizedPct) }}
+                    <span class="sub">
+                        {{ fmtUsd(s.unclaimedPlusRewardsUsd) }}<template v-if="avgDays != null"> over ~{{
+                            fmtDays(avgDays)
+                            }}</template>
+                    </span>
+                </div>
+                <div>
+                    <span class="label">In range (now)</span> {{ fmtPct(s.pctInRange) }}
+                    <span class="sub">{{ fmtUsd(s.inRangeUsd) }} in · {{ fmtUsd(s.outRangeUsd) }} out</span>
+                    <span v-if="inRangeDensityUsd > 0" class="sub">{{ fmtUsd(inRangeDensityUsd) }} / tick working</span>
+                </div>
             </div>
-            <div v-if="(s.emissionsAprPct ?? 0) > 0">
-                <span class="label">Emissions APR</span>
-                <span class="pos">{{ fmtApr(s.emissionsAprPct) }}</span>
-                <span class="sub">annualized<template v-if="!showFeeApr"> · this pair's yield</template></span>
+
+            <!-- time-weighted in-range value from position memory (sampled by refreshes) -->
+            <div v-if="inRange14 || inRange7" class="inrange-time num">
+                <span class="irt-label">In-range value over time</span>
+                <span v-if="inRange7" class="irt-win">
+                    <b>7d</b> {{ fmtUsd(inRange7.avgInRangeValueUsd) }} · {{ fmtPct(inRange7.inRangePct) }} of pair
+                    <i class="irt-basis" :class="{ thin: inRange7.checkIns < SPARSE }">
+                        ({{ inRange7.checkIns }} check-in{{ inRange7.checkIns === 1 ? '' : 's' }})
+                    </i>
+                </span>
+                <span v-if="inRange14" class="irt-win">
+                    <b>14d</b> {{ fmtUsd(inRange14.avgInRangeValueUsd) }} · {{ fmtPct(inRange14.inRangePct) }} of pair
+                    <i class="irt-basis" :class="{ thin: inRange14.checkIns < SPARSE }">
+                        ({{ inRange14.checkIns }} check-in{{ inRange14.checkIns === 1 ? '' : 's' }})
+                    </i>
+                </span>
+                <span class="irt-refreshed">last refresh {{ fmtDaysAgo(inRange14?.daysSinceLastRefresh ??
+                    inRange7?.daysSinceLastRefresh ?? null) }}</span>
+                <span v-if="(inRange14?.checkIns ?? 0) < SPARSE" class="irt-warn">⚠ thin sample — refresh more often for
+                    a
+                    reliable
+                    average</span>
             </div>
-            <div>
-                <span class="label">Earned (realized)</span>
-                {{ fmtPct(realizedPct) }}
-                <span class="sub">
-                    {{ fmtUsd(s.unclaimedPlusRewardsUsd) }}<template v-if="avgDays != null"> over ~{{ fmtDays(avgDays)
-                        }}</template>
+
+            <!-- projected revenue run-rates (active positions only; downtime + claims included) -->
+            <div v-if="projSinceActive || proj7 || proj14" class="proj num">
+                <span class="proj-label">Projected revenue <i class="proj-note">at current rate</i></span>
+                <span v-if="projSinceActive" class="proj-win">
+                    <b>Since active</b> {{ fmtUsd0(projSinceActive.annualUsd) }}/yr · {{
+                        fmtUsd0(projSinceActive.monthlyUsd)
+                    }}/mo
+                </span>
+                <span v-if="proj7" class="proj-win">
+                    <b>7d rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo
+                </span>
+                <span v-if="proj14" class="proj-win">
+                    <b>14d rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+                </span>
+                <span class="proj-basis">{{ (projSinceActive ?? proj7 ?? proj14)?.contributing }} active position{{
+                    ((projSinceActive ?? proj7 ?? proj14)?.contributing) === 1 ? '' : 's' }}</span>
+                <!-- split (since-active basis): fee vs emission is pure unclaimed accrual;
+                 emissions are temporary (keep them visible). Claimed harvests are
+                 realized income counted separately, never folded into fees. -->
+                <span v-if="projSinceActive" class="proj-split">
+                    of which: {{ fmtUsd0(projSinceActive.feeAnnualUsd) }}/yr fees ·
+                    <em>{{ fmtUsd0(projSinceActive.emissionsAnnualUsd) }}/yr emissions</em><template
+                        v-if="projSinceActive.claimedAnnualUsd > 0"> · {{ fmtUsd0(projSinceActive.claimedAnnualUsd)
+                        }}/yr claimed</template>
                 </span>
             </div>
-            <div>
-                <span class="label">In range (now)</span> {{ fmtPct(s.pctInRange) }}
-                <span class="sub">{{ fmtUsd(s.inRangeUsd) }} in · {{ fmtUsd(s.outRangeUsd) }} out</span>
-                <span v-if="inRangeDensityUsd > 0" class="sub">{{ fmtUsd(inRangeDensityUsd) }} / tick working</span>
-            </div>
-        </div>
-
-        <!-- time-weighted in-range value from position memory (sampled by refreshes) -->
-        <div v-if="inRange14 || inRange7" class="inrange-time num">
-            <span class="irt-label">In-range value over time</span>
-            <span v-if="inRange7" class="irt-win">
-                <b>7d</b> {{ fmtUsd(inRange7.avgInRangeValueUsd) }} · {{ fmtPct(inRange7.inRangePct) }} of pair
-                <i class="irt-basis" :class="{ thin: inRange7.checkIns < SPARSE }">
-                    ({{ inRange7.checkIns }} check-in{{ inRange7.checkIns === 1 ? '' : 's' }})
-                </i>
-            </span>
-            <span v-if="inRange14" class="irt-win">
-                <b>14d</b> {{ fmtUsd(inRange14.avgInRangeValueUsd) }} · {{ fmtPct(inRange14.inRangePct) }} of pair
-                <i class="irt-basis" :class="{ thin: inRange14.checkIns < SPARSE }">
-                    ({{ inRange14.checkIns }} check-in{{ inRange14.checkIns === 1 ? '' : 's' }})
-                </i>
-            </span>
-            <span class="irt-refreshed">last refresh {{ fmtDaysAgo(inRange14?.daysSinceLastRefresh ??
-                inRange7?.daysSinceLastRefresh ?? null) }}</span>
-            <span v-if="(inRange14?.checkIns ?? 0) < SPARSE" class="irt-warn">⚠ thin sample — refresh more often for a
-                reliable
-                average</span>
-        </div>
-
-        <!-- projected revenue run-rates (active positions only; downtime + claims included) -->
-        <div v-if="projSinceActive || proj7 || proj14" class="proj num">
-            <span class="proj-label">Projected revenue <i class="proj-note">at current rate</i></span>
-            <span v-if="projSinceActive" class="proj-win">
-                <b>Since active</b> {{ fmtUsd0(projSinceActive.annualUsd) }}/yr · {{ fmtUsd0(projSinceActive.monthlyUsd)
-                }}/mo
-            </span>
-            <span v-if="proj7" class="proj-win">
-                <b>7d rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo
-            </span>
-            <span v-if="proj14" class="proj-win">
-                <b>14d rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
-            </span>
-            <span class="proj-basis">{{ (projSinceActive ?? proj7 ?? proj14)?.contributing }} active position{{
-                ((projSinceActive ?? proj7 ?? proj14)?.contributing) === 1 ? '' : 's' }}</span>
-            <!-- fee vs emissions split (since-active basis) — emissions are temporary; keep them visible -->
-            <span v-if="projSinceActive" class="proj-split">
-                of which: {{ fmtUsd0(projSinceActive.feeAnnualUsd) }}/yr fees ·
-                <em>{{ fmtUsd0(projSinceActive.emissionsAnnualUsd) }}/yr emissions</em>
-            </span>
-        </div>
+        </div><!-- /pair-detail -->
 
         <!-- Single-position pair: no ladder needed — render the one card directly,
              COLLAPSED (scannable). Multi-position pairs keep the ladder → click a
-             token id to open that card expanded below. -->
+             token id to open that card expanded below. The range bar / ladder stays
+             ALWAYS visible (not behind the caret): "where my positions fall in the
+             pair strategy" is the pair card's primary job. -->
         <div v-if="s.positionCount === 1 && allPositions.length === 1" class="single-card">
             <LPPositionCard :position="allPositions[0]" :default-expanded="false" />
         </div>
@@ -302,6 +387,9 @@ const avgDays = computed(() => {
         <div v-if="openPositions.length" class="open-cards">
             <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true" />
         </div>
+
+        <!-- pair history overlay (opened by the sparkline; pair-aggregated split chart) -->
+        <PairHistoryModal v-if="showPairHistory" :strategy="s" @close="showPairHistory = false" />
     </div>
 </template>
 
@@ -312,6 +400,117 @@ const avgDays = computed(() => {
     border-radius: var(--radius);
     padding: 14px 16px;
     margin-bottom: 12px;
+}
+
+/* ── headline scan row ── */
+.pair-scan {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+
+.pair-scan-left {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.pair-scan-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+
+.pair-hl {
+    display: flex;
+    gap: 22px;
+    flex-wrap: wrap;
+    align-items: baseline;
+}
+
+.phl {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.phl-cap {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.phl-val {
+    font-size: 19px;
+    font-weight: 600;
+}
+
+.phl-pct,
+.phl-amt {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.phl-pct.pos,
+.phl-amt {
+    color: var(--green);
+}
+
+.phl-pct.neg {
+    color: var(--red);
+}
+
+.phl-amt {
+    color: var(--text);
+}
+
+.pair-caret {
+    background: none;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 2px 9px;
+}
+
+.pair-caret:hover {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
+}
+
+.pair-spark {
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+}
+
+.pair-sk-fact {
+    font-size: 10px;
+    color: var(--muted);
+}
+
+.pair-spark:hover .pair-sk-fact {
+    color: var(--text);
+}
+
+.pair-spark-locked {
+    font-size: 10px;
+    max-width: 150px;
+    text-align: right;
+}
+
+.pair-detail {
+    margin-top: 12px;
 }
 
 .pair-head {

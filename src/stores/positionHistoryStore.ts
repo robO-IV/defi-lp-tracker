@@ -273,6 +273,66 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
             return [...byDay.values()].sort((a, b) => a.ts - b.ts)
         },
 
+        /**
+         * PAIR DAILY SERIES: one row per UTC day, SUMMED across the pair's positions.
+         * The pair analogue of chartSeriesFor — each position contributes one Pi-
+         * preferred snapshot per day (manual fills a day the Pi missed), then value,
+         * unclaimed fees and unclaimed emissions are summed across the positions that
+         * have a reading that day. inRange is sticky-OR per position (any position in
+         * range that day counts), inRangeCount = how many were in range.
+         *
+         * Note on sparsity: positions mint at different times, so early days may sum
+         * fewer positions than later days — valueSum reflects "the positions that
+         * existed and were observed that day," which is the honest pair value trail.
+         * Returned oldest→newest. Feeds the pair summary sparkline + the pair modal;
+         * the claims ledger (making income cumulative) is folded at the view layer,
+         * same as the single-position modal.
+         */
+        pairDailyFor: (s) => (
+            keys: { chain: ChainKey | string; id: string }[],
+        ): {
+            ts: number; dayTs: number
+            valueUsd: number; unclaimedFeesUsd: number; unclaimedEmissionsUsd: number
+            inRange: boolean; inRangeCount: number; positions: number
+        }[] => {
+            // per-day aggregate across all the pair's positions
+            const byDay = new Map<string, {
+                ts: number; dayTs: number
+                valueUsd: number; unclaimedFeesUsd: number; unclaimedEmissionsUsd: number
+                inRange: boolean; inRangeCount: number; positions: number
+            }>()
+            for (const k of keys) {
+                const rec = s.records[keyOf(k.chain, k.id)]
+                if (!rec?.snapshots?.length) continue
+                // one Pi-preferred snapshot per UTC day for THIS position (mirrors
+                // chartSeriesFor's dedup so the pair and single views agree).
+                const dayPick = new Map<string, Snapshot>()
+                for (const snap of rec.snapshots) {
+                    const dk = dayKey(snap.ts)
+                    const prior = dayPick.get(dk)
+                    if (!prior) { dayPick.set(dk, snap); continue }
+                    const priorPi = prior.source === 'pi', snapPi = snap.source === 'pi'
+                    if (snapPi && !priorPi) dayPick.set(dk, snap)
+                    else if (snapPi === priorPi && snap.ts > prior.ts) dayPick.set(dk, snap)
+                }
+                // fold this position's daily picks into the cross-position aggregate
+                for (const [dk, snap] of dayPick) {
+                    const agg = byDay.get(dk) ?? {
+                        ts: dayStartUtc(snap.ts), dayTs: dayStartUtc(snap.ts),
+                        valueUsd: 0, unclaimedFeesUsd: 0, unclaimedEmissionsUsd: 0,
+                        inRange: false, inRangeCount: 0, positions: 0,
+                    }
+                    agg.valueUsd += snap.valueUsd
+                    agg.unclaimedFeesUsd += snap.unclaimedFeesUsd
+                    agg.unclaimedEmissionsUsd += snap.unclaimedEmissionsUsd ?? 0
+                    if (snap.inRange) { agg.inRange = true; agg.inRangeCount += 1 }
+                    agg.positions += 1
+                    byDay.set(dk, agg)
+                }
+            }
+            return [...byDay.values()].sort((a, b) => a.dayTs - b.dayTs)
+        },
+
         /** All records with their composite key, for the history view's picker. */
         allRecords: (s): { key: string; chain: string; id: string; record: PositionRecord }[] =>
             Object.entries(s.records).map(([key, record]) => {
@@ -349,8 +409,12 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
             windowDays: number, // 7, 14, or 0 for "since active"
         ): {
             aprPct: number; annualUsd: number; monthlyUsd: number
-            // split so emissions (temporary) are never mistaken for durable fee yield
-            feeAnnualUsd: number; emissionsAnnualUsd: number
+            // Per-stream split is PURE UNCLAIMED ACCRUAL (the real swap-fee vs emission
+            // drip over the window). Claims are kind-agnostic realized income and are
+            // NOT folded into either stream — a PHAR harvest must never read as fee
+            // yield. They ride their own claimedAnnualUsd instead, so the combined
+            // total reconciles: annualUsd = feeAnnualUsd + emissionsAnnualUsd + claimedAnnualUsd.
+            feeAnnualUsd: number; emissionsAnnualUsd: number; claimedAnnualUsd: number
             feeAprPct: number; emissionsAprPct: number
             days: number; checkIns: number
         } | null => {
@@ -371,30 +435,33 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
             const emisAccrual = Math.max(0, (endSnap.unclaimedEmissionsUsd ?? 0) - (startSnap.unclaimedEmissionsUsd ?? 0))
 
             // claims made within the window (reconciled from the ledger by timestamp).
-            // Claims are fee harvests, so they count toward the FEE side.
+            // A claim carries no fee/emission kind, so it is counted as realized income
+            // on its OWN line — never attributed to the fee stream (that mislabeled an
+            // emissions harvest as fee yield). The combined total includes it; the
+            // per-stream fee/emission APRs are unclaimed accrual only.
             const claims = useClaimsStore()
             const entries = claims.entriesFor(chain as ChainKey, id) ?? []
             const claimedInWindow = entries
                 .filter((e: { ts: number; usd: number }) => e.ts / 1000 >= startSnap.ts && e.ts / 1000 <= now)
                 .reduce((sum: number, e: { usd: number }) => sum + e.usd, 0)
 
-            const feeEarned = feeAccrual + claimedInWindow
-            const emisEarned = emisAccrual
             const days = Math.max(1 / 24, (now - startSnap.ts) / 86400) // full window, downtime included
-            const ann = (earned: number) => (earned / principalUsd) * (365 / days) * principalUsd // = earned × 365/days
+            const ann = (earned: number) => earned * (365 / days)                 // annualized $ run-rate
             const apr = (earned: number) => (earned / principalUsd) * (365 / days) * 100
 
-            const feeAnnualUsd = ann(feeEarned)
-            const emissionsAnnualUsd = ann(emisEarned)
-            const annualUsd = feeAnnualUsd + emissionsAnnualUsd
+            const feeAnnualUsd = ann(feeAccrual)         // pure swap-fee accrual
+            const emissionsAnnualUsd = ann(emisAccrual)  // pure emission accrual
+            const claimedAnnualUsd = ann(claimedInWindow) // realized harvests (kind-agnostic)
+            const annualUsd = feeAnnualUsd + emissionsAnnualUsd + claimedAnnualUsd
             return {
-                aprPct: apr(feeEarned + emisEarned),
+                aprPct: apr(feeAccrual + emisAccrual + claimedInWindow),
                 annualUsd,
                 monthlyUsd: annualUsd / 12,
                 feeAnnualUsd,
                 emissionsAnnualUsd,
-                feeAprPct: apr(feeEarned),
-                emissionsAprPct: apr(emisEarned),
+                claimedAnnualUsd,
+                feeAprPct: apr(feeAccrual),       // unclaimed fee accrual only
+                emissionsAprPct: apr(emisAccrual), // unclaimed emission accrual only
                 days,
                 checkIns: inWin.length,
             }

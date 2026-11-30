@@ -620,9 +620,12 @@ function phase2For(p: typeof positions.positions[number]) {
     const ilLossUsd = ilFrac != null && ilFrac < 0 ? -ilFrac * (principal ?? posValue) : 0
     const totalLossUsd = pnl && pnl.abs < 0 ? -pnl.abs : 0
 
-    // OBSERVED apr: this position's own run-rate (unlocked + ≥2 snapshots), fraction
+    // OBSERVED apr: this position's own run-rate (unlocked + ≥2 snapshots), fraction.
+    // Uses the COMBINED yield rate (fees + emissions + realized harvests), not fees
+    // alone — a loss is recovered by ALL income, and on an emissions-only pool the
+    // fee rate is ~0 so fee-only would wrongly read as "never recovers."
     const rr = history.runRateFor(p.chain, p.id, principal, 0) // 0 = since active
-    const observedAprFrac = rr ? rr.feeAprPct / 100 : null
+    const observedAprFrac = rr ? rr.aprPct / 100 : null
 
     const recover = (lossUsd: number, aprFrac: number | null) =>
         aprFrac != null ? daysToRecover(lossUsd, posValue, aprFrac) : null

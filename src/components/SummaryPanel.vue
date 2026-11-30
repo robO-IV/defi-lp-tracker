@@ -50,32 +50,14 @@ function removeOrphan(key: string, ts: number) {
 const positions = usePositionsStore()
 const t = computed(() => positions.grandTotals)
 
-const dexTierOpen = ref(true)  // tier 2 starts expanded (it's a primary view)
+// By-dex tier is now SECONDARY to the pair strategy view — starts COLLAPSED. The
+// pair strategy cards (tier 3) are the primary lens on the portfolio now, so the
+// dex rollup is demoted to an on-demand breakdown behind its toggle. The pair tier
+// is always open (no toggle), so no collapse state is needed for it anymore.
+const dexTierOpen = ref(false)
 
-// collapsible state for the per-pool tier
-const poolsExpanded = ref(false)
-
-// truncated pool address for display
-const truncateAddr = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`
-
-// explorer link per (chain, dex)
-function poolExplorerUrl(chain: string, dex: string, address: string): string {
-    if (dex === 'pharaoh-cl') return `https://phar.gg/liquidity/${address}` // Pharaoh pool page
-    if (chain === 'ethereum') return `https://info.uniswap.org/#/pools/${address}` // Uniswap info
-    return `https://snowtrace.io/address/${address}`
-}
-
-// copy-to-clipboard with brief "copied" feedback
-const copiedAddr = ref<string | null>(null)
-async function copyAddr(address: string) {
-    try {
-        await navigator.clipboard.writeText(address)
-        copiedAddr.value = address
-        setTimeout(() => { if (copiedAddr.value === address) copiedAddr.value = null }, 1500)
-    } catch {
-        /* clipboard blocked — no-op */
-    }
-}
+// (Removed: truncateAddr / poolExplorerUrl / copyAddr / copiedAddr — dead code left
+// over from the old per-pool tier, which no longer renders. They were unused.)
 
 const fmtUsd = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
@@ -195,15 +177,12 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </div><!---->
             </div><!-- /tier2 -->
         </div><!-- /tier2-wrap -->
-        <!-- Tier 3: by pool (collapsible) -->
-        <!-- Tier 3: by pair (strategy lab) -->
+        <!-- Tier 3: by pair (strategy lab) — the PRIMARY portfolio lens, always open
+             (no toggle). The pair strategy cards carry their own headline + collapse. -->
         <div class="tier3">
             <template v-if="positions.strategiesByPair.length">
-                <button class="tier3-toggle" @click="poolsExpanded = !poolsExpanded">
-                    <span>{{ poolsExpanded ? '▾' : '▸' }}</span>
-                    By pair ({{ positions.strategiesByPair.length }})
-                </button>
-                <div v-if="poolsExpanded" class="pair-list">
+                <div class="tier3-head">By pair ({{ positions.strategiesByPair.length }})</div>
+                <div class="pair-list">
                     <PairStrategyCard v-for="st in positions.strategiesByPair" :key="st.pairKey" :strategy="st" />
                 </div>
             </template>
@@ -364,6 +343,15 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     display: inline-flex;
     align-items: center;
     gap: 8px;
+}
+
+/* always-open pair section label (replaces the old collapsible toggle) */
+.tier3-head {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    padding: 2px 0;
 }
 
 .tier3-toggle span {
