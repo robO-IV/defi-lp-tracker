@@ -2,10 +2,110 @@
 import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
+import { useRebalanceStore } from '../stores/rebalanceStore'
 import PairStrategyCard from './PairStrategyCard.vue'
 
 const claims = useClaimsStore()
+const rebalance = useRebalanceStore()
 const orphansOpen = ref(false)
+const pendingOpen = ref(true) // pending rebalances need attention — start open
+
+// ── PENDING REBALANCE ASSIGNMENT ── rebalances committed before the new position
+// was minted carry toKey='pending'. Once positions refresh, surface them so the
+// freshly-minted target can be linked, attaching its lineage.
+const pendingEvents = computed(() => rebalance.pendingEvents)
+
+// positions already linked as a rebalance target (can't be a candidate again).
+const linkedTargetKeys = computed(
+    () => new Set(rebalance.allEvents.filter((e) => e.toKey !== 'pending').map((e) => e.toKey)),
+)
+// a rebalance target is, by definition, a position IN THE TARGET PAIR — so pair is
+// a HARD filter: only unlinked positions matching the event's target pool are
+// candidates (there may be several PHAR/WAVAX positions if you didn't exit the
+// originals). Age is the SECONDARY sort — the freshly-minted one leads, but every
+// position in the pair is selectable. If the pool label can't be parsed (older
+// event), fall back to all unlinked so you're never stuck.
+function candidatesFor(e: { toPoolLabel?: string }): typeof positions.positions {
+    const unlinked = positions.positions.filter((p) => !linkedTargetKeys.value.has(`${p.chain}:${p.id}`))
+    const pairOf = (p: typeof positions.positions[number]) =>
+        [p.pool.token0.symbol.toLowerCase(), p.pool.token1.symbol.toLowerCase()].sort().join('/')
+    // target pair from the event's pool label (e.g. "PHAR/WAVAX 1%" → "phar/wavax")
+    const targetPair = (e.toPoolLabel ?? '').split(' ')[0].toLowerCase()
+    const wantPair = targetPair.split('/').filter(Boolean).sort().join('/')
+    const inPair = wantPair ? unlinked.filter((p) => pairOf(p) === wantPair) : []
+    const pool = inPair.length > 0 ? inPair : (wantPair ? inPair : unlinked) // empty if pair known but none match
+    // newest first within the pair (the just-minted target leads)
+    return [...pool].sort((a, b) => (b.createdAtTimestamp ?? 0) - (a.createdAtTimestamp ?? 0))
+}
+// the target pair name from an event's pool label ("PHAR/WAVAX 1%" → "PHAR/WAVAX").
+// In a helper (not inline) so the template interpolation stays a single short
+// expression — an inline string split/concat breaks if an editor word-wraps it.
+function targetPairName(e: { toPoolLabel?: string }): string {
+    return (e.toPoolLabel ?? '').split(' ')[0] ?? ''
+}
+function assignPlaceholder(e: { toPoolLabel?: string }): string {
+    const pair = targetPairName(e)
+    return pair ? `— choose the minted ${pair} position —` : '— choose the minted position —'
+}
+function pendingEmptyMsg(e: { toPoolLabel?: string }): string {
+    const pair = targetPairName(e)
+    return pair
+        ? `No unlinked ${pair} position yet — mint it, then refresh.`
+        : 'No unlinked position yet — mint it, then refresh.'
+}
+// per-candidate option label, also a helper to keep the template line short & safe.
+function candidateLabel(p: typeof positions.positions[number]): string {
+    return `${p.pool.token0.symbol}/${p.pool.token1.symbol} #${p.id} · opened ${ageLabel(p)} · ${fmtUsd(p.currentValueUsd)}`
+}
+
+// age label so you can confirm "opened today" at a glance in the dropdown
+function ageLabel(p: typeof positions.positions[number]): string {
+    const days = (Date.now() / 1000 - (p.createdAtTimestamp ?? 0)) / 86400
+    if (days < 1) return 'today'
+    if (days < 2) return 'yesterday'
+    return `${Math.floor(days)}d ago`
+}
+// which candidate is chosen per pending event (keyed by event id)
+const assignChoice = ref<Record<string, string>>({})
+function assignPending(eventId: string) {
+    const posKey = assignChoice.value[eventId]
+    if (!posKey) return
+    const p = positions.positions.find((pp) => `${pp.chain}:${pp.id}` === posKey)
+    if (!p) return
+    const label = `${p.pool.token0.symbol}/${p.pool.token1.symbol} #${p.id}`
+    rebalance.assignTarget(eventId, p.chain, p.id, label)
+    delete assignChoice.value[eventId]
+}
+const fmtEventDate = (ts: number) =>
+    new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+
+// ── PORTFOLIO LINEAGE ROLL-UP ── sum every live lineage's carried debt and how
+// much its target position has recovered, for a one-line portfolio accountability
+// read: total carried loss across all rebalances, recovered vs still outstanding.
+const lineageRollup = computed(() => {
+    let carried = 0, recovered = 0, outstanding = 0, count = 0
+    for (const t of rebalance.lineagedTargets) {
+        if (t.carriedReturnUsd >= 0) continue // only lineages carrying a loss
+        const [chain, id] = t.key.split(':')
+        const pos = positions.positions.find((p) => p.chain === chain && p.id === id)
+        if (!pos) continue // target not live (closed/rebalanced away) — skip
+        // this target's own total return in USD (same formula as the card)
+        const fees = pos.fees?.totalUsd ?? 0
+        const rewards = (pos.rewards ?? []).reduce((sum, r) => sum + (r.usd ?? 0), 0)
+        const claimed = claims.totalFor(pos.chain, pos.id)
+        const pnl = (pos.currentValueUsd != null && pos.principalUsd != null)
+            ? pos.currentValueUsd - pos.principalUsd : 0
+        const totalReturn = fees + rewards + claimed + pnl
+        const target = -t.carriedReturnUsd
+        carried += target
+        recovered += Math.max(0, Math.min(totalReturn, target))
+        outstanding += Math.max(0, target - totalReturn)
+        count++
+    }
+    if (count === 0) return null
+    const pct = carried > 0 ? Math.min(100, (recovered / carried) * 100) : 100
+    return { carried, recovered, outstanding, count, pct, allRecovered: outstanding <= 0.005 }
+})
 
 // set of live position keys, to detect which claims are orphaned
 const livePositionKeys = computed(
@@ -197,6 +297,65 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </span>
             </div>
         </div>
+        <!-- Portfolio lineage roll-up — total carried loss across all rebalances and
+             how much has been recovered. The holistic accountability read. -->
+        <div v-if="lineageRollup" class="lineage-rollup" :class="{ done: lineageRollup.allRecovered }">
+            <div class="lr-head">
+                <span class="lr-title">Lineage recovery</span>
+                <span class="subtle">{{ lineageRollup.count }} active {{ lineageRollup.count === 1 ? 'lineage' :
+                    'lineages' }}
+                    carrying a loss</span>
+            </div>
+            <div class="lr-figs num">
+                <span><strong>{{ fmtUsd(lineageRollup.recovered) }}</strong> recovered of {{
+                    fmtUsd(lineageRollup.carried)
+                    }}</span>
+                <span v-if="!lineageRollup.allRecovered" class="subtle">· {{ fmtUsd(lineageRollup.outstanding) }} still
+                    outstanding</span>
+                <span v-else class="lr-done-tag">✓ all lineages whole</span>
+            </div>
+            <div class="lr-bar" role="img" :aria-label="`portfolio lineage recovery`">
+                <div class="lr-fill" :style="{ width: lineageRollup.pct + '%' }"></div>
+            </div>
+        </div>
+
+        <!-- Pending rebalances — committed before the new position was minted;
+             link the freshly-minted target here to attach its lineage. -->
+        <div v-if="pendingEvents.length > 0" class="pending-rb">
+            <button class="pending-toggle" @click="pendingOpen = !pendingOpen">
+                <span>{{ pendingOpen ? '▾' : '▸' }}</span>
+                Pending rebalances ({{ pendingEvents.length }})
+                <span class="pending-hint">— link the new position to attach its lineage</span>
+            </button>
+            <div v-if="pendingOpen" class="pending-list">
+                <div v-for="e in pendingEvents" :key="e.id" class="pending-item">
+                    <div class="pending-row1 num">
+                        <strong>{{ e.toPoolLabel || e.toLabel }}</strong>
+                        <span class="subtle">· {{ fmtEventDate(e.ts) }} · {{ fmtUsd(e.deployedUsd) }} deployed</span>
+                        <span class="subtle">· carried {{ e.carriedReturnUsd >= 0 ? '+' : '−' }}{{
+                            fmtUsd(Math.abs(e.carriedReturnUsd)) }}</span>
+                    </div>
+                    <div v-if="e.note" class="pending-note subtle">{{ e.note }}</div>
+                    <div class="pending-assign">
+                        <template v-if="candidatesFor(e).length > 0">
+                            <select v-model="assignChoice[e.id]" class="pending-select">
+                                <option value="">{{ assignPlaceholder(e) }}</option>
+                                <option v-for="p in candidatesFor(e)" :key="`${p.chain}:${p.id}`"
+                                    :value="`${p.chain}:${p.id}`">
+                                    {{ candidateLabel(p) }}
+                                </option>
+                            </select>
+                            <button class="pending-link" :disabled="!assignChoice[e.id]"
+                                @click="assignPending(e.id)">Link</button>
+                        </template>
+                        <span v-else class="subtle pending-empty">{{ pendingEmptyMsg(e) }}</span>
+                        <button class="pending-del" title="Discard this pending rebalance"
+                            @click="rebalance.deleteEvent(e.id)">×</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- Orphaned claims (cleanup) — only shows if any exist -->
         <div v-if="orphanCount > 0" class="orphans">
             <button class="orphan-toggle" @click="orphansOpen = !orphansOpen">
@@ -567,6 +726,183 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 }
 
 .metric .value.neg {
+    color: var(--red);
+}
+
+/* portfolio lineage roll-up */
+.lineage-rollup {
+    margin-top: 18px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--amber, var(--gold)) 30%, var(--line));
+    background: color-mix(in srgb, var(--amber, var(--gold)) 5%, transparent);
+}
+
+.lineage-rollup.done {
+    border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+    background: color-mix(in srgb, var(--green) 6%, transparent);
+}
+
+.lr-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+}
+
+.lr-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+.lr-figs {
+    font-size: 12.5px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: baseline;
+    margin-bottom: 6px;
+}
+
+.lr-done-tag {
+    color: var(--green);
+    font-weight: 600;
+}
+
+.lr-bar {
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--muted) 20%, transparent);
+    overflow: hidden;
+}
+
+.lr-fill {
+    height: 100%;
+    background: var(--amber, var(--gold));
+    border-radius: 3px;
+    transition: width 0.3s ease;
+}
+
+.lineage-rollup.done .lr-fill {
+    background: var(--green);
+}
+
+/* pending rebalance assignment */
+.pending-rb {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+}
+
+.pending-toggle {
+    border: none;
+    background: none;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+}
+
+.pending-toggle span:first-child {
+    color: var(--muted);
+}
+
+.pending-hint {
+    color: var(--gold);
+    font-size: 11.5px;
+    font-weight: normal;
+}
+
+.pending-list {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.pending-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+    background: color-mix(in srgb, var(--gold) 4%, transparent);
+}
+
+.pending-row1 {
+    font-size: 13px;
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    flex-wrap: wrap;
+}
+
+.pending-row1 strong {
+    color: var(--gold);
+}
+
+.pending-note {
+    font-size: 11.5px;
+    margin-top: 3px;
+}
+
+.pending-assign {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+
+.pending-select {
+    flex: 1 1 auto;
+    min-width: 200px;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    color: var(--text);
+}
+
+.pending-link {
+    border: 1px solid var(--gold);
+    background: color-mix(in srgb, var(--gold) 12%, var(--panel));
+    color: var(--text);
+    border-radius: 6px;
+    padding: 5px 14px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.pending-link:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.pending-empty {
+    flex: 1 1 auto;
+    font-size: 11.5px;
+    font-style: italic;
+}
+
+.pending-del {
+    border: none;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    padding: 0 6px;
+    border-radius: 4px;
+}
+
+.pending-del:hover {
     color: var(--red);
 }
 
