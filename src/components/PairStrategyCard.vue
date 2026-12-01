@@ -23,7 +23,25 @@ const expandedPair = ref(true)
 // ── pair history sparkline (value trail, summed across the pair's positions) ──
 // Uses the new pairDailyFor getter: one Pi-preferred point per UTC day, summed.
 const pairDaily = computed(() => history.pairDailyFor(pairKeys.value))
+// RESILIENCE for the graduation case (1 position → 2, joining a pair strategy): a
+// freshly-minted 2nd position has NO history yet, which must not break the pair
+// chart. The aggregate already skips position-days with no snapshot, so the pair
+// trail lives off whichever positions DO have history. We gate the spark on the
+// AGGREGATE having ≥2 points, and separately track whether ANY position in the pair
+// has history at all — so the fallback message can tell the right story instead of
+// showing a broken/non-opening sparkline.
+const pairPositionsWithHistory = computed(() =>
+    pairKeys.value.filter((k) => history.chartSeriesFor(k.chain, k.id).length > 0).length,
+)
 const sparkShown = computed(() => pairDaily.value.length >= 2)
+// why the spark isn't shown — drives a helpful fallback instead of a dead gate.
+const sparkLockReason = computed(() => {
+    if (sparkShown.value) return ''
+    if (pairPositionsWithHistory.value === 0) return 'History builds as daily snapshots accumulate.'
+    // some positions have history but the aggregate is still <2 days (e.g. a brand-new
+    // 2nd position joined today) — the individual position cards show their own charts.
+    return 'New position joined — open an individual position below for its history.'
+})
 const sparkValues = computed(() => pairDaily.value.map((d) => d.valueUsd))
 const sparkInRange = computed(() => pairDaily.value.map((d) => d.inRange))
 const sparkFact = computed(() => {
@@ -236,7 +254,7 @@ const avgDays = computed(() => {
                         :aria-label="`Pair value history, ${sparkFact}`" />
                     <span class="pair-sk-fact">{{ sparkFact }}</span>
                 </button>
-                <p v-else class="pair-spark-locked subtle">History appears once ≥2 daily snapshots accumulate</p>
+                <p v-else class="pair-spark-locked subtle">{{ sparkLockReason }}</p>
             </div>
         </div>
 
@@ -388,8 +406,14 @@ const avgDays = computed(() => {
             <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true" />
         </div>
 
-        <!-- pair history overlay (opened by the sparkline; pair-aggregated split chart) -->
-        <PairHistoryModal v-if="showPairHistory" :strategy="s" @close="showPairHistory = false" />
+        <!-- pair history overlay (opened by the sparkline; pair-aggregated split
+             chart). Teleported to <body> so its position:fixed backdrop escapes any
+             ancestor with containment — an LP card sets container-type:inline-size,
+             which otherwise traps a fixed descendant and the modal renders clipped
+             / invisible (looked like "click does nothing"). -->
+        <Teleport to="body">
+            <PairHistoryModal v-if="showPairHistory" :strategy="s" @close="showPairHistory = false" />
+        </Teleport>
     </div>
 </template>
 

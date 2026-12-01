@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useClaimsStore } from '../stores/claimsStore'
+import { useRebalanceStore } from '../stores/rebalanceStore'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 
@@ -157,6 +158,7 @@ const entryDate = computed(() =>
 // ── Manual claims ledger (harvested income — fees or emissions, kind-agnostic;
 // centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
 const claims = useClaimsStore()
+const rebalance = useRebalanceStore()
 const newClaimInput = ref<string>('')
 const ledgerOpen = ref(false)
 
@@ -204,13 +206,38 @@ const uncollectedUsd = computed(() => (p.value.fees.totalUsd ?? 0) + rewardsUsd.
 // Total return: (unclaimed fees + unclaimed rewards + manually-logged claims +
 // capital appreciation) ÷ principal. A grand total, so claim kind doesn't matter
 // here — a logged harvest is realized income whether it was fees or emissions.
+// total return in USD (the numerator of totalReturnPct) — the figure the lineage
+// recovery is measured against.
+const totalReturnUsd = computed(() =>
+  (p.value.fees.totalUsd ?? 0) + totalClaimedUsd.value + rewardsUsd.value + (positionPnlUsd.value ?? 0),
+)
 const totalReturnPct = computed(() => {
   if (p.value.principalUsd == null || p.value.principalUsd === 0) return null
-  const unclaimed = p.value.fees.totalUsd ?? 0
-  const claimed = totalClaimedUsd.value
-  const rewards = rewardsUsd.value
-  const pnl = positionPnlUsd.value ?? 0
-  return ((unclaimed + claimed + rewards + pnl) / p.value.principalUsd) * 100
+  return (totalReturnUsd.value / p.value.principalUsd) * 100
+})
+
+// ── LINEAGE RECOVERY ── if this position was funded by a rebalance that carried a
+// loss, the ledger tracks how much of that carried total-return debt this position's
+// own total return has clawed back. null when there's no lineage or no carried loss.
+const recovery = computed(() =>
+  rebalance.recoveryFor(p.value.chain, p.value.id, totalReturnUsd.value),
+)
+// the rebalance events that funded this position (its lineage bricks), for context.
+const lineage = computed(() => rebalance.lineageInto(p.value.chain, p.value.id))
+// pre-formatted recovery strings (keep template free of nullable arithmetic)
+const recoveryLabels = computed(() => {
+  const r = recovery.value
+  if (!r) return null
+  const pct = r.targetUsd > 0 ? Math.min(100, (r.recoveredUsd / r.targetUsd) * 100) : 0
+  return {
+    recoveredLabel: fmtUsd(r.recoveredUsd),
+    targetLabel: fmtUsd(r.targetUsd),
+    remainingLabel: fmtUsd(r.remainingUsd),
+    pct,
+    pctLabel: `${pct.toFixed(0)}%`,
+    recovered: r.recovered,
+    sourceCount: lineage.value.reduce((n, e) => n + e.sources.length, 0),
+  }
 })
 
 const fmtUsd = (n: number | null) =>
@@ -318,6 +345,30 @@ const currentSplit = computed(() => {
       </div>
     </div>
 
+    <!-- ── LINEAGE RECOVERY ── always visible when this position inherited a carried
+         loss from a rebalance. Shows progress clawing back that total-return debt —
+         the accountability loop made visible. -->
+    <div v-if="recoveryLabels" class="recovery" :class="{ done: recoveryLabels.recovered }">
+      <div class="rec-head">
+        <span class="rec-title">
+          <template v-if="recoveryLabels.recovered">✓ Lineage recovered</template>
+          <template v-else>Recovering carried loss</template>
+        </span>
+        <span class="rec-figs num">
+          {{ recoveryLabels.recoveredLabel }} / {{ recoveryLabels.targetLabel }}
+          <span v-if="!recoveryLabels.recovered" class="subtle">· {{ recoveryLabels.remainingLabel }} to break
+            even</span>
+        </span>
+      </div>
+      <div class="rec-bar" role="img" :aria-label="`${recoveryLabels.pctLabel} of carried loss recovered`">
+        <div class="rec-fill" :style="{ width: recoveryLabels.pct + '%' }"></div>
+      </div>
+      <div class="rec-note subtle">
+        Funded by {{ recoveryLabels.sourceCount }} exited position{{ recoveryLabels.sourceCount === 1 ? '' : 's' }} —
+        this position's total return pays the lineage back.
+      </div>
+    </div>
+
     <!-- DETAIL BODY (behind the caret) -->
     <div v-if="expandedCard" class="card-body">
       <!-- EARN ROW: reported history (left) ↔ forward run-rate (right), two columns.
@@ -364,16 +415,19 @@ const currentSplit = computed(() => {
               {{ positionPnlUsd == null ? '—' : (positionPnlUsd >= 0 ? '+' : '') + fmtUsd(positionPnlUsd) }}
             </dd>
             <dd class="sub">{{ positionPnlPct == null ? '' : (positionPnlPct >= 0 ? '+' : '') +
-              positionPnlPct.toFixed(2) + '%' }} vs. entry</dd>
+              positionPnlPct.toFixed(2) +
+              '%' }} vs. entry</dd>
           </div>
           <div class="cell">
             <dt>Unclaimed fees</dt>
             <dd :class="{ collect: hasFees }">{{ fmtUsd(p.fees.totalUsd) }}</dd>
             <dd v-if="hasFees" class="sub">
               {{ p.fees.uncollectedToken0.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{
-                p.pool.token0.symbol }} ·
+                p.pool.token0.symbol
+              }} ·
               {{ p.fees.uncollectedToken1.toLocaleString('en-US', { maximumFractionDigits: 2 }) }} {{
-                p.pool.token1.symbol }}
+                p.pool.token1.symbol
+              }}
             </dd>
             <dd v-if="roiLabel" class="sub">{{ roiLabel }}</dd>
           </div>
@@ -422,7 +476,8 @@ const currentSplit = computed(() => {
               </button>
             </dd>
             <dd v-if="claimEntries.length" class="sub">{{ claimEntries.length }} {{ claimEntries.length === 1 ? 'entry'
-              : 'entries' }}</dd>
+              :
+              'entries' }}</dd>
           </div>
         </dl>
         <div v-if="ledgerOpen" class="claims-ledger">
@@ -874,6 +929,69 @@ header {
   font-size: 16px;
   font-weight: 600;
   color: var(--gold);
+}
+
+/* lineage recovery bar — the carried-loss claw-back */
+.recovery {
+  margin: 10px 16px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--amber, var(--gold)) 30%, var(--line));
+  background: color-mix(in srgb, var(--amber, var(--gold)) 5%, transparent);
+}
+
+.recovery.done {
+  border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+  background: color-mix(in srgb, var(--green) 6%, transparent);
+}
+
+.rec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+
+.rec-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.recovery.done .rec-title {
+  color: var(--green);
+}
+
+.rec-figs {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rec-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--muted) 20%, transparent);
+  overflow: hidden;
+}
+
+.rec-fill {
+  height: 100%;
+  background: var(--amber, var(--gold));
+  border-radius: 3px;
+  transition: width 0.3s ease;
+}
+
+.recovery.done .rec-fill {
+  background: var(--green);
+}
+
+.rec-note {
+  font-size: 10px;
+  margin-top: 5px;
+  line-height: 1.4;
 }
 
 /* EARN ROW: history (left) ↔ forward rate (right). Two columns that wrap on

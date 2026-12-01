@@ -6,6 +6,8 @@ import { getCurrentPrice, getCurrentPriceAge } from '../services/priceService'
 import { requiredSplit, humanPriceToTick, tickToHumanPrice } from '../services/clEntryMath'
 import { usePositionsStore } from '../stores/positionsStore'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { useClaimsStore } from '../stores/claimsStore'
+import { useRebalanceStore } from '../stores/rebalanceStore'
 import { fetchPoolMetrics, type PoolResult } from '../services/poolSearchService'
 import { feeYieldAprOf } from '../services/feeYield'
 import {
@@ -26,6 +28,8 @@ import PlannerRangeBar from './PlannerRangeBar.vue'
 
 const positions = usePositionsStore()
 const history = usePositionHistoryStore()
+const claims = useClaimsStore()
+const rebalance = useRebalanceStore()
 const LS_KEY = 'lp:entryPlanner:v1'
 
 // ── pool selection ──
@@ -156,9 +160,6 @@ const cashUsd = ref('')         // plain $ cash on hand (assumed stable), swappa
 // beginner target
 const targetPct0 = ref('50')   // target % value in token0
 const targetUsd = ref('')      // total $ to deploy. blank = anchor on holdings (entry)
-// true while targetUsd holds the exit-prefilled value (not a user override). Lets
-// the rebalance prefill update/clear itself without clobbering a typed value.
-const targetUsdAutoset = ref(false)
 // custom range
 const lowerPrice = ref('')
 const upperPrice = ref('')
@@ -175,9 +176,14 @@ watch(meta, async (m) => {
 })
 const n = (s: string) => { const v = parseFloat(s); return Number.isNaN(v) ? 0 : v }
 
+// effective cash = typed cash + cash from non-matching exit legs (cross-pair exits).
+// Everything downstream that spends "cash" reads this, so cross-pair exit value funds
+// the new position's buys exactly like typed cash.
+const effectiveCashUsd = computed(() => n(cashUsd.value) + exitCashUsd.value)
+
 // ── total deployable $ = value of held pair tokens + plain cash ──
 const heldUsd = computed(() => {
-    let sum = n(cashUsd.value) // cash counts at face value
+    let sum = effectiveCashUsd.value // cash (typed + cross-pair exit) at face value
     // effective held = typed holdings + any exited-position tokens (rebalance)
     if (usd0.value != null) sum += effectiveHeld0.value * usd0.value
     if (usd1.value != null) sum += effectiveHeld1.value * usd1.value
@@ -191,20 +197,11 @@ const heldUsd = computed(() => {
 // PHAR" one-buy entry, never selling what you hold). Smallest deploy that doesn't
 // require a sell: max over held sides of heldUsd_i / frac_i.
 //
-// REBALANCE (exiting ≥1 position) — DEPLOY THE EXIT VALUE: the exited capital IS
-// the capital for the new position, so the total is exactly what you pulled out
-// (exitedUsd), NOT your full available value. Cash and sidelined tokens do NOT
-// grow the position; they only FUND the rebalance buys (redirecting them away
-// from selling the exited token) via the cash-first trade math below. This is
-// why targetUsd is prefilled with exitedUsd on exit (overridable) — adding cash
-// then shrinks the sell to zero without inflating the deposit. Clearing the box
-// falls back here to the exit value for the same reason.
+// REBALANCE (exiting ≥1 position) — deploy total is handled in deployUsd as exit
+// funding + your added deposit (two labeled sources), NOT here. This baseline is
+// the pure-entry anchor only; see exitFundingUsd / addedDepositUsd / deployUsd.
 const baselineDeployUsd = computed(() => {
     if (!split.value || usd0.value == null || usd1.value == null) return heldUsd.value
-
-    // rebalance: deploy exactly the exited value (sell the over-held exited token
-    // down to the ratio, or fund the buy from cash first — never grow the total)
-    if (anyExiting.value) return exitedUsd.value
 
     // entry: anchor on holdings, never sell
     const heldUsd0 = effectiveHeld0.value * usd0.value
@@ -213,14 +210,31 @@ const baselineDeployUsd = computed(() => {
     let floor = 0
     if (heldUsd0 > 0 && f0 > 0) floor = Math.max(floor, heldUsd0 / f0)
     if (heldUsd1 > 0 && f1 > 0) floor = Math.max(floor, heldUsd1 / f1)
-    if (floor <= 0) return n(cashUsd.value)
+    if (floor <= 0) return effectiveCashUsd.value
     return floor
 })
 
-// deploy total: explicit target (the "deploy this much / max-out" control, now in
-// BOTH modes) if set, else the held-anchored baseline.
+// exit funding = the PRIMARY funding source (exit value), shown separately from the
+// typed deposit so it never writes into the editable field.
+const exitFundingUsd = computed(() => (anyExiting.value ? exitedUsd.value : 0))
+// your ADDED fresh cash = the "Add" field (buy-the-dip capital on top of the exits).
+// In rebalance mode this replaces the standalone cash input (which is hidden there):
+// cash IS the Add here. Blank = add nothing beyond the exits.
+const addedDepositUsd = computed(() => n(targetUsd.value))
+// held TARGET-PAIR tokens you're also contributing (typed in the PHAR/WAVAX inputs).
+// These grow the deploy too — you can fund a rebalance with exits + fresh cash +
+// tokens of the target pair you already hold. (Exit in-kind tokens are separate —
+// they're inside exitFundingUsd, not here.)
+const heldTargetUsd = computed(() => (have0Usd.value ?? 0) + (have1Usd.value ?? 0))
+
+// deploy total:
+//   • rebalancing → exit funding + your added fresh cash + held target-pair tokens.
+//     Adding nothing deploys exactly the exit value; adding cash or contributing
+//     held pair tokens sizes the position up.
+//   • pure entry (no exits) → your typed target if set, else the held-anchored baseline.
 const deployUsd = computed(() => {
-    const t = n(targetUsd.value)
+    if (anyExiting.value) return exitFundingUsd.value + addedDepositUsd.value + heldTargetUsd.value
+    const t = addedDepositUsd.value
     return t > 0 ? t : baselineDeployUsd.value
 })
 
@@ -270,7 +284,7 @@ const result = computed(() => {
     const held1 = effectiveHeld1.value
     const heldUsd0 = held0 * p0
     const heldUsd1 = held1 * p1
-    const cash = n(cashUsd.value)
+    const cash = effectiveCashUsd.value // typed cash + cross-pair exit cash
 
     // USD delta per token: + = need to BUY this much, − = hold excess
     const dUsd0 = targetUsd0 - heldUsd0
@@ -438,6 +452,29 @@ const samePairPositions = computed(() => {
         return k === pairKey
     })
 })
+// EXIT SOURCE universe: ALL active positions on the loaded chain are eligible to
+// fund the new position (cross-pollination), not just same-pair ones. Same-pair
+// positions still ALSO render in the range bar; this is the superset the ladder and
+// the exit math iterate. Exclude the target pool's OWN positions? No — re-tiering
+// within the same pool is valid; the per-token math handles it.
+const exitSourcePositions = computed(() =>
+    positions.positions.filter((p) => p.chain === chain.value),
+)
+// fund-ladder UI: collapsed by default; when expanded, "collapse to queued" trims
+// the unneeded rows out of view (your "unneeded positions can be collapsed back out").
+const showFundLadder = ref(false)
+const fundCollapsed = ref(false) // true = show only queued rows
+// "queued only" collapse only makes sense while something is queued — if the queue
+// empties (e.g. you unselect the last source to re-stage), fall back to showing all
+// so you're never stuck with an empty, un-reopenable ladder.
+const effectiveCollapsed = computed(() => fundCollapsed.value && anyExiting.value)
+const fundLadder = computed(() =>
+    effectiveCollapsed.value
+        ? exitSourcePositions.value.filter((p) => exitIds.value.has(p.id))
+        : exitSourcePositions.value,
+)
+const chainLabel = (c: string) => (c === 'avalanche' ? 'Avalanche' : c === 'ethereum' ? 'Ethereum' : c)
+
 // prospective entry for the bar, built from the custom-mode tick range + pool meta
 const prospectiveEntry = computed(() => {
     if (!meta.value || !tickRange.value) return null
@@ -453,82 +490,262 @@ const prospectiveEntry = computed(() => {
 // the bar is useful when there's a prospective range (overlay's whole point)
 const canOverlay = computed(() => !!prospectiveEntry.value)
 
-// ── REBALANCE: exit selected positions to fund the new one (phase 1) ──
-// Checked positions' current TOKEN amounts become funding — added to the typed
-// holdings — flowing into the same cash-first trade math toward the new ratio.
+// ── REBALANCE: exit selected positions to fund the new one ──
+// Checked positions' tokens become funding (per-token: matching → in-kind, else
+// cash), flowing into the same cash-first trade math toward the new ratio.
 const exitIds = ref<Set<string>>(new Set())
-function toggleExit(id: string) {
-    const next = new Set(exitIds.value)
-    next.has(id) ? next.delete(id) : next.add(id)
-    exitIds.value = next
-}
-// clear exits when the loaded pool changes (positions may differ)
-watch([poolAddress, chain], () => { exitIds.value = new Set() })
 
-// token amounts an exited position returns, mapped to the LOADED pool's
-// token0/token1 orientation (a same-pair position may have them swapped).
-function exitedAmountsFor(p: typeof positions.positions[number]): { amt0: number; amt1: number } {
-    if (!meta.value) return { amt0: 0, amt1: 0 }
-    const v0 = p.currentValue0Usd ?? 0
-    const v1 = p.currentValue1Usd ?? 0
-    const price0 = usd0.value ?? 0
-    const price1 = usd1.value ?? 0
-    // the position's token0 — does it match the loaded pool's token0?
-    const sameOrient = p.pool.token0.symbol.toLowerCase() === meta.value.symbol0.toLowerCase()
-    const usdForLoaded0 = sameOrient ? v0 : v1
-    const usdForLoaded1 = sameOrient ? v1 : v0
+// LOCK-IN: a position's SOURCE-INTRINSIC figures, frozen at the moment it's checked
+// into the queue, from its LIVE values (currentValueUsd is the critically-accurate
+// real-time number). A later refresh won't shift the planned rebalance. The in-kind
+// vs cash split is NOT frozen here — it's target-relative and computed live, so you
+// can change the target pool after locking and the mapping follows. Income =
+// lifetime (unclaimed fees + rewards + logged claims).
+interface LockedExit {
+    id: string; chain: string; label: string
+    exitUsd: number          // live currentValueUsd at lock time
+    basisUsd: number         // principalUsd
+    principalPnlUsd: number  // exitUsd − basisUsd
+    incomeEarnedUsd: number  // fees + rewards + claimed (lifetime)
+    liveValued: boolean      // true if we had to fall back to live (no basis/value)
+}
+const lockedExits = ref<Record<string, LockedExit>>({})
+
+function captureExit(p: typeof positions.positions[number]): LockedExit {
+    const exitUsd = p.currentValueUsd ?? ((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ?? 0))
+    const basisUsd = p.principalUsd ?? 0
+    const unclaimedFees = p.fees?.totalUsd ?? 0
+    const rewardsUsd = (p.rewards ?? []).reduce((sum, r) => sum + (r.usd ?? 0), 0)
+    const claimedUsd = claims.totalFor(p.chain, p.id)
+    const label = `${p.pool.token0.symbol}/${p.pool.token1.symbol} #${p.id}`
     return {
-        amt0: price0 > 0 ? usdForLoaded0 / price0 : 0,
-        amt1: price1 > 0 ? usdForLoaded1 / price1 : 0,
+        id: p.id, chain: p.chain, label,
+        exitUsd,
+        basisUsd,
+        principalPnlUsd: exitUsd - basisUsd,
+        incomeEarnedUsd: unclaimedFees + rewardsUsd + claimedUsd,
+        liveValued: p.principalUsd == null,
     }
 }
-// total token amounts coming from all exited positions
+
+function toggleExit(id: string) {
+    const next = new Set(exitIds.value)
+    if (next.has(id)) {
+        next.delete(id)
+        const { [id]: _drop, ...rest } = lockedExits.value
+        lockedExits.value = rest
+    } else {
+        next.add(id)
+        const p = positions.positions.find((pp) => pp.id === id)
+        if (p) lockedExits.value = { ...lockedExits.value, [id]: captureExit(p) }
+    }
+    exitIds.value = next
+}
+// re-capture ALL queued sources' live figures at once — the direct way to refresh
+// a staged rebalance after a price move, without the unselect/reselect dance.
+function relockExits() {
+    const fresh: Record<string, LockedExit> = {}
+    for (const id of exitIds.value) {
+        const p = positions.positions.find((pp) => pp.id === id)
+        if (p) fresh[id] = captureExit(p)
+    }
+    lockedExits.value = fresh
+}
+// Clear the whole staged rebalance: the exit queue, locked figures, the commit
+// fields AND the prefilled target deposit (which was derived from the exits, so it
+// must reset too). Called automatically after a commit, and by the manual Clear
+// button. The exited positions clear from the ladder's queued state immediately;
+// they leave the ladder itself only after the next portfolio refresh fetches the
+// post-exit wallet.
+// the small "clear" by the range/width: clears the price bounds AND the target
+// deposit (they're set together when planning, so clearing one should drop both).
+function clearRangeAndTarget() {
+    lowerPrice.value = ''
+    upperPrice.value = ''
+    targetUsd.value = ''
+}
+function clearStagedRebalance() {
+    exitIds.value = new Set()
+    lockedExits.value = {}
+    commitTokenId.value = ''
+    commitNote.value = ''
+    commitDone.value = null
+    // the target deposit is now ONLY your added capital (exits fund separately), so
+    // clearing the exit queue leaves your typed deposit alone — a cleaner separation.
+}
+// clear exits when the loaded pool changes (positions may differ) — but NOT while
+// restoring persisted state, where we deliberately set the pool and keep the queue.
+let restoring = false
+watch([poolAddress, chain], () => {
+    if (restoring) return
+    exitIds.value = new Set(); lockedExits.value = {}
+})
+
+// PER-TOKEN exit mapping. For an exited position, each of its TWO tokens is judged
+// independently against the loaded (target) pool's token0/token1:
+//   - a token that MATCHES a target token flows IN-KIND (amt0/amt1) — you keep it,
+//     the sell-less math fills the rest.
+//   - a token that matches NEITHER becomes generic CASH on hand (cashUsd), swappable
+//     to fund the target buys.
+// This subsumes the old same-pair-only case (both match) and cleanly handles the
+// cross-pollination cases: P33/USDC → P33/WAVAX contributes P33 in-kind + USDC cash;
+// WAVAX/WETH → P33/WAVAX contributes WAVAX in-kind + WETH cash; a fully unrelated
+// pair contributes all cash.
+function exitedAmountsFor(p: typeof positions.positions[number]): { amt0: number; amt1: number; cashUsd: number } {
+    if (!meta.value) return { amt0: 0, amt1: 0, cashUsd: 0 }
+    const price0 = usd0.value ?? 0
+    const price1 = usd1.value ?? 0
+    const tgt0 = meta.value.symbol0.toLowerCase()
+    const tgt1 = meta.value.symbol1.toLowerCase()
+    let amt0 = 0, amt1 = 0, cashUsd = 0
+    // examine each of the position's two tokens by symbol + its current USD value
+    const legs: { sym: string; usd: number }[] = [
+        { sym: p.pool.token0.symbol.toLowerCase(), usd: p.currentValue0Usd ?? 0 },
+        { sym: p.pool.token1.symbol.toLowerCase(), usd: p.currentValue1Usd ?? 0 },
+    ]
+    for (const leg of legs) {
+        if (leg.sym === tgt0 && price0 > 0) amt0 += leg.usd / price0          // in-kind token0
+        else if (leg.sym === tgt1 && price1 > 0) amt1 += leg.usd / price1     // in-kind token1
+        else cashUsd += leg.usd                                               // non-matching → cash
+    }
+    return { amt0, amt1, cashUsd }
+}
+// human-readable breakdown of what ONE exit contributes to the target: which token
+// goes in-kind (with amount) and how much becomes cash. Drives the per-row clarity
+// ("X WAVAX in-kind · $Y as cash") so you can see each source's actual contribution.
+function exitContribution(p: typeof positions.positions[number]): string {
+    if (!meta.value) return ''
+    const e = exitedAmountsFor(p)
+    const parts: string[] = []
+    if (e.amt0 > 0) parts.push(`${fmtAmt(e.amt0)} ${meta.value.symbol0} in-kind`)
+    if (e.amt1 > 0) parts.push(`${fmtAmt(e.amt1)} ${meta.value.symbol1} in-kind`)
+    if (e.cashUsd > 0.01) parts.push(`${fmtUsd(e.cashUsd)} as cash`)
+    return parts.join(' · ')
+}
+// total IN-KIND token amounts coming from ALL exited positions (any pair, per-token
+// matched). Iterates every queued exit — not just same-pair — so cross-pollination
+// sources contribute their matching legs here and their non-matching legs as cash.
 const exitedTokens = computed(() => {
     let amt0 = 0, amt1 = 0
-    for (const p of samePairPositions.value) {
+    for (const p of exitSourcePositions.value) {
         if (!exitIds.value.has(p.id)) continue
         const e = exitedAmountsFor(p)
         amt0 += e.amt0; amt1 += e.amt1
     }
     return { amt0, amt1 }
 })
+// non-matching exit legs → generic cash on hand (prefill). Funds target buys via the
+// cash-first trade math, exactly like typed cash.
+const exitCashUsd = computed(() => {
+    let cash = 0
+    for (const p of exitSourcePositions.value) {
+        if (!exitIds.value.has(p.id)) continue
+        cash += exitedAmountsFor(p).cashUsd
+    }
+    return cash
+})
 const exitedUsd = computed(() => {
     const p0 = usd0.value ?? 0, p1 = usd1.value ?? 0
-    return exitedTokens.value.amt0 * p0 + exitedTokens.value.amt1 * p1
+    // total pulled out = in-kind token value + cash from non-matching legs
+    return exitedTokens.value.amt0 * p0 + exitedTokens.value.amt1 * p1 + exitCashUsd.value
 })
 const anyExiting = computed(() => exitIds.value.size > 0)
+
+// ── COMMIT model: what gets written to the rebalance/lineage ledger ──
+// The locked exits that are actually queued (source-intrinsic, frozen at check).
+const lockedExitList = computed(() =>
+    [...exitIds.value].map((id) => lockedExits.value[id]).filter((x): x is LockedExit => !!x),
+)
+// Carried total-return the lineage owes itself = Σ sources' (principal P&L + income).
+const carriedReturnUsd = computed(() =>
+    lockedExitList.value.reduce((sum, e) => sum + e.principalPnlUsd + e.incomeEarnedUsd, 0),
+)
+// rolled-over = exit value actually deployed into the new position (carries lineage),
+// capped at the deploy total (if you kept some exit value as cash, only the deployed
+// slice rolls over). new capital = the rest of the deposit — fresh "buy-the-dip"
+// money (typed cash + typed holdings) that never took the loss.
+// lineage split: rolled-over = the exit funding (carries the lineage), new-capital =
+// your added fresh cash + any held target-pair tokens you contributed (fresh funds,
+// no carried loss). Maps onto the funding sources.
+const rolledOverUsd = computed(() => exitFundingUsd.value)
+const newCapitalUsd = computed(() => addedDepositUsd.value + heldTargetUsd.value)
+
+// ── commit UI state ──
+const commitTokenId = ref('')      // the new position's tokenId (if already minted)
+const commitNote = ref('')         // optional free text ("P33 loss → vol/vol recovery")
+const commitDone = ref<string | null>(null) // event id after a successful commit
+const commitDoneMsg = ref('')      // static confirmation captured at commit (fields reset after)
+
+// a block-explorer link to help find the freshly-minted position's tokenId.
+// Pharaoh's own UI doesn't surface tokenIds, so on Avalanche we point at the CL
+// position-manager NFT contract on Snowtrace — your minted position shows up there
+// as an ERC-721 with its tokenId (path form: /nft/<manager>/<tokenId>). On Ethereum
+// the Uniswap NFT manager's Etherscan token page serves the same purpose.
+const targetExplorerUrl = computed(() => {
+    if (chain.value === 'ethereum') {
+        const mgr = '0xC36442b4a4522E871399CD717aBDD847Ab11cb67' // Uniswap V3 NFT manager
+        return `https://etherscan.io/token/${mgr}`
+    }
+    // Avalanche — Pharaoh CL NFT position manager on Snowtrace
+    const mgr = '0x0B4478e810D48B5882D4019D435A2f864Bab4F39'
+    return `https://snowtrace.io/token/${mgr}`
+})
+const explorerHint = computed(() =>
+    chain.value === 'ethereum'
+        ? 'find your new position NFT (tokenId) on Etherscan ↗'
+        : 'find your new position NFT (tokenId) on Snowtrace ↗',
+)
+const targetPoolLabel = computed(() =>
+    meta.value ? `${meta.value.symbol0}/${meta.value.symbol1}${meta.value.feeTier ? ' ' + fmtFeeTier(meta.value.feeTier) : ''}` : '',
+)
+
+// write the rebalance event. pending=true commits without a tokenId (link later via
+// the orphan-assignment step on a refresh). Returns nothing; sets commitDone.
+function commitRebalance(pending: boolean) {
+    if (!anyExiting.value || !meta.value) return
+    const toLabel = commitTokenId.value.trim()
+        ? `${targetPoolLabel.value} #${commitTokenId.value.trim()}`
+        : `${targetPoolLabel.value} (pending)`
+    const id = rebalance.record({
+        toChain: chain.value,
+        toTokenId: pending ? null : commitTokenId.value.trim(),
+        toLabel,
+        toPoolLabel: targetPoolLabel.value,
+        sources: lockedExitList.value.map((e) => ({
+            key: `${e.chain}:${e.id}`,
+            label: e.label,
+            exitUsd: e.exitUsd,
+            basisUsd: e.basisUsd,
+            principalPnlUsd: e.principalPnlUsd,
+            incomeEarnedUsd: e.incomeEarnedUsd,
+            partial: false,
+        })),
+        rolledOverUsd: rolledOverUsd.value,
+        newCapitalUsd: newCapitalUsd.value,
+        note: commitNote.value.trim() || undefined,
+    })
+    // capture a static confirmation BEFORE clearing (the message depends on fields
+    // we're about to reset), then clear the whole staged rebalance so the ladder's
+    // queued count drops to 0 and nothing lingers for the next rebalance.
+    const tid = commitTokenId.value.trim()
+    commitDoneMsg.value = tid
+        ? `✓ Rebalance recorded → #${tid}.`
+        : '✓ Rebalance recorded (pending — link the new position on your next refresh).'
+    clearStagedRebalance()
+    commitDone.value = id
+}
 
 // EFFECTIVE held amounts = typed holdings + exited position tokens. The trade
 // math (result), heldUsd, and baseline all read these so exit capital flows in.
 const effectiveHeld0 = computed(() => n(have0.value) + exitedTokens.value.amt0)
 const effectiveHeld1 = computed(() => n(have1.value) + exitedTokens.value.amt1)
 
-// PREFILL the deploy-$ box with the exit value when positions are exited, so the
-// exit amount BECOMES the target deposit (Rob's "pull all axis together"). It's
-// overridable: once the user types their own value we stop auto-updating it, and
-// when all exits clear we remove only the auto-value (a typed override is kept).
-// With targetUsd = exitedUsd, cash no longer grows the deposit — it funds buys
-// via the cash-first math, shrinking the exited-token sell toward zero.
-watch([exitedUsd, anyExiting], ([usd, exiting]) => {
-    if (exiting) {
-        // keep in sync with the exit value unless the user has overridden it
-        if (targetUsdAutoset.value || targetUsd.value === '') {
-            targetUsd.value = usd > 0 ? usd.toFixed(2) : ''
-            targetUsdAutoset.value = true
-        }
-    } else if (targetUsdAutoset.value) {
-        // exits cleared and the box still holds our auto-value → restore entry mode
-        targetUsd.value = ''
-        targetUsdAutoset.value = false
-    }
-})
-// a manual edit to the deploy box drops the auto-flag so we stop overwriting it
-watch(targetUsd, (v) => {
-    if (!targetUsdAutoset.value) return
-    // if the new value no longer equals the exit prefill, the user typed it
-    const prefill = exitedUsd.value > 0 ? exitedUsd.value.toFixed(2) : ''
-    if (v !== prefill) targetUsdAutoset.value = false
-})
+// NOTE: exits no longer prefill the target-deposit field. The exit value is the
+// PRIMARY funding source, shown separately (exitFundingUsd), and the target-deposit
+// field is now ONLY your own added capital. Total deploy = exits + your deposit (see
+// deployUsd). This keeps the two scopes clean: the entry 'clear' touches only your
+// typed deposit, the rebalance 'clear exits' touches only the exit source — neither
+// reaches into the other's number.
 
 // ── drift facts for an exited position (phase 1): from entry + out of range ──
 // Pair-price drift from entry: reconstruct entry price from entryValue/deposited,
@@ -652,10 +869,16 @@ type ExitedPos = typeof positions.positions[number]
 // one row per exited position, each carrying its precomputed phase-2 facts, so
 // the template iterates {p, f} pairs — no index-access that strict Volar
 // (noUncheckedIndexedAccess) would re-widen to possibly-undefined.
-const exitedRows = computed<{ p: ExitedPos; f: Phase2 }[]>(() =>
-    samePairPositions.value
+// Same-pair exits get full phase-2 facts (IL/drift are pair-relative — only
+// meaningful vs the target pool). Cross-pair exits show their frozen figures only.
+const samePairIds = computed(() => new Set(samePairPositions.value.map((p) => p.id)))
+const exitedRows = computed<{ p: ExitedPos; f: Phase2 | null; samePair: boolean }[]>(() =>
+    exitSourcePositions.value
         .filter((p) => exitIds.value.has(p.id))
-        .map((p) => ({ p, f: phase2For(p) })),
+        .map((p) => {
+            const samePair = samePairIds.value.has(p.id)
+            return { p, f: samePair ? phase2For(p) : null, samePair }
+        }),
 )
 
 // aggregate loss + value across all exited positions. Days-to-recover must be
@@ -666,6 +889,7 @@ const exitedAgg = computed(() => {
     let il = 0, total = 0, value = 0
     let obsWeighted = 0, obsValue = 0
     for (const { p, f } of exitedRows.value) {
+        if (!f) continue // cross-pair exit: no pair-relative IL/recover math
         il += f.ilLossUsd
         total += f.totalLossUsd
         value += p.currentValueUsd ?? 0
@@ -698,6 +922,7 @@ function pairTypeInfoLabel(t: PairType | null): string {
 
 // ── persistence (survive tab navigation) ──
 function saveState() {
+    if (restoring) return // don't clobber saved state mid-restore
     try {
         localStorage.setItem(LS_KEY, JSON.stringify({
             chain: chain.value, poolAddress: poolAddress.value, mode: mode.value,
@@ -705,11 +930,21 @@ function saveState() {
             targetPct0: targetPct0.value, targetUsd: targetUsd.value,
             lowerPrice: lowerPrice.value, upperPrice: upperPrice.value,
             priceOverride: priceOverride.value, inverted: inverted.value,
+            // rebalance queue: the exit selection + the figures LOCKED at check time, plus
+            // the in-progress commit fields — so a round-trip to the portfolio and back
+            // doesn't lose a staged rebalance.
+            exitIds: [...exitIds.value],
+            lockedExits: lockedExits.value,
+            commitTokenId: commitTokenId.value, commitNote: commitNote.value,
         }))
     } catch { /* storage full/blocked — fine */ }
 }
-// autosave on any input change
-watch([chain, poolAddress, mode, have0, have1, cashUsd, targetPct0, targetUsd, lowerPrice, upperPrice, priceOverride, inverted], saveState)
+// autosave on any input change (incl. the exit queue + commit fields)
+watch(
+    [chain, poolAddress, mode, have0, have1, cashUsd, targetPct0, targetUsd, lowerPrice, upperPrice, priceOverride, inverted, exitIds, lockedExits, commitTokenId, commitNote],
+    saveState,
+    { deep: true },
+)
 
 // handoff from Pool Discovery: a pending pool to load, overriding saved state
 const PENDING_KEY = 'lp:entryPlanner:pendingPool'
@@ -740,6 +975,7 @@ onMounted(async () => {
         const raw = localStorage.getItem(LS_KEY)
         if (!raw) return
         const s = JSON.parse(raw)
+        restoring = true // suppress the pool-change clear + mid-restore saves
         chain.value = s.chain ?? 'avalanche'
         poolAddress.value = s.poolAddress ?? ''
         mode.value = s.mode ?? 'beginner'
@@ -747,8 +983,14 @@ onMounted(async () => {
         targetPct0.value = s.targetPct0 ?? '50'; targetUsd.value = s.targetUsd ?? ''
         lowerPrice.value = s.lowerPrice ?? ''; upperPrice.value = s.upperPrice ?? ''
         priceOverride.value = s.priceOverride ?? ''; inverted.value = !!s.inverted
+        // restore the staged rebalance queue (locked figures survive the round-trip)
+        if (Array.isArray(s.exitIds)) exitIds.value = new Set(s.exitIds)
+        if (s.lockedExits && typeof s.lockedExits === 'object') lockedExits.value = s.lockedExits
+        commitTokenId.value = s.commitTokenId ?? ''; commitNote.value = s.commitNote ?? ''
         if (poolAddress.value) await loadPool()
-    } catch { /* corrupt state — ignore */ }
+    } catch { /* corrupt state — ignore */ } finally {
+        restoring = false
+    }
 })
 </script>
 
@@ -798,83 +1040,119 @@ onMounted(async () => {
                 <input v-model="priceOverride" placeholder="override (what-if)" class="pl-field pl-override num" />
             </div>
 
-            <!-- holdings: pair tokens + plain cash -->
-            <div class="pl-holdings">
-                <span class="pl-label">You hold</span>
-                <div class="pl-hold-row">
-                    <input v-model="have0" type="number" step="any" :placeholder="meta.symbol0" class="pl-field num" />
-                    <span class="pl-tok subtle">{{ meta.symbol0 }}</span>
-                    <span class="pl-eq subtle">{{ have0Usd != null ? '≈ ' + fmtUsd(have0Usd) : '' }}</span>
-                </div>
-                <div class="pl-hold-row">
-                    <input v-model="have1" type="number" step="any" :placeholder="meta.symbol1" class="pl-field num" />
-                    <span class="pl-tok subtle">{{ meta.symbol1 }}</span>
-                    <span class="pl-eq subtle">{{ have1Usd != null ? '≈ ' + fmtUsd(have1Usd) : '' }}</span>
-                </div>
-                <div class="pl-hold-row">
-                    <input v-model="cashUsd" type="number" step="any" placeholder="cash" class="pl-field num" />
-                    <span class="pl-tok subtle">$ cash</span>
-                    <span class="pl-eq subtle">{{ cashNum > 0 ? '≈ ' + fmtUsd(cashNum) : '' }}</span>
-                </div>
-                <div class="pl-held-total subtle num">Total deployable: {{ fmtUsd(heldUsd) }}</div>
-            </div>
+            <!-- config inputs in TWO columns to use the horizontal space before the exit
+           /rebalance section below: left = holdings + mode; right = range + add +
+           funding + width. Stacks on narrow screens. -->
+            <div class="pl-config">
+                <div class="pl-config-col">
+                    <!-- holdings: pair tokens + plain cash -->
+                    <div class="pl-holdings">
+                        <span class="pl-label">{{ anyExiting ? 'Also contribute' : 'You hold' }}</span>
+                        <div class="pl-hold-row">
+                            <input v-model="have0" type="number" step="any" :placeholder="meta.symbol0"
+                                class="pl-field num" />
+                            <span class="pl-tok subtle">{{ meta.symbol0 }}</span>
+                            <span class="pl-eq subtle">{{ have0Usd != null ? '≈ ' + fmtUsd(have0Usd) : '' }}</span>
+                        </div>
+                        <div class="pl-hold-row">
+                            <input v-model="have1" type="number" step="any" :placeholder="meta.symbol1"
+                                class="pl-field num" />
+                            <span class="pl-tok subtle">{{ meta.symbol1 }}</span>
+                            <span class="pl-eq subtle">{{ have1Usd != null ? '≈ ' + fmtUsd(have1Usd) : '' }}</span>
+                        </div>
+                        <!-- standalone cash only in ENTRY mode. In rebalance, "Add" below is the
+             fresh-cash lever (cash = Add there), so this row would be redundant. -->
+                        <div class="pl-hold-row" v-if="!anyExiting">
+                            <input v-model="cashUsd" type="number" step="any" placeholder="cash" class="pl-field num" />
+                            <span class="pl-tok subtle">$ cash</span>
+                            <span class="pl-eq subtle">{{ cashNum > 0 ? '≈ ' + fmtUsd(cashNum) : '' }}</span>
+                        </div>
+                        <div v-if="!anyExiting" class="pl-held-total subtle num">Total deployable: {{ fmtUsd(heldUsd) }}
+                        </div>
+                        <div v-else class="pl-held-total subtle">held target-pair tokens add to your deploy below</div>
+                    </div>
 
-            <!-- mode -->
-            <div class="pl-modes">
-                <button :class="{ active: mode === 'beginner' }" @click="mode = 'beginner'">Beginner (ratio +
-                    $)</button>
-                <button :class="{ active: mode === 'custom' }" @click="mode = 'custom'">Custom (range)</button>
-            </div>
+                    <!-- mode -->
+                    <div class="pl-modes">
+                        <button :class="{ active: mode === 'beginner' }" @click="mode = 'beginner'">Beginner (ratio +
+                            $)</button>
+                        <button :class="{ active: mode === 'custom' }" @click="mode = 'custom'">Custom (range)</button>
+                    </div>
+                </div><!-- /pl-config-col (left) -->
 
-            <!-- beginner: target ratio + $ -->
-            <div v-if="mode === 'beginner'" class="pl-mode-in">
-                <span class="pl-label">Target</span>
-                <input v-model="targetPct0" type="number" step="any" class="pl-field pl-pct num" :disabled="hasRange"
-                    :title="hasRange ? 'Range sets the ratio — clear the width to set it manually' : ''" />
-                <span class="subtle" :class="{ 'pl-muted-out': hasRange }">% in {{ meta.symbol0 }} by $</span>
-                <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
-                <span class="subtle">to deploy
-                    <em v-if="anyExiting && targetUsdAutoset" class="pl-hint pl-prefill">— prefilled with your exit
-                        value; edit to override</em>
-                    <em v-else class="pl-hint">— blank: buy to match what you hold</em>
-                </span>
-                <span v-if="hasRange" class="subtle pl-ratio-note">ratio set by the range below</span>
-            </div>
+                <div class="pl-config-col">
+                    <!-- beginner: target ratio + $ -->
+                    <div v-if="mode === 'beginner'" class="pl-mode-in">
+                        <span class="pl-label">Target</span>
+                        <input v-model="targetPct0" type="number" step="any" class="pl-field pl-pct num"
+                            :disabled="hasRange"
+                            :title="hasRange ? 'Range sets the ratio — clear the width to set it manually' : ''" />
+                        <span class="subtle" :class="{ 'pl-muted-out': hasRange }">% in {{ meta.symbol0 }} by $</span>
+                        <input v-model="targetUsd" type="number" step="any" placeholder="$"
+                            class="pl-field num pl-deploy-in" />
+                        <span class="subtle">{{ anyExiting ? 'to ADD to exits' : 'to deploy' }}
+                            <em v-if="anyExiting" class="pl-hint">— extra capital on top of your exit funding
+                                (optional)</em>
+                            <em v-else class="pl-hint">— blank: buy to match what you hold</em>
+                        </span>
+                        <span v-if="hasRange" class="subtle pl-ratio-note">ratio set by the range below</span>
+                    </div>
 
-            <!-- custom: range (tick-stepped) -->
-            <div v-else class="pl-mode-in">
-                <span class="pl-label">Range</span>
-                <input v-model="lowerPrice" type="number" :step="priceStep" placeholder="lower" class="pl-field num" />
-                <span class="subtle">to</span>
-                <input v-model="upperPrice" type="number" :step="priceStep" placeholder="upper" class="pl-field num" />
-                <span class="subtle">{{ priceUnit }}</span>
-            </div>
+                    <!-- custom: range (tick-stepped) -->
+                    <div v-else class="pl-mode-in">
+                        <span class="pl-label">Range</span>
+                        <input v-model="lowerPrice" type="number" :step="priceStep" placeholder="lower"
+                            class="pl-field num" />
+                        <span class="subtle">to</span>
+                        <input v-model="upperPrice" type="number" :step="priceStep" placeholder="upper"
+                            class="pl-field num" />
+                        <span class="subtle">{{ priceUnit }}</span>
+                    </div>
 
-            <!-- deploy-$ target (both modes): blank = anchor on holdings (buy the
+                    <!-- deploy-$ target (both modes): blank = anchor on holdings (buy the
            complementary side only); a value = size to that total (the max-out).
            On rebalance it's PREFILLED with the exit value (the exit amount becomes
            the target), so cash funds the buy instead of growing the deposit. -->
-            <div v-if="mode === 'custom'" class="pl-mode-in">
-                <span class="pl-label">Deploy</span>
-                <input v-model="targetUsd" type="number" step="any" placeholder="$" class="pl-field num pl-deploy-in" />
-                <span class="subtle">total
-                    <em v-if="anyExiting && targetUsdAutoset" class="pl-hint pl-prefill">— prefilled with your exit
-                        value; edit to override</em>
-                    <em v-else class="pl-hint">— blank: buy to match what you hold; set a value to size up</em>
-                </span>
-            </div>
+                    <div v-if="mode === 'custom'" class="pl-mode-in">
+                        <span class="pl-label">{{ anyExiting ? 'Add' : 'Deploy' }}</span>
+                        <input v-model="targetUsd" type="number" step="any" placeholder="$"
+                            class="pl-field num pl-deploy-in" />
+                        <span class="subtle">{{ anyExiting ? 'on top of exits' : 'total' }}
+                            <em v-if="anyExiting" class="pl-hint">— extra capital on top of your exit funding
+                                (optional)</em>
+                            <em v-else class="pl-hint">— blank: buy to match what you hold; set a value to size up</em>
+                        </span>
+                    </div>
 
-            <!-- quick-width presets (±% around current price) — both modes -->
-            <div v-if="currentPrice != null" class="pl-presets">
-                <span class="pl-label">{{ mode === 'beginner' ? 'Range' : 'Quick width' }}</span>
-                <button v-for="pct in WIDTH_PRESETS" :key="pct" class="pl-preset"
-                    :class="{ active: activePreset === pct }" @click="applyWidthPreset(pct)">±{{ pct }}%</button>
-                <span class="subtle pl-preset-hint">
-                    {{ mode === 'beginner' ? 'the range sets your token ratio' : 'or type bounds above' }}
-                </span>
-                <button v-if="hasRange" class="pl-clear-range" @click="lowerPrice = ''; upperPrice = ''"
-                    title="Clear the range (back to manual ratio in beginner)">clear</button>
-            </div>
+                    <!-- funding breakdown (rebalance only): exits are the primary source; your
+           added deposit sits on top; total is the two summed. Makes the scopes
+           explicit so neither 'clear' reaches into the other's number. -->
+                    <div v-if="anyExiting" class="pl-funding num">
+                        <span class="pl-fund-line"><span class="subtle">From exits</span> {{ fmtUsd(exitFundingUsd) }}
+                            <em class="pl-hint">primary source</em></span>
+                        <span class="pl-fund-line" v-if="addedDepositUsd > 0"><span class="subtle">+ Added cash</span>
+                            {{ fmtUsd(addedDepositUsd) }} <em class="pl-hint">buy-the-dip</em></span>
+                        <span class="pl-fund-line" v-if="heldTargetUsd > 0"><span class="subtle">+ Held {{ meta.symbol0
+                                }}/{{ meta.symbol1 }}</span> {{ fmtUsd(heldTargetUsd) }} <em class="pl-hint">tokens you
+                                contribute</em></span>
+                        <span class="pl-fund-line pl-fund-total"><span class="subtle">= Total deploy</span> <strong>{{
+                                fmtUsd(deployUsd) }}</strong></span>
+                    </div>
+
+                    <!-- quick-width presets (±% around current price) — both modes -->
+                    <div v-if="currentPrice != null" class="pl-presets">
+                        <span class="pl-label">{{ mode === 'beginner' ? 'Range' : 'Quick width' }}</span>
+                        <button v-for="pct in WIDTH_PRESETS" :key="pct" class="pl-preset"
+                            :class="{ active: activePreset === pct }" @click="applyWidthPreset(pct)">±{{ pct
+                            }}%</button>
+                        <span class="subtle pl-preset-hint">
+                            {{ mode === 'beginner' ? 'the range sets your token ratio' : 'or type bounds above' }}
+                        </span>
+                        <button v-if="hasRange" class="pl-clear-range" @click="clearRangeAndTarget"
+                            title="Clear the range and the target deposit">clear</button>
+                    </div>
+                </div><!-- /pl-config-col (right) -->
+            </div><!-- /pl-config -->
 
             <!-- ── OUTPUT ── -->
             <div v-if="result && split" class="pl-out num">
@@ -961,30 +1239,113 @@ onMounted(async () => {
                 </div>
             </div>
 
-            <!-- position overlay: planned range in context of existing positions -->
-            <div v-if="canOverlay" class="pl-overlay">
-                <label class="pl-overlay-toggle">
-                    <input type="checkbox" v-model="showPositions" />
-                    <span>Show my positions</span>
-                    <span v-if="samePairPositions.length" class="subtle">
-                        — {{ samePairPositions.length }} in {{ meta.symbol0 }}/{{ meta.symbol1 }}
-                    </span>
-                    <span v-else class="subtle">— none held in this pair yet</span>
-                </label>
-                <div v-if="showPositions && prospectiveEntry" class="pl-overlay-bar">
-                    <PlannerRangeBar :positions="samePairPositions" :prospective="prospectiveEntry"
-                        :highlight-pool="poolAddress" :exit-ids="exitIds" @toggle-exit="toggleExit" />
-                    <p class="subtle pl-overlay-note">
-                        The dashed <strong>PLAN</strong> row is your prospective range; the gold dot flags positions
-                        in the exact pool you're planning. Check <strong>Exit</strong> on a position to fund the new
-                        one from its tokens.
-                    </p>
+            <!-- fund ladder (left) + range bar overlay (right) sit side by side. When the
+           ladder is collapsed (hidden, or "queued only"), it goes compact and the
+           range bar grows to fill the freed horizontal space — the range bar is the
+           spatial read on the new pair strategy, so it earns the room. -->
+            <div class="pl-fund-overlay-row" :class="{ 'ladder-compact': !showFundLadder || effectiveCollapsed }">
+                <!-- ── FUND FROM POSITIONS ── the exit-source ladder over ALL active positions
+           (cross-pollination). Same-pair positions ALSO appear in the range bar on
+           the right; this ladder is the superset. Collapsed by default. -->
+                <div class="pl-fund">
+                    <div class="pl-fund-head">
+                        <label class="pl-fund-toggle">
+                            <input type="checkbox" v-model="showFundLadder" />
+                            <span>Fund from positions</span>
+                            <span class="subtle">— {{ exitSourcePositions.length }} active on {{ chainLabel(chain)
+                                }}<template v-if="anyExiting">, {{ exitIds.size }} queued</template></span>
+                        </label>
+                        <!-- collapse toggle: available whenever the ladder is open. Shows "queued
+               only" when there's a queue to collapse to, and "show all" whenever
+               we're collapsed — so you can always get back to the full list even
+               after unselecting the last source. -->
+                        <button v-if="showFundLadder && (anyExiting || fundCollapsed)" class="pl-fund-collapse"
+                            @click="fundCollapsed = !fundCollapsed">
+                            {{ effectiveCollapsed ? `show all ${exitSourcePositions.length}` : 'queued only' }}
+                        </button>
+                    </div>
+                    <div v-if="showFundLadder" class="pl-fund-body">
+                        <ul class="pl-fund-list">
+                            <li v-for="p in fundLadder" :key="p.id" class="pl-fund-row"
+                                :class="{ queued: exitIds.has(p.id), 'cross-pair': !samePairIds.has(p.id) }">
+                                <label class="pl-fund-check">
+                                    <input type="checkbox" :checked="exitIds.has(p.id)"
+                                        :disabled="(p.currentValueUsd ?? ((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ?? 0))) <= 0"
+                                        @change="toggleExit(p.id)" />
+                                    <span class="pl-fund-main">
+                                        <span class="pl-fund-top">
+                                            <span class="pl-fund-pair">{{ p.pool.token0.symbol }}/{{
+                                                p.pool.token1.symbol }}</span>
+                                            <span class="subtle pl-fund-id">#{{ p.id }}</span>
+                                            <span class="pl-fund-val num">{{ fmtUsd(p.currentValueUsd ??
+                                                ((p.currentValue0Usd ?? 0)
+                                                + (p.currentValue1Usd ?? 0))) }}</span>
+                                        </span>
+                                        <span class="pl-fund-tag" :class="samePairIds.has(p.id) ? 'same' : 'cross'">
+                                            {{ samePairIds.has(p.id) ? 'same pair — in-kind' : '→ cash + matched legs'
+                                            }}
+                                        </span>
+                                    </span>
+                                </label>
+                            </li>
+                        </ul>
+                        <p class="subtle pl-fund-note">
+                            Each exited token that matches a target token flows in-kind; non-matching tokens become
+                            cash on hand. Values lock in when you check a position.
+                        </p>
+                    </div>
+                </div>
 
-                    <!-- rebalance: exiting positions fund the new one; drift + phase-2 facts -->
-                    <div v-if="anyExiting" class="pl-rebal">
-                        <div class="pl-rebal-head">
-                            <span class="pl-label">Rebalance — exiting {{ exitIds.size }}</span>
-                            <span class="subtle">{{ fmtUsd(exitedUsd) }} in tokens → the new position</span>
+                <!-- position overlay: planned range in context of existing positions (RIGHT) -->
+                <div v-if="canOverlay" class="pl-overlay">
+                    <label class="pl-overlay-toggle">
+                        <input type="checkbox" v-model="showPositions" />
+                        <span>Show range bar</span>
+                        <span v-if="samePairPositions.length" class="subtle">
+                            — {{ samePairPositions.length }} in {{ meta.symbol0 }}/{{ meta.symbol1 }}
+                        </span>
+                        <span v-else class="subtle">— none held in this pair yet</span>
+                    </label>
+                    <div v-if="showPositions && prospectiveEntry" class="pl-overlay-bar">
+                        <PlannerRangeBar :positions="samePairPositions" :prospective="prospectiveEntry"
+                            :highlight-pool="poolAddress" :exit-ids="exitIds" @toggle-exit="toggleExit" />
+                        <p class="subtle pl-overlay-note">
+                            The dashed <strong>PLAN</strong> row is your prospective range; the gold dot flags positions
+                            in the exact pool you're planning. Check <strong>Exit</strong> here or in the fund ladder.
+                        </p>
+                    </div>
+                </div>
+            </div><!-- /pl-fund-overlay-row -->
+
+            <!-- rebalance detail: exiting positions fund the new one; drift + phase-2 facts -->
+            <div v-if="anyExiting" class="pl-rebal">
+                <div class="pl-rebal-head">
+                    <span class="pl-label">Rebalance — exiting {{ exitIds.size }}</span>
+                    <span class="subtle">{{ fmtUsd(exitedUsd) }} → the new position</span>
+                    <button class="pl-relock" @click="relockExits"
+                        title="Re-capture all queued sources' current values at right-now prices (after a price move)">↻
+                        re-lock
+                        values</button>
+                    <button class="pl-clear" @click="clearStagedRebalance"
+                        title="Unqueue all exit sources (your typed deposit is kept)">✕ clear exits</button>
+                </div>
+
+                <!-- two columns: exit detail (left) · complete-rebalance (right), so the
+                 whole task fits side by side instead of a tall scroll. -->
+                <div class="pl-rebal-grid">
+                    <div class="pl-rebal-detail">
+                        <!-- aggregate contribution: in-kind tokens going straight in vs cash to swap -->
+                        <div class="pl-rebal-compose subtle num">
+                            <template v-if="exitedTokens.amt0 > 0">{{ fmtAmt(exitedTokens.amt0) }} {{ meta.symbol0
+                                }}</template>
+                            <template v-if="exitedTokens.amt0 > 0 && exitedTokens.amt1 > 0"> · </template>
+                            <template v-if="exitedTokens.amt1 > 0">{{ fmtAmt(exitedTokens.amt1) }} {{ meta.symbol1
+                                }}</template>
+                            <template v-if="(exitedTokens.amt0 > 0 || exitedTokens.amt1 > 0) && exitCashUsd > 0.01"> go
+                                in directly</template>
+                            <template v-if="exitCashUsd > 0.01"><template
+                                    v-if="exitedTokens.amt0 > 0 || exitedTokens.amt1 > 0"> · </template>{{
+                                fmtUsd(exitCashUsd) }} as cash to swap into the ratio</template>
                         </div>
 
                         <!-- pair type (auto, overridable) + its consequence framing -->
@@ -1000,23 +1361,27 @@ onMounted(async () => {
                         </div>
 
                         <ul class="pl-rebal-list">
-                            <li v-for="{ p, f } in exitedRows" :key="p.id" class="pl-rebal-item">
+                            <li v-for="{ p, f, samePair } in exitedRows" :key="p.id" class="pl-rebal-item">
                                 <div class="pl-rebal-row1">
-                                    <strong>#{{ p.id }}</strong>
-                                    <span class="subtle"> {{ fmtUsd((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ??
+                                    <strong>{{ p.pool.token0.symbol }}/{{ p.pool.token1.symbol }} #{{ p.id }}</strong>
+                                    <span class="subtle">{{ fmtUsd((p.currentValue0Usd ?? 0) + (p.currentValue1Usd ??
                                         0)) }}</span>
-                                    <template v-if="driftFor(p).driftPct != null">
-                                        · drift {{ driftFor(p).driftPct! >= 0 ? '+' : '' }}{{
-                                        driftFor(p).driftPct!.toFixed(1) }}% from entry
-                                    </template>
-                                    <template v-if="driftFor(p).outOfRange">
-                                        · {{ driftFor(p).outOfRange!.pct.toFixed(1) }}% {{ driftFor(p).outOfRange!.side
-                                        }} range
-                                    </template>
-                                    <template v-else> · in range</template>
+                                    <span v-if="samePair && driftFor(p).driftPct != null" class="subtle">
+                                        drift {{ driftFor(p).driftPct! >= 0 ? '+' : '' }}{{
+                                        driftFor(p).driftPct!.toFixed(1) }}%
+                                        from entry
+                                    </span>
+                                    <span v-if="samePair && driftFor(p).outOfRange" class="subtle">
+                                        {{ driftFor(p).outOfRange!.pct.toFixed(1) }}% {{ driftFor(p).outOfRange!.side }}
+                                        range
+                                    </span>
+                                    <span v-if="!samePair" class="pl-fund-tag cross">cross-pair → cash + matched
+                                        legs</span>
                                 </div>
-                                <!-- phase 2: IL + total P&L side by side, with attribution -->
-                                <div class="pl-rebal-loss">
+                                <!-- what this exit actually contributes to the target (in-kind vs cash) -->
+                                <div class="pl-rebal-contrib subtle">→ {{ exitContribution(p) }}</div>
+                                <!-- phase 2 (same-pair only): IL + total P&L side by side, with attribution -->
+                                <div v-if="f" class="pl-rebal-loss">
                                     <span v-if="f.ilFrac != null" class="pl-loss-chip" :class="{ neg: f.ilFrac < 0 }">
                                         IL {{ (f.ilFrac * 100).toFixed(2) }}%
                                         <span v-if="f.ilLossUsd > 0" class="subtle">(−{{ fmtUsd(f.ilLossUsd) }})</span>
@@ -1028,10 +1393,13 @@ onMounted(async () => {
                                             }})</span>
                                     </span>
                                     <span v-if="f.attribution.directional != null" class="subtle pl-attr">
-                                        market {{ f.attribution.directional >= 0 ? '+' : '' }}{{
+                                        price move {{ f.attribution.directional >= 0 ? '+' : '' }}{{
                                             (f.attribution.directional *
                                         100).toFixed(1) }}%
-                                        · AMM {{ f.ilFrac != null ? (f.ilFrac * 100).toFixed(2) + '%' : '—' }}
+                                        · IL from LP {{ f.ilFrac != null ? (f.ilFrac * 100).toFixed(2) + '%' : '—' }}
+                                        <span class="pl-attr-hint">(how much of the P&amp;L was the token price vs.
+                                            being in the
+                                            pool)</span>
                                     </span>
                                 </div>
                             </li>
@@ -1073,12 +1441,11 @@ onMounted(async () => {
                             <p class="subtle pl-recover-note">
                                 <template v-if="projectedAprFrac == null">Projected yield unavailable for this pool
                                     yet.</template>
-                                <template v-else>Projected uses the pool's {{ projectedAprIsReal ? 'realized' :
-                                    'estimated' }} yield at full TVL — your actual $/tick share depends on competing
-                                    liquidity.</template>
-                                <template v-if="anyObserved"> Observed is your own earning rate on the exited
+                                <template v-else>Projected = pool's {{ projectedAprIsReal ? 'realized' : 'estimated' }}
+                                    yield at full TVL; your share depends on competing liquidity.</template>
+                                <template v-if="anyObserved"> Observed = your own rate on the exited
                                     position(s).</template>
-                                Total-P&amp;L recovery assumes fees offset a market move, which they may not.
+                                Total-P&amp;L recovery assumes fees offset a market move.
                             </p>
                         </div>
 
@@ -1087,8 +1454,80 @@ onMounted(async () => {
                             (cash-first). Drift = how far the pair price moved from where you opened;
                             IL = divergence vs holding; P&amp;L = all-in vs your entry capital.
                         </p>
-                    </div>
-                </div>
+                    </div><!-- /pl-rebal-detail (left) -->
+
+                    <div class="pl-rebal-complete">
+                        <!-- ── COMPLETE REBALANCE ── writes the lineage event. Accountability:
+             carried total-return (principal P&L + income) the new position must earn
+             back; rolled-over vs buy-the-dip capital split. -->
+                        <div class="pl-commit">
+                            <div class="pl-commit-head">
+                                <span class="pl-label">Complete rebalance</span>
+                                <span class="subtle">writes a lineage record — the new position's recovery is tracked
+                                    against
+                                    it</span>
+                            </div>
+
+                            <!-- two columns: lineage facts (left) · commit inputs + actions (right) -->
+                            <div class="pl-commit-grid">
+                                <div class="pl-commit-facts num">
+                                    <div class="pl-cf lead">
+                                        <span class="pl-label">Carried total return</span>
+                                        <strong :class="{ neg: carriedReturnUsd < 0, pos: carriedReturnUsd >= 0 }">
+                                            {{ carriedReturnUsd >= 0 ? '+' : '−' }}{{ fmtUsd(abs(carriedReturnUsd)) }}
+                                        </strong>
+                                        <span class="sub">{{ carriedReturnUsd < 0
+                                            ? 'owed back as total return to break even' : 'lineage enters in profit'
+                                                }}</span>
+                                    </div>
+                                    <div class="pl-cf-row">
+                                        <div class="pl-cf">
+                                            <span class="pl-label">Rolled over</span>
+                                            <strong>{{ fmtUsd(rolledOverUsd) }}</strong>
+                                            <span class="sub">carries the lineage</span>
+                                        </div>
+                                        <div class="pl-cf">
+                                            <span class="pl-label">New capital</span>
+                                            <strong>{{ fmtUsd(newCapitalUsd) }}</strong>
+                                            <span class="sub">fresh funds — helps recover, carries no loss</span>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="pl-commit-form">
+                                    <input v-model="commitNote" type="text" class="pl-field pl-commit-notefield"
+                                        placeholder="note (optional) — e.g. P33 loss → vol/vol recovery" />
+                                    <div class="pl-commit-target">
+                                        <input v-model="commitTokenId" type="text" class="pl-field pl-commit-tid"
+                                            placeholder="new position tokenId" />
+                                        <a v-if="targetExplorerUrl" :href="targetExplorerUrl" target="_blank"
+                                            rel="noopener" class="pl-commit-explorer" :title="explorerHint">find tokenId
+                                            ↗</a>
+                                    </div>
+                                    <div class="pl-commit-actions">
+                                        <button class="pl-commit-btn primary" :disabled="!commitTokenId.trim()"
+                                            @click="commitRebalance(false)">Complete with tokenId</button>
+                                        <button class="pl-commit-btn" @click="commitRebalance(true)">Commit as
+                                            pending</button>
+                                    </div>
+                                    <p v-if="commitDone" class="pl-commit-done">{{ commitDoneMsg }}</p>
+                                    <p v-else class="subtle pl-commit-hint">
+                                        No tokenId yet? Commit as pending and link the new position on your next
+                                        refresh.
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+                    </div><!-- /pl-rebal-complete (right) -->
+                </div><!-- /pl-rebal-grid -->
+            </div>
+
+            <!-- post-commit confirmation — shown after the staged rebalance clears (queue
+           empties on commit, so the rebalance section above is gone). Dismisses on
+           the next staging action. -->
+            <div v-if="commitDone && !anyExiting" class="pl-committed">
+                <span>{{ commitDoneMsg }}</span>
+                <button class="pl-committed-x" @click="commitDone = null" aria-label="Dismiss">✕</button>
             </div>
         </template>
     </div>
@@ -1096,7 +1535,31 @@ onMounted(async () => {
 
 <style scoped>
 .planner {
-    max-width: 760px;
+    max-width: 1040px;
+}
+
+/* config inputs in two columns (left: holdings + mode · right: range + add +
+   funding + width) to use the horizontal space before the exit/rebalance section.
+   Stacks on narrow screens. */
+.pl-config {
+    display: grid;
+    grid-template-columns: minmax(300px, 1fr) minmax(320px, 1fr);
+    gap: 10px 28px;
+    align-items: start;
+    margin-bottom: 4px;
+}
+
+.pl-config-col {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+@media (max-width: 720px) {
+    .pl-config {
+        grid-template-columns: 1fr;
+    }
 }
 
 .pl-title {
@@ -1225,6 +1688,35 @@ onMounted(async () => {
     opacity: 1;
 }
 
+/* rebalance funding breakdown: exits + your deposit = total deploy */
+.pl-funding {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 2px 0 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--gold) 4%, transparent);
+    border: 1px solid color-mix(in srgb, var(--gold) 20%, var(--line));
+    font-size: 12.5px;
+}
+
+.pl-fund-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+}
+
+.pl-fund-total {
+    margin-top: 2px;
+    padding-top: 4px;
+    border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+.pl-fund-total strong {
+    font-size: 14px;
+}
+
 .pl-label {
     font-size: 10.5px;
     text-transform: uppercase;
@@ -1341,16 +1833,28 @@ onMounted(async () => {
     border-color: var(--gold);
 }
 
+/* trades (left) + summary metrics (right) side by side, using the wider planner.
+   Stacks on narrow screens. */
 .pl-out {
     margin-top: 12px;
     padding: 12px 14px;
     border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
     border-radius: 8px;
     background: color-mix(in srgb, var(--gold) 4%, transparent);
+    display: grid;
+    grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.3fr);
+    gap: 16px 24px;
+    align-items: start;
+}
+
+@media (max-width: 720px) {
+    .pl-out {
+        grid-template-columns: 1fr;
+    }
 }
 
 .pl-trade {
-    margin-bottom: 12px;
+    margin-bottom: 0;
 }
 
 .pl-trade-list {
@@ -1437,6 +1941,193 @@ onMounted(async () => {
 }
 
 /* position overlay */
+/* range bar is the PROMINENT element (the spatial read on the new pair strategy);
+   the fund ladder is the compact companion. When the ladder is EXPANDED it needs
+   room so its rows don't collide; when COLLAPSED (.ladder-compact) it shrinks and
+   the range bar grows to fill. Both stack full-width on a narrow screen. */
+.pl-fund-overlay-row {
+    display: flex;
+    gap: 20px;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    margin-top: 16px;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+}
+
+.pl-fund {
+    flex: 1 1 320px;
+    min-width: 300px;
+}
+
+.pl-fund-overlay-row>.pl-overlay {
+    flex: 1 1 380px;
+    min-width: 340px;
+    margin-top: 0;
+    border-top: none;
+    padding-top: 0;
+}
+
+/* collapsed: ladder gives up its width, range bar takes over */
+.pl-fund-overlay-row.ladder-compact>.pl-fund {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 340px;
+}
+
+.pl-fund-overlay-row.ladder-compact>.pl-overlay {
+    flex: 1 1 auto;
+    min-width: 420px;
+}
+
+@media (max-width: 660px) {
+
+    .pl-fund,
+    .pl-fund-overlay-row>.pl-overlay,
+    .pl-fund-overlay-row.ladder-compact>.pl-fund,
+    .pl-fund-overlay-row.ladder-compact>.pl-overlay {
+        flex-basis: 100%;
+        max-width: none;
+        min-width: 0;
+    }
+}
+
+.pl-fund-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.pl-fund-toggle {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.pl-fund-toggle input {
+    cursor: pointer;
+}
+
+.pl-fund-collapse {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.pl-fund-collapse:hover {
+    color: var(--text);
+    border-color: var(--gold);
+}
+
+.pl-fund-body {
+    margin-top: 8px;
+}
+
+.pl-fund-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 260px;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+/* two-line row: [pair · #id ········ value] / [tag] — value pinned right, tag below,
+   so nothing collides even in a narrow column. */
+.pl-fund-row {
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    font-size: 12px;
+}
+
+.pl-fund-row.queued {
+    border-color: color-mix(in srgb, var(--gold) 45%, var(--line));
+    background: color-mix(in srgb, var(--gold) 6%, var(--panel));
+}
+
+.pl-fund-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    cursor: pointer;
+    min-width: 0;
+}
+
+.pl-fund-check input {
+    cursor: pointer;
+    margin-top: 2px;
+    flex: 0 0 auto;
+}
+
+.pl-fund-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.pl-fund-top {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+}
+
+.pl-fund-pair {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.pl-fund-id {
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.pl-fund-val {
+    margin-left: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.pl-fund-tag {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    white-space: nowrap;
+    align-self: flex-start;
+}
+
+.pl-fund-tag.same {
+    background: color-mix(in srgb, var(--gold) 15%, transparent);
+    color: var(--gold);
+}
+
+.pl-fund-tag.cross {
+    background: color-mix(in srgb, var(--muted) 15%, transparent);
+    color: var(--muted);
+}
+
+.pl-fund-note {
+    font-size: 10.5px;
+    margin: 6px 0 0;
+    line-height: 1.5;
+}
+
 .pl-overlay {
     margin-top: 16px;
     border-top: 1px solid var(--line);
@@ -1465,6 +2156,149 @@ onMounted(async () => {
     line-height: 1.5;
 }
 
+/* complete-rebalance commit block */
+.pl-commit {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line));
+    background: color-mix(in srgb, var(--gold) 4%, transparent);
+}
+
+.pl-commit-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+/* two columns: facts | form. Stacks on narrow. */
+.pl-commit-grid {
+    display: grid;
+    grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.2fr);
+    gap: 16px;
+    align-items: start;
+}
+
+@media (max-width: 620px) {
+    .pl-commit-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.pl-commit-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.pl-cf-row {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+
+.pl-cf {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.pl-cf.lead strong {
+    font-size: 18px;
+}
+
+.pl-cf strong {
+    font-size: 14px;
+}
+
+.pl-cf strong.pos {
+    color: var(--green);
+}
+
+.pl-cf strong.neg {
+    color: var(--red);
+}
+
+.pl-cf .sub {
+    font-size: 10px;
+    color: var(--muted);
+}
+
+.pl-commit-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.pl-commit-notefield {
+    width: 100%;
+}
+
+.pl-commit-target {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.pl-commit-tid {
+    flex: 1 1 auto;
+}
+
+.pl-commit-explorer {
+    font-size: 11.5px;
+    color: var(--gold);
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.pl-commit-explorer:hover {
+    text-decoration: underline;
+}
+
+.pl-commit-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.pl-commit-btn {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.pl-commit-btn:hover:not(:disabled) {
+    border-color: var(--gold);
+}
+
+.pl-commit-btn.primary {
+    border-color: var(--gold);
+    background: color-mix(in srgb, var(--gold) 12%, var(--panel));
+}
+
+.pl-commit-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.pl-commit-done {
+    margin: 8px 0 0;
+    font-size: 12px;
+    color: var(--green);
+}
+
+.pl-commit-hint {
+    font-size: 10.5px;
+    margin: 6px 0 0;
+    line-height: 1.5;
+}
+
 /* rebalance exit summary */
 .pl-rebal {
     margin-top: 10px;
@@ -1474,12 +2308,121 @@ onMounted(async () => {
     background: color-mix(in srgb, var(--red) 4%, transparent);
 }
 
+/* rebalance body in two columns: exit detail (left) · complete-rebalance (right),
+   so the whole task fits side by side. Stacks on narrow. */
+.pl-rebal-grid {
+    display: grid;
+    grid-template-columns: minmax(300px, 1fr) minmax(300px, 1fr);
+    gap: 12px 24px;
+    align-items: start;
+    margin-top: 6px;
+}
+
+@media (max-width: 760px) {
+    .pl-rebal-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.pl-rebal-detail,
+.pl-rebal-complete {
+    min-width: 0;
+}
+
+/* the commit block no longer needs its own border/bg inside the right column */
+.pl-rebal-complete .pl-commit {
+    margin-top: 0;
+}
+
+/* with the whole task now side-by-side, the commit facts/form stack vertically in
+   the right column rather than their own inner 2-col grid */
+.pl-rebal-complete .pl-commit-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+}
+
 .pl-rebal-head {
     display: flex;
     align-items: baseline;
     gap: 10px;
     flex-wrap: wrap;
     margin-bottom: 4px;
+}
+
+.pl-relock {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    margin-left: auto;
+}
+
+.pl-relock:hover {
+    color: var(--text);
+    border-color: var(--gold);
+}
+
+.pl-clear {
+    border: 1px solid color-mix(in srgb, var(--red) 40%, var(--line));
+    background: var(--panel);
+    color: color-mix(in srgb, var(--red) 80%, var(--text));
+    border-radius: 6px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.pl-clear:hover {
+    border-color: var(--red);
+    color: var(--red);
+    background: color-mix(in srgb, var(--red) 8%, var(--panel));
+}
+
+.pl-committed {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 14px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--green) 35%, var(--line));
+    background: color-mix(in srgb, var(--green) 7%, transparent);
+    color: var(--green);
+    font-size: 12.5px;
+}
+
+.pl-committed-x {
+    border: none;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 0 4px;
+}
+
+.pl-committed-x:hover {
+    color: var(--text);
+}
+
+.pl-attr-hint {
+    display: block;
+    opacity: 0.75;
+    margin-top: 1px;
+}
+
+.pl-rebal-compose {
+    font-size: 11.5px;
+    margin-bottom: 6px;
+    line-height: 1.5;
+}
+
+.pl-rebal-contrib {
+    font-size: 11px;
+    margin: 1px 0 2px;
 }
 
 .pl-rebal-list {
@@ -1494,10 +2437,14 @@ onMounted(async () => {
 }
 
 .pl-rebal-item {
-    margin-bottom: 6px;
+    margin-bottom: 8px;
 }
 
 .pl-rebal-row1 {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
     line-height: 1.5;
 }
 

@@ -31,6 +31,12 @@ const pairLabel = computed(() => `${s.value.token0Symbol} / ${s.value.token1Symb
 
 // one summed point per UTC day across the pair's positions
 const series = computed(() => history.pairDailyFor(pairKeys.value))
+// whether ANY position in the pair has its own history — drives a smarter empty
+// state for the graduation case (a new 2nd position joined with no history yet, so
+// the shared pair trail is thin even though individual positions have data).
+const anyPositionHasHistory = computed(() =>
+    pairKeys.value.some((k) => history.chartSeriesFor(k.chain, k.id).length > 0),
+)
 
 // ── pair claim ledger: sum every position's harvests. A claim is realized income
 // (kind-agnostic), folded into the cumulative income line so a harvest doesn't read
@@ -295,9 +301,16 @@ const facts = computed(() => {
                 </p>
             </template>
 
-            <p v-else class="subtle hm-empty">
-                No pair history yet. It fills in as daily snapshots accumulate across the pair's positions.
-            </p>
+            <div v-else class="hm-empty subtle">
+                <p v-if="anyPositionHasHistory">
+                    Not enough shared pair history yet — a position joined recently. Each position's own
+                    history is on its card below (click its sparkline). The pair view fills in once the
+                    positions share at least two daily snapshots.
+                </p>
+                <p v-else>
+                    No pair history yet. It fills in as daily snapshots accumulate across the pair's positions.
+                </p>
+            </div>
         </div>
     </div>
 </template>
