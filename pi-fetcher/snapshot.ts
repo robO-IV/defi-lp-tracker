@@ -25,6 +25,33 @@ import type { LPPosition } from '../src/types/positions'
 import type { ObserveItem } from '../src/stores/positionHistoryStore'
 import { loadWallets, type WalletConfig } from './wallets'
 
+// ── LENDING/BORROWING snapshot shape ──────────────────────────────────────────
+// Current exposure per market/asset, captured daily and kept as a tight rolling
+// block (no charting). Designed forward-compatible; the real fetch wires in once
+// the app's lending store/service is extracted store-free (like buildEnrichedPositions).
+export interface LendingSnapshotItem {
+  chain: ChainKey | string
+  protocol: string          // e.g. "aave-v3", "benqi"
+  wallet: string            // owner address
+  asset: string             // token symbol
+  suppliedUsd: number       // collateral / supplied value
+  borrowedUsd: number       // debt value
+  netUsd: number            // suppliedUsd − borrowedUsd
+  healthFactor: number | null // protocol health factor (null if not borrowing)
+  aprSupply: number | null  // supply APR (fraction) if known
+  aprBorrow: number | null  // borrow APR (fraction) if known
+}
+
+// Placeholder: capture current lending exposure for the given wallets. Returns an
+// empty set until the real lending fetch is wired (needs the lending service
+// extracted store-free). Kept async + wallet-scoped so the real implementation
+// slots in without changing the call site.
+async function captureLending(_wallets: WalletConfig[]): Promise<LendingSnapshotItem[]> {
+  // TODO: reuse the app's lending pipeline (store-free) to fetch supplied/borrowed
+  // per market, mirroring how buildEnrichedPositions reuses the LP pipeline.
+  return []
+}
+
 // ── prices: a plain in-flight-dedup wrapper over priceService (mirrors the app's
 // priceStore, minus Pinia). priceService owns the real cache. ──
 const inflight = new Map<string, Promise<number | null>>()
@@ -48,6 +75,10 @@ function toObserveItem(p: LPPosition): ObserveItem {
     id: p.id,
     inRange: p.status === 'in-range',
     createdAtTs: p.createdAtTimestamp,
+    // pair label + dex so the light/on-load view can render readable position names
+    // without the live pool metadata (ObserveItem otherwise carries only chain:id).
+    pairLabel: `${p.pool.token0.symbol}/${p.pool.token1.symbol}`,
+    dex: p.dex,
     valueUsd: p.currentValueUsd ?? 0,
     unclaimedFeesUsd: p.fees.totalUsd ?? 0,
     unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
@@ -136,26 +167,48 @@ async function run() {
   // observeBatch. Best-effort: a corrupt existing file is rebuilt from today.
   const historyFile = resolve(dir, 'history.json')
   type DayEntry = { day: string; fetchedAt: string; items: typeof allItems }
+  // lending/borrowing snapshot: current exposure captured per day, kept as a tight
+  // rolling block (no charting — the light/on-load view just shows current state).
+  type LendingDay = { day: string; fetchedAt: string; items: LendingSnapshotItem[] }
   let days: DayEntry[] = []
+  let priorLending: LendingDay[] = []
   if (existsSync(historyFile)) {
     try {
       const prev = JSON.parse(readFileSync(historyFile, 'utf8'))
       if (Array.isArray(prev?.days)) days = prev.days as DayEntry[]
+      if (Array.isArray(prev?.lending)) priorLending = prev.lending as LendingDay[]
     } catch {
       console.warn('[snapshot] history.json was unreadable — rebuilding from today.')
     }
   }
+  // build today's lending snapshot (TODO: wire the real fetch once the lending
+  // store/service is extracted store-free like buildEnrichedPositions). For now it
+  // captures an empty set so the structure is live and forward-compatible.
+  const lendingToday: LendingSnapshotItem[] = await captureLending(wallets).catch((e) => {
+    allErrors.push(`lending: ${(e as Error).message}`)
+    return [] as LendingSnapshotItem[]
+  })
+  const LENDING_KEEP_DAYS = Number(process.env.DEFI_LENDING_KEEP_DAYS || 3)
+  let rollingLending: LendingDay[] = priorLending.filter((d) => d.day !== day)
+  rollingLending.push({ day, fetchedAt: startedAt, items: lendingToday })
+  rollingLending.sort((a, b) => a.day.localeCompare(b.day))
+  if (rollingLending.length > LENDING_KEEP_DAYS) rollingLending = rollingLending.slice(rollingLending.length - LENDING_KEEP_DAYS)
   // drop any existing entry for today, then append today's
   days = days.filter((d) => d.day !== day)
   days.push({ day, fetchedAt: startedAt, items: allItems })
   days.sort((a, b) => a.day.localeCompare(b.day)) // oldest → newest
+  // LP days are kept UNCAPPED for now — they feed the app's charts, and the browser
+  // localStorage is the durable long history. (LP retention scaling is a later task.)
+  // Lending/borrowing, by contrast, carries its own tight rolling 3-day block below
+  // (no charting needed — it's just current exposure for the light/on-load view).
   const combined = {
     updatedAt: new Date().toISOString(),
     dayCount: days.length,
     days,
+    lending: rollingLending, // separate 3-day block, built below
   }
   writeFileSync(historyFile, JSON.stringify(combined))
-  console.info(`[snapshot] history.json now spans ${days.length} day(s) → ${historyFile}`)
+  console.info(`[snapshot] history.json now spans ${days.length} LP day(s) + ${rollingLending.length} lending day(s) → ${historyFile}`)
 }
 
 run().catch((e) => {

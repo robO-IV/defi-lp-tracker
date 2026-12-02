@@ -114,6 +114,10 @@ export interface ObserveItem {
     valueUsd: number
     unclaimedFeesUsd: number
     unclaimedEmissionsUsd: number
+    // readable pair name + dex, carried so the light/on-load history view can label
+    // positions without live pool metadata. Optional — older snapshots lack them.
+    pairLabel?: string
+    dex?: string
     // ── v5 rich (all optional) ──
     currentValue0Usd?: number | null
     currentValue1Usd?: number | null
