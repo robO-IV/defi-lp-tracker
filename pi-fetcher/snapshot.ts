@@ -36,9 +36,17 @@ export interface LendingSnapshotItem {
   protocol: string          // e.g. "aave-v3", "benqi"
   wallet: string            // owner address
   asset: string             // token symbol
-  suppliedUsd: number       // collateral / supplied value
-  borrowedUsd: number       // debt value
-  netUsd: number            // suppliedUsd − borrowedUsd
+  // Underlying token QUANTITIES are the durable truth for lending — they don't
+  // drift the way LP value does, and the restore renders them exactly (the live
+  // Lending tab shows "17.11 sAVAX supplied" etc.). USD below is valued at SYNC
+  // time (may be stale on restore); the amounts are not.
+  suppliedUnderlying: number
+  borrowedUnderlying: number
+  suppliedUsd: number       // collateral / supplied value (as of sync)
+  borrowedUsd: number       // debt value (as of sync)
+  netUsd: number            // suppliedUsd − borrowedUsd (as of sync)
+  utilizationPct: number    // market utilization (0 if unknown)
+  isCollateral: boolean     // used as collateral (Aave); true for Benqi supplies
   healthFactor: number | null // protocol health factor (null if not borrowing)
   aprSupply: number | null  // supply APR (fraction) if known
   aprBorrow: number | null  // borrow APR (fraction) if known
@@ -86,9 +94,13 @@ async function captureLending(
           protocol: 'benqi',
           wallet: w.address,
           asset: p.symbol,
+          suppliedUnderlying: p.suppliedUnderlying,
+          borrowedUnderlying: p.borrowedUnderlying,
           suppliedUsd,
           borrowedUsd,
           netUsd: suppliedUsd - borrowedUsd,
+          utilizationPct: p.utilizationPct,
+          isCollateral: true, // Benqi supplies are collateral by default
           // Benqi health factor is account-level (Comptroller), not per-market —
           // not fabricated here. aprSupply/aprBorrow are per-market, as fractions.
           healthFactor: null,
@@ -117,9 +129,13 @@ async function captureLending(
           protocol: 'aave-v3',
           wallet: w.address,
           asset: r.symbol,
+          suppliedUnderlying: r.suppliedUnderlying,
+          borrowedUnderlying: r.borrowedUnderlying,
           suppliedUsd,
           borrowedUsd,
           netUsd: suppliedUsd - borrowedUsd,
+          utilizationPct: r.utilizationPct,
+          isCollateral: r.isCollateral,
           // Aave HF is account-wide; surface it on rows that carry debt so the
           // light view's HF warning is meaningful (supply-only rows show no HF).
           healthFactor: borrowedUsd > 0.01 ? acctHf : null,

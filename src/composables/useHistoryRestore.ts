@@ -1,7 +1,9 @@
 import { ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { usePositionHistoryStore, type ObserveItem } from '../stores/positionHistoryStore'
+import { useLendingStore } from '../stores/lendingStore'
 import { historyDayToPositions } from '../services/historyToPositions'
+import { historyToLending, type LendingSnapshotItem } from '../services/historyToLending'
 
 /**
  * useHistoryRestore — load the Pi's history.json and RESTORE the full app UI
@@ -34,15 +36,22 @@ interface LpDay {
     fetchedAt: string
     items: ObserveItem[]
 }
+interface LendingDay {
+    day: string
+    fetchedAt: string
+    items: LendingSnapshotItem[]
+}
 interface HistoryFile {
     updatedAt: string
     dayCount: number
     days: LpDay[]
+    lending?: LendingDay[]
 }
 
 export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
     const positions = usePositionsStore()
     const history = usePositionHistoryStore()
+    const lending = useLendingStore()
 
     const loading = ref(false)
     const error = ref('')
@@ -87,6 +96,16 @@ export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
             // reconstruct the LATEST day as the current positions
             const latest = data.days[data.days.length - 1]
             positions.positions = historyDayToPositions(latest.items)
+
+            // restore lending from the latest lending day (USD as-of-sync; underlying
+            // token amounts exact). Only if the block exists and is non-empty.
+            const latestLending = data.lending?.[data.lending.length - 1]
+            if (latestLending && latestLending.items.length) {
+                const restoredLending = historyToLending(latestLending.items)
+                lending.benqi = restoredLending.benqi
+                lending.aave = restoredLending.aave
+                lending.aaveReserves = restoredLending.aaveReserves
+            }
 
             dayCount.value = data.days.length
             const d = new Date(`${latest.day}T00:00:00Z`)
