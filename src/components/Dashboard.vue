@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import WalletInput from './WalletInput.vue'
 import LPPositions from './LPPositions.vue'
 import LendingBorrowing from './LendingBorrowing.vue'
 import Docs from './Docs.vue'
 import ToolBox from './ToolBox.vue'
+import HistoryLightView from './HistoryLightView.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
 import DefiBand from './DefiBand.vue'
@@ -14,6 +15,14 @@ import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
 const market = useMarketStore()
 const tab = ref<'lp' | 'lending' | 'toolbox' | 'docs'>('lp')
 const positions = usePositionsStore()
+
+// AUTO-FALLBACK: when there's no live LP data and we're not mid-refresh — initial
+// load before a refresh, a failed/empty refresh, or no wallet — render the
+// read-only history snapshot (from history.json) instead of an empty dashboard.
+// Once live positions load, the normal dashboard takes over.
+const showHistoryFallback = computed(
+  () => positions.positions.length === 0 && !positions.loading,
+)
 </script>
 
 <template>
@@ -44,31 +53,42 @@ const positions = usePositionsStore()
     <ManualHoldingsPanel />
   </div>
 
-  <div class="tab-row">
-    <nav class="tabs" role="tablist">
-      <button role="tab" :aria-selected="tab === 'lp'" :class="{ active: tab === 'lp' }" @click="tab = 'lp'">
-        LP positions
-      </button>
-      <button role="tab" :aria-selected="tab === 'lending'" :class="{ active: tab === 'lending' }"
-        @click="tab = 'lending'">
-        Lending &amp; borrowing
-      </button>
-      <button role="tab" :aria-selected="tab === 'toolbox'" :class="{ active: tab === 'toolbox' }"
-        @click="tab = 'toolbox'">
-        Toolbox
-      </button>
-      <button role="tab" :aria-selected="tab === 'docs'" :class="{ active: tab === 'docs' }" @click="tab = 'docs'">
-        Docs
-      </button>
-    </nav>
-  </div>
+  <!-- AUTO-FALLBACK: no live data → show the last-synced history snapshot (light,
+       read-only) instead of an empty dashboard. Refresh/enter a wallet to go live. -->
+  <template v-if="showHistoryFallback">
+    <div class="history-fallback-note subtle">
+      Showing your last-synced snapshot — enter a wallet and refresh above for live data.
+    </div>
+    <HistoryLightView />
+  </template>
 
-  <!-- LP tab: live positions. History is now AMBIENT — in-context inside each
-       position/pair card (sparklines, collapse) — so no separate History view. -->
-  <LPPositions v-if="tab === 'lp'" />
-  <LendingBorrowing v-else-if="tab === 'lending'" />
-  <ToolBox v-else-if="tab === 'toolbox'" />
-  <Docs v-else-if="tab === 'docs'" />
+  <template v-else>
+    <div class="tab-row">
+      <nav class="tabs" role="tablist">
+        <button role="tab" :aria-selected="tab === 'lp'" :class="{ active: tab === 'lp' }" @click="tab = 'lp'">
+          LP positions
+        </button>
+        <button role="tab" :aria-selected="tab === 'lending'" :class="{ active: tab === 'lending' }"
+          @click="tab = 'lending'">
+          Lending &amp; borrowing
+        </button>
+        <button role="tab" :aria-selected="tab === 'toolbox'" :class="{ active: tab === 'toolbox' }"
+          @click="tab = 'toolbox'">
+          Toolbox
+        </button>
+        <button role="tab" :aria-selected="tab === 'docs'" :class="{ active: tab === 'docs' }" @click="tab = 'docs'">
+          Docs
+        </button>
+      </nav>
+    </div>
+
+    <!-- LP tab: live positions. History is now AMBIENT — in-context inside each
+         position/pair card (sparklines, collapse) — so no separate History view. -->
+    <LPPositions v-if="tab === 'lp'" />
+    <LendingBorrowing v-else-if="tab === 'lending'" />
+    <ToolBox v-else-if="tab === 'toolbox'" />
+    <Docs v-else-if="tab === 'docs'" />
+  </template>
 </template>
 
 <style scoped>
@@ -167,5 +187,11 @@ const positions = usePositionsStore()
 .tabs button.active {
   color: var(--text);
   border-bottom-color: var(--gold);
+}
+
+.history-fallback-note {
+  margin: 22px 0 14px;
+  font-size: 12.5px;
+  color: var(--muted);
 }
 </style>

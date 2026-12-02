@@ -18,8 +18,10 @@ import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { buildEnrichedPositions, type PriceLookup } from '../src/services/buildEnrichedPositions'
-import { getCurrentPrice, getHistoricalPrice } from '../src/services/priceService'
+import { getCurrentPrice, getHistoricalPrice, primeCurrentPrices } from '../src/services/priceService'
 import { tickToPrice } from '../src/services/positionCalculator'
+import { fetchBenqiPositions } from '../src/services/benqiService'
+import { fetchAaveAccount, fetchAaveReserves } from '../src/services/aaveService'
 import type { ChainKey } from '../src/config/contracts'
 import type { LPPosition } from '../src/types/positions'
 import type { ObserveItem } from '../src/stores/positionHistoryStore'
@@ -42,14 +44,95 @@ export interface LendingSnapshotItem {
   aprBorrow: number | null  // borrow APR (fraction) if known
 }
 
-// Placeholder: capture current lending exposure for the given wallets. Returns an
-// empty set until the real lending fetch is wired (needs the lending service
-// extracted store-free). Kept async + wallet-scoped so the real implementation
-// slots in without changing the call site.
-async function captureLending(_wallets: WalletConfig[]): Promise<LendingSnapshotItem[]> {
-  // TODO: reuse the app's lending pipeline (store-free) to fetch supplied/borrowed
-  // per market, mirroring how buildEnrichedPositions reuses the LP pipeline.
-  return []
+// Capture current lending/borrowing exposure for the given wallets, valued in USD.
+//
+// It reuses the app's EXACT service functions (fetchBenqiPositions, fetchAaveAccount,
+// fetchAaveReserves) — those are already store-free (they take a wallet + use
+// getProvider), so no extraction was needed. USD valuation mirrors lendingStore:
+// price each underlying by its own address via getCurrentPrice (so sAVAX prices as
+// sAVAX, not 1:1 AVAX). Errors are collected, never thrown — a lending failure must
+// not sink the whole snapshot.
+//
+// SCOPE (today): Benqi (Avalanche Core) + Aave V3 (Avalanche). aaveService is
+// Avalanche-only right now — the store's own TODO(aave-multichain) notes Ethereum
+// Aave would misread Avalanche data until the service is chain-aware — so we
+// deliberately do NOT capture Ethereum Aave here. Lending is captured once per run
+// (not per wallet-chain) for any wallet that lists an `avalanche` chain; scales to
+// per-chain gating the day the service becomes multichain.
+async function captureLending(
+  wallets: WalletConfig[],
+  onError: (m: string) => void,
+): Promise<LendingSnapshotItem[]> {
+  const items: LendingSnapshotItem[] = []
+
+  for (const w of wallets) {
+    const onAvalanche = w.chains.some((c) => c.chain === 'avalanche')
+    if (!onAvalanche) continue
+    const who = w.address.slice(0, 8)
+
+    // ── Benqi (Avalanche Core markets) ──
+    try {
+      const { positions, errors } = await fetchBenqiPositions(w.address)
+      errors.forEach((e) => onError(e))
+      // prime then price each underlying by its own address (sAVAX ≠ AVAX)
+      await primeCurrentPrices('avalanche', positions.map((p) => p.underlyingAddress))
+      for (const p of positions) {
+        const price = await getCurrentPrice('avalanche', p.underlyingAddress)
+        const suppliedUsd = price != null ? p.suppliedUnderlying * price : 0
+        const borrowedUsd = price != null ? p.borrowedUnderlying * price : 0
+        if (price == null) onError(`Benqi ${p.symbol}: no price, USD left 0`)
+        items.push({
+          chain: 'avalanche',
+          protocol: 'benqi',
+          wallet: w.address,
+          asset: p.symbol,
+          suppliedUsd,
+          borrowedUsd,
+          netUsd: suppliedUsd - borrowedUsd,
+          // Benqi health factor is account-level (Comptroller), not per-market —
+          // not fabricated here. aprSupply/aprBorrow are per-market, as fractions.
+          healthFactor: null,
+          aprSupply: p.supplyApyPct / 100,
+          aprBorrow: p.borrowAprPct / 100,
+        })
+      }
+    } catch (e) {
+      onError(`${who}… Benqi lending: ${(e as Error).message}`)
+    }
+
+    // ── Aave V3 (Avalanche) — per-reserve rows, with the account HF on debt rows ──
+    try {
+      const { account, errors: acctErrors } = await fetchAaveAccount(w.address)
+      acctErrors.forEach((e) => onError(e))
+      const { reserves, errors: resErrors } = await fetchAaveReserves(w.address)
+      resErrors.forEach((e) => onError(e))
+      const acctHf = account?.healthFactor ?? null
+      for (const r of reserves) {
+        const price = await getCurrentPrice('avalanche', r.asset)
+        const suppliedUsd = price != null ? r.suppliedUnderlying * price : 0
+        const borrowedUsd = price != null ? r.borrowedUnderlying * price : 0
+        if (price == null) onError(`Aave ${r.symbol}: no price, USD left 0`)
+        items.push({
+          chain: 'avalanche',
+          protocol: 'aave-v3',
+          wallet: w.address,
+          asset: r.symbol,
+          suppliedUsd,
+          borrowedUsd,
+          netUsd: suppliedUsd - borrowedUsd,
+          // Aave HF is account-wide; surface it on rows that carry debt so the
+          // light view's HF warning is meaningful (supply-only rows show no HF).
+          healthFactor: borrowedUsd > 0.01 ? acctHf : null,
+          aprSupply: r.supplyApyPct / 100,
+          aprBorrow: r.borrowAprPct / 100,
+        })
+      }
+    } catch (e) {
+      onError(`${who}… Aave lending: ${(e as Error).message}`)
+    }
+  }
+
+  return items
 }
 
 // ── prices: a plain in-flight-dedup wrapper over priceService (mirrors the app's
@@ -181,10 +264,13 @@ async function run() {
       console.warn('[snapshot] history.json was unreadable — rebuilding from today.')
     }
   }
-  // build today's lending snapshot (TODO: wire the real fetch once the lending
-  // store/service is extracted store-free like buildEnrichedPositions). For now it
-  // captures an empty set so the structure is live and forward-compatible.
-  const lendingToday: LendingSnapshotItem[] = await captureLending(wallets).catch((e) => {
+  // build today's lending snapshot — Benqi + Aave V3 (Avalanche), valued in USD.
+  // Per-item failures are collected into allErrors; a thrown failure can't sink the
+  // run (the whole call is guarded).
+  const lendingToday: LendingSnapshotItem[] = await captureLending(
+    wallets,
+    (m) => allErrors.push(`lending: ${m}`),
+  ).catch((e) => {
     allErrors.push(`lending: ${(e as Error).message}`)
     return [] as LendingSnapshotItem[]
   })

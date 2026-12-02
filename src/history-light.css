@@ -1,0 +1,53 @@
+/*
+ * history-light.css — self-contained theme for the Pi-hosted standalone page.
+ *
+ * HistoryLightView (and its shell) reference CSS custom properties and two
+ * global helper classes (.num, .subtle) that the full app defines in its global
+ * stylesheet. The standalone page doesn't load the app's global CSS, so those
+ * tokens are defined HERE. Values mirror the app's dark theme; keep them in
+ * loose sync if the app's palette changes (this page is intentionally minimal).
+ */
+
+:root {
+    color-scheme: dark;
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel-2: #1b222c;
+    --line: #2a313c;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --gold: #d4a94e;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #e3b341;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+}
+
+#app {
+    min-height: 100vh;
+}
+
+/* global helpers the component expects */
+.num {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum';
+}
+
+.subtle {
+    color: var(--muted);
+}

@@ -22,6 +22,10 @@ WorkingDirectory=/home/buttermania/defi-lp-tracker
 ExecStart=/home/buttermania/defi-lp-tracker/node_modules/.bin/tsx /home/buttermania/defi-lp-tracker/pi-fetcher/server.ts
 Environment=DEFI_HISTORY_PORT=8787
 Environment=DEFI_HISTORY_DIR=/home/buttermania/defi-history
+# Optional: serve the standalone read-only light page at GET /  (built via
+# `npm run build` → dist/). Uncomment after you've added the `history` entry to
+# vite.config.ts and run a build. Leave commented to serve JSON only.
+#Environment=DEFI_LIGHT_DIR=/home/buttermania/defi-lp-tracker/dist
 Restart=always
 RestartSec=5
 
