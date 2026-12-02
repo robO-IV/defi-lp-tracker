@@ -1,0 +1,105 @@
+import { ref } from 'vue'
+import { usePositionsStore } from '../stores/positionsStore'
+import { usePositionHistoryStore, type ObserveItem } from '../stores/positionHistoryStore'
+import { historyDayToPositions } from '../services/historyToPositions'
+
+/**
+ * useHistoryRestore — load the Pi's history.json and RESTORE the full app UI
+ * read-only from it, so the in-app fallback renders the real LPPositionCard /
+ * pair strategies / SummaryPanel (not a stripped light view) when there's no
+ * live data. This is the desktop-first "restore" role; the Pi-hosted phone page
+ * keeps its own compact HistoryLightView.
+ *
+ * HOW IT RESTORES
+ *  1. Fetch history.json (LAN-first, then Tailscale — mirrors the app's sync).
+ *  2. Reconstruct the LATEST day's items → LPPosition[] (historyToPositions) and
+ *     set them as positionsStore.positions. The pair-strategy and summary getters
+ *     derive from `positions`, so the whole tier-3 console lights up with no fetch.
+ *  3. Feed ALL retained days through observeBatch at their real timestamps, so the
+ *     in-card history charts + run-rate have their full series (the Pi marks these
+ *     'pi', which the charts prefer).
+ *
+ * READ-ONLY. The reconstructed positions carry placeholder bigints the UI never
+ * reads; they must not be persisted or fed into a rebalance commit. Restore is a
+ * view of the past, not a live state — a real refresh replaces it wholesale.
+ */
+
+const DEFAULT_ENDPOINTS = [
+    'http://192.168.0.222:8787/history.json',
+    'http://himbeer4-1:8787/history.json',
+]
+
+interface LpDay {
+    day: string
+    fetchedAt: string
+    items: ObserveItem[]
+}
+interface HistoryFile {
+    updatedAt: string
+    dayCount: number
+    days: LpDay[]
+}
+
+export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
+    const positions = usePositionsStore()
+    const history = usePositionHistoryStore()
+
+    const loading = ref(false)
+    const error = ref('')
+    const restored = ref(false)
+    const asOf = ref<string>('')
+    const dayCount = ref(0)
+
+    async function fetchHistory(): Promise<HistoryFile | null> {
+        for (const url of endpoints) {
+            try {
+                const res = await fetch(url, { cache: 'no-cache' })
+                if (!res.ok) continue
+                const data = (await res.json()) as HistoryFile
+                if (!Array.isArray(data?.days)) continue // wrong shape (e.g. SPA index.html)
+                return data
+            } catch {
+                continue
+            }
+        }
+        return null
+    }
+
+    async function restore(): Promise<boolean> {
+        loading.value = true
+        error.value = ''
+        try {
+            const data = await fetchHistory()
+            if (!data || data.days.length === 0) {
+                error.value = 'Could not reach the history source.'
+                return false
+            }
+
+            // feed every retained day through observeBatch at its real timestamp, so the
+            // in-card charts have history. observeBatch stamps rows by the item's own
+            // createdAtTs/day bucketing — Pi items carry source:'pi'.
+            for (const day of data.days) {
+                if (Array.isArray(day.items) && day.items.length) {
+                    history.observeBatch(day.items)
+                }
+            }
+
+            // reconstruct the LATEST day as the current positions
+            const latest = data.days[data.days.length - 1]
+            positions.positions = historyDayToPositions(latest.items)
+
+            dayCount.value = data.days.length
+            const d = new Date(`${latest.day}T00:00:00Z`)
+            asOf.value = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+            restored.value = true
+            return true
+        } catch (e) {
+            error.value = (e as Error).message
+            return false
+        } finally {
+            loading.value = false
+        }
+    }
+
+    return { restore, loading, error, restored, asOf, dayCount }
+}

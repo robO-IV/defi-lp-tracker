@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import WalletInput from './WalletInput.vue'
 import LPPositions from './LPPositions.vue'
 import LendingBorrowing from './LendingBorrowing.vue'
@@ -8,6 +8,7 @@ import ToolBox from './ToolBox.vue'
 import HistoryLightView from './HistoryLightView.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
+import { useHistoryRestore } from '../composables/useHistoryRestore'
 import DefiBand from './DefiBand.vue'
 import FearGreedGauge from './FearGreedGauge.vue'
 import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
@@ -16,13 +17,40 @@ const market = useMarketStore()
 const tab = ref<'lp' | 'lending' | 'toolbox' | 'docs'>('lp')
 const positions = usePositionsStore()
 
-// AUTO-FALLBACK: when there's no live LP data and we're not mid-refresh — initial
-// load before a refresh, a failed/empty refresh, or no wallet — render the
-// read-only history snapshot (from history.json) instead of an empty dashboard.
-// Once live positions load, the normal dashboard takes over.
-const showHistoryFallback = computed(
-  () => positions.positions.length === 0 && !positions.loading,
+// AUTO-FALLBACK / RESTORE. When there's no live LP data and we're not mid-refresh
+// (initial load before a refresh, a failed/empty refresh, or no wallet), restore
+// the FULL app read-only from history.json: the real LPPositionCard / pair
+// strategies / SummaryPanel, fed by the Pi snapshot — a desktop-first restore,
+// not a stripped light view. The moment a live refresh populates positions, the
+// normal dashboard takes over and the restore banner disappears.
+const { restore, loading: restoreLoading, error: restoreError, restored, asOf } = useHistoryRestore()
+
+// true while we have no live data and aren't mid-live-refresh
+const noLiveData = computed(() => positions.positions.length === 0 && !positions.loading)
+
+// attempt a restore once whenever we drop into the no-data state and haven't
+// already restored. restore() populates positions.positions on success, which
+// flips noLiveData false → the real tabbed dashboard renders (with the banner).
+let restoreTried = false
+watch(
+  noLiveData,
+  async (noData) => {
+    if (noData && !restoreTried && !restored.value) {
+      restoreTried = true
+      await restore()
+    }
+  },
+  { immediate: true },
 )
+
+// show the compact light view ONLY as a last resort: restore finished and either
+// failed or produced nothing (so positions are still empty and we're not loading).
+const showLightFallback = computed(
+  () => noLiveData.value && restoreTried && !restoreLoading.value && !restored.value,
+)
+// the "restored from history" banner shows whenever the dashboard is populated
+// from a restore (and no live refresh has superseded it).
+const showRestoreBanner = computed(() => restored.value && !positions.lastRefresh)
 </script>
 
 <template>
@@ -53,16 +81,33 @@ const showHistoryFallback = computed(
     <ManualHoldingsPanel />
   </div>
 
-  <!-- AUTO-FALLBACK: no live data → show the last-synced history snapshot (light,
-       read-only) instead of an empty dashboard. Refresh/enter a wallet to go live. -->
-  <template v-if="showHistoryFallback">
+  <!-- RESTORING: no live data yet, fetching + reconstructing from history.json. -->
+  <div v-if="noLiveData && restoreLoading" class="history-fallback-note subtle">
+    Restoring your last-synced portfolio from history…
+  </div>
+
+  <!-- LAST RESORT: restore failed / produced nothing → the compact light view. -->
+  <template v-else-if="showLightFallback">
     <div class="history-fallback-note subtle">
-      Showing your last-synced snapshot — enter a wallet and refresh above for live data.
+      <template v-if="restoreError">Couldn't reach live data or history. </template>
+      Showing a read-only snapshot — enter a wallet and refresh above for live data.
     </div>
     <HistoryLightView />
   </template>
 
+  <!-- NORMAL DASHBOARD — also the RESTORE surface: when a restore populated
+       positions, the real cards/strategies/summary render here, with a banner
+       marking the data as historical until a live refresh supersedes it. -->
   <template v-else>
+    <div v-if="showRestoreBanner" class="restore-banner" role="status">
+      <span class="restore-dot" aria-hidden="true"></span>
+      <span>
+        <strong>Restored from history</strong> — showing your last-synced portfolio{{ asOf ? ` (as of ${asOf} UTC)` : ''
+        }}.
+        Enter a wallet and refresh above for live data.
+      </span>
+    </div>
+
     <div class="tab-row">
       <nav class="tabs" role="tablist">
         <button role="tab" :aria-selected="tab === 'lp'" :class="{ active: tab === 'lp' }" @click="tab = 'lp'">
@@ -193,5 +238,32 @@ const showHistoryFallback = computed(
   margin: 22px 0 14px;
   font-size: 12.5px;
   color: var(--muted);
+}
+
+.restore-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 18px 0 8px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--gold) 40%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--gold) 8%, var(--panel-2));
+}
+
+.restore-banner strong {
+  color: var(--gold);
+}
+
+.restore-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--gold);
 }
 </style>
