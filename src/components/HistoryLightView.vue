@@ -22,6 +22,10 @@ import type { ObserveItem } from '../stores/positionHistoryStore'
 interface LpDay { day: string; fetchedAt: string; items: ObserveItem[] }
 interface LendingItem {
     chain: string; protocol: string; wallet: string; asset: string
+    // underlying amounts (durable truth) — optional so a pre-expansion history.json
+    // still parses; the view falls back to USD-only when they're absent.
+    suppliedUnderlying?: number; borrowedUnderlying?: number
+    utilizationPct?: number; isCollateral?: boolean
     suppliedUsd: number; borrowedUsd: number; netUsd: number
     healthFactor: number | null; aprSupply: number | null; aprBorrow: number | null
 }
@@ -153,12 +157,22 @@ const lending = computed(() => {
     const rows = ld.items.map((it) => {
         supplied += it.suppliedUsd
         borrowed += it.borrowedUsd
+        // finished amount strings, built here (never in the template) — e.g.
+        // "17.1102 sAVAX". Omitted when the snapshot predates underlying amounts.
+        const fmtQty = (n: number | undefined) =>
+            n == null ? '' : n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 4 })
+        const suppliedQty = it.suppliedUnderlying && it.suppliedUnderlying > 0
+            ? `${fmtQty(it.suppliedUnderlying)} ${it.asset}` : ''
+        const borrowedQty = it.borrowedUnderlying && it.borrowedUnderlying > 0
+            ? `${fmtQty(it.borrowedUnderlying)} ${it.asset}` : ''
         return {
             key: `${it.chain}:${it.protocol}:${it.asset}`,
             asset: it.asset,
             protocol: it.protocol,
             suppliedLabel: fmtUsd(it.suppliedUsd),
             borrowedLabel: it.borrowedUsd > 0.01 ? fmtUsd(it.borrowedUsd) : '—',
+            suppliedQty,
+            borrowedQty,
             hfLabel: it.healthFactor != null ? it.healthFactor.toFixed(2) : '—',
             hfWarn: it.healthFactor != null && it.healthFactor < 1.5,
         }
@@ -243,8 +257,14 @@ const asOfLabel = computed(() => {
                     <li v-for="r in lending.rows" :key="r.key" class="hlv-lend-row num">
                         <span class="hlv-lend-asset"><strong>{{ r.asset }}</strong> <span class="subtle">{{ r.protocol
                                 }}</span></span>
-                        <span class="subtle">supplied {{ r.suppliedLabel }}</span>
-                        <span class="subtle">borrowed {{ r.borrowedLabel }}</span>
+                        <span class="subtle">
+                            supplied {{ r.suppliedLabel }}<template v-if="r.suppliedQty"> · {{ r.suppliedQty
+                                }}</template>
+                        </span>
+                        <span class="subtle">
+                            borrowed {{ r.borrowedLabel }}<template v-if="r.borrowedQty"> · {{ r.borrowedQty
+                                }}</template>
+                        </span>
                         <span :class="{ 'hf-warn': r.hfWarn }">HF {{ r.hfLabel }}</span>
                     </li>
                 </ul>
