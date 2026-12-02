@@ -622,24 +622,40 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         },
 
         /**
-         * Pull the Pi fetcher's combined history.json over the Tailnet and merge
-         * it in. Best-effort: if VITE_HISTORY_URL isn't set, or the Pi is
-         * unreachable (VPN on, off the Tailnet, server down), it quietly does
-         * nothing — the app's own browser history still works. Called once on app
-         * load. Returns the number of snapshots added (0 on any miss).
+         * Pull the Pi fetcher's combined history.json and merge it in. Best-effort:
+         * if no URL is set, or the Pi is unreachable, it quietly does nothing — the
+         * app's own browser history still works. Called once on app load. Returns the
+         * number of snapshots added (0 on any miss).
+         *
+         * MULTIPLE ENDPOINTS (LAN-first fallback): set VITE_HISTORY_URLS to a comma-
+         * separated list to try endpoints in order and use the first that answers —
+         * e.g. the LAN IP first (fast, works at home even with a VPN on), then the
+         * Tailscale hostname (works away from home once Tailscale is up). The first
+         * reachable one wins; the rest are skipped. VITE_HISTORY_URL (singular) is
+         * still honored as a single endpoint / fallback. So:
+         *   VITE_HISTORY_URLS="http://192.168.0.222:8787/history.json,http://himbeer4-1:8787/history.json"
          */
         async syncFromRemote(): Promise<number> {
-            const url = readEnv('VITE_HISTORY_URL')
-            if (!url) return 0
-            try {
-                const res = await fetch(url, { cache: 'no-cache' })
-                if (!res.ok) return 0
-                const data = (await res.json()) as { days?: { day: string; items: ObserveItem[] }[] }
-                if (!Array.isArray(data?.days)) return 0
-                return this.ingestHistoricalDays(data.days)
-            } catch {
-                return 0 // unreachable / parse error — silent, app continues
+            // build the ordered endpoint list: VITE_HISTORY_URLS (comma-sep) first,
+            // then the legacy single VITE_HISTORY_URL, de-duped, blanks dropped.
+            const multi = (readEnv('VITE_HISTORY_URLS') || '')
+                .split(',').map((u) => u.trim()).filter(Boolean)
+            const single = readEnv('VITE_HISTORY_URL')
+            const urls = [...new Set([...multi, ...(single ? [single] : [])])]
+            if (urls.length === 0) return 0
+
+            for (const url of urls) {
+                try {
+                    const res = await fetch(url, { cache: 'no-cache' })
+                    if (!res.ok) continue // this endpoint answered but not with 200 — try next
+                    const data = (await res.json()) as { days?: { day: string; items: ObserveItem[] }[] }
+                    if (!Array.isArray(data?.days)) continue // wrong shape (e.g. an SPA index.html) — try next
+                    return this.ingestHistoricalDays(data.days) // first good endpoint wins
+                } catch {
+                    continue // unreachable / parse error — try the next endpoint
+                }
             }
+            return 0 // no endpoint reachable — silent, app continues on localStorage
         },
 
         persist() {
