@@ -1,4 +1,31 @@
 {
-    "events": {},
-    "exportedAt": null
+  "events": {
+    "rb_1796058282190_rxsong": {
+      "id": "rb_1796058282190_rxsong",
+      "ts": 1796058282190,
+      "toKey": "avalanche:689963",
+      "toLabel": "PHAR/WAVAX #689963",
+      "toChain": "avalanche",
+      "toPoolLabel": "PHAR/WAVAX 1%",
+      "sources": [
+        {
+          "key": "avalanche:656094",
+          "label": "p33/USDC #656094",
+          "exitUsd": 883.4206949984429,
+          "basisUsd": 1546.3331944360095,
+          "principalPnlUsd": -662.9124994375667,
+          "incomeEarnedUsd": 53,
+          "partial": false,
+          "realizedReturnUsd": -609.9124994375667
+        }
+      ],
+      "exitTotalUsd": 883.4206949984429,
+      "rolledOverUsd": 883.4206949984429,
+      "newCapitalUsd": 376.57930500155715,
+      "deployedUsd": 1260,
+      "carriedReturnUsd": -609.9124994375667,
+      "note": "p33/usdc --> phar/wavax"
+    }
+  },
+  "exportedAt": "2026-12-03T17:22:35.471Z"
 }
