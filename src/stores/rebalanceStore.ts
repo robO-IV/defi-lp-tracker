@@ -72,10 +72,34 @@ export interface RebalanceEvent {
 export const isPending = (e: RebalanceEvent) => e.toKey === PENDING_TARGET
 
 const STORAGE_KEY = 'lp:rebalance:v1'
+const META_KEY = 'lp:rebalance:meta:v1' // exportedAt / lastMutatedAt cache
 
 type RebalanceMap = Record<string, RebalanceEvent> // key = event id
 
-function loadAll(): RebalanceMap {
+// ── SOURCE OF TRUTH: lineage.json (committed to the repo), NOT localStorage ──
+// lineage.json is the book of record. localStorage is only a liveness/offline
+// cache that holds edits made SINCE the last export (commit). On load we take the
+// committed file as the base, then overlay localStorage so un-exported edits are
+// preserved; a successful export writes the current ledger back to the file (via
+// a download the user commits) and clears the "unsaved" state.
+//
+// The file lives at pi-fetcher/lineage.json so BOTH the app (static import here)
+// and the Pi fetcher (readFileSync) read the same bytes. Shape:
+//   { events: RebalanceMap, exportedAt: string | null }
+import lineageFile from '../../pi-fetcher/lineage.json'
+
+interface LineageMeta { exportedAt: string | null; lastMutatedAt: string | null }
+
+function fileEvents(): RebalanceMap {
+    const f = lineageFile as { events?: RebalanceMap }
+    return f && f.events && typeof f.events === 'object' ? f.events : {}
+}
+function fileExportedAt(): string | null {
+    const f = lineageFile as { exportedAt?: string | null }
+    return f?.exportedAt ?? null
+}
+
+function cacheEvents(): RebalanceMap {
     try {
         const raw = localStorage.getItem(STORAGE_KEY)
         return raw ? (JSON.parse(raw) as RebalanceMap) : {}
@@ -83,17 +107,44 @@ function loadAll(): RebalanceMap {
         return {}
     }
 }
+function loadMeta(): LineageMeta {
+    try {
+        const raw = localStorage.getItem(META_KEY)
+        if (raw) return JSON.parse(raw) as LineageMeta
+    } catch { /* ignore */ }
+    return { exportedAt: fileExportedAt(), lastMutatedAt: null }
+}
+
+// Merge the committed file (base) with the localStorage cache (overlay). The cache
+// holds the user's un-exported edits, so on a per-id conflict the cache wins — it's
+// strictly newer than the last commit. A fresh browser (empty cache) gets exactly
+// the committed ledger.
+function loadAll(): RebalanceMap {
+    return { ...fileEvents(), ...cacheEvents() }
+}
 
 const posKey = (chain: ChainKey | string, tokenId: string) => `${chain}:${tokenId}`
 
 export const useRebalanceStore = defineStore('rebalance', {
-    state: () => ({
-        events: loadAll() as RebalanceMap,
-    }),
+    state: () => {
+        const meta = loadMeta()
+        return {
+            events: loadAll() as RebalanceMap,
+            exportedAt: meta.exportedAt as string | null,
+            lastMutatedAt: meta.lastMutatedAt as string | null,
+        }
+    },
     getters: {
         /** All events, newest first. */
         allEvents: (s): RebalanceEvent[] =>
             Object.values(s.events).sort((a, b) => b.ts - a.ts),
+
+        /** True when the ledger has edits newer than the last export (needs committing). */
+        hasUnexportedChanges: (s): boolean => {
+            if (!s.lastMutatedAt) return false // nothing mutated this session
+            if (!s.exportedAt) return Object.keys(s.events).length > 0 // never exported
+            return new Date(s.lastMutatedAt).getTime() > new Date(s.exportedAt).getTime()
+        },
 
         /**
          * Events whose target position hasn't been linked yet (committed before the
@@ -277,11 +328,35 @@ export const useRebalanceStore = defineStore('rebalance', {
         },
 
         persist() {
+            // every mutation stamps lastMutatedAt → the UI can flag "unsaved since
+            // last export" until the user exports (commits) again.
+            this.lastMutatedAt = new Date().toISOString()
             try {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(this.events))
+                localStorage.setItem(META_KEY, JSON.stringify({
+                    exportedAt: this.exportedAt, lastMutatedAt: this.lastMutatedAt,
+                }))
             } catch {
                 /* storage unavailable — in-memory only this session */
             }
+        },
+
+        /**
+         * Export the ledger as the lineage.json the user commits to the repo. Returns
+         * the pretty-printed JSON string (the caller triggers the download) and stamps
+         * exportedAt = now, so the UI shows the ledger has been captured. After this,
+         * hasUnexportedChanges is false until the next mutation.
+         */
+        exportLineage(): string {
+            const now = new Date().toISOString()
+            this.exportedAt = now
+            const payload = { events: this.events, exportedAt: now }
+            try {
+                localStorage.setItem(META_KEY, JSON.stringify({
+                    exportedAt: now, lastMutatedAt: this.lastMutatedAt,
+                }))
+            } catch { /* ignore */ }
+            return JSON.stringify(payload, null, 2)
         },
     },
 })
