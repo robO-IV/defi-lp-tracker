@@ -393,21 +393,33 @@ const dlmm = computed(() => {
 })
 
 // lending (latest lending day) — current exposure, no chart
+// LTV = borrowed/supplied (the project's benchmark; same formula + color bands
+// as the live LendingBorrowing tab). HF is secondary — surfaced ONLY when a value
+// genuinely exists (a null "HF —" is worse than nothing).
+const ltvClass = (ltv: number | null) =>
+    ltv == null ? '' : ltv < 45 ? 'ltv-green' : ltv <= 65 ? 'ltv-yellow' : 'ltv-red'
+
 const lending = computed(() => {
     const ld = history.value?.lending?.at(-1)
     if (!ld || ld.items.length === 0) return null
     let supplied = 0, borrowed = 0
+    // per-protocol supplied/borrowed → per-protocol LTV
+    const byProto = new Map<string, { supplied: number; borrowed: number }>()
     const rows = ld.items.map((it) => {
         supplied += it.suppliedUsd
         borrowed += it.borrowedUsd
-        // finished amount strings, built here (never in the template) — e.g.
-        // "17.1102 sAVAX". Omitted when the snapshot predates underlying amounts.
+        const pp = byProto.get(it.protocol) ?? { supplied: 0, borrowed: 0 }
+        pp.supplied += it.suppliedUsd; pp.borrowed += it.borrowedUsd
+        byProto.set(it.protocol, pp)
+        // finished amount strings, built here (never in the template).
         const fmtQty = (n: number | undefined) =>
             n == null ? '' : n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 2 : 4 })
         const suppliedQty = it.suppliedUnderlying && it.suppliedUnderlying > 0
             ? `${fmtQty(it.suppliedUnderlying)} ${it.asset}` : ''
         const borrowedQty = it.borrowedUnderlying && it.borrowedUnderlying > 0
             ? `${fmtQty(it.borrowedUnderlying)} ${it.asset}` : ''
+        // HF only when it genuinely exists
+        const hasHf = it.healthFactor != null
         return {
             key: `${it.chain}:${it.protocol}:${it.asset}`,
             asset: it.asset,
@@ -416,11 +428,29 @@ const lending = computed(() => {
             borrowedLabel: it.borrowedUsd > 0.01 ? fmtUsd(it.borrowedUsd) : '—',
             suppliedQty,
             borrowedQty,
-            hfLabel: it.healthFactor != null ? it.healthFactor.toFixed(2) : '—',
-            hfWarn: it.healthFactor != null && it.healthFactor < 1.5,
+            hasHf,
+            hfLabel: hasHf ? it.healthFactor!.toFixed(2) : '',
+            hfWarn: hasHf && it.healthFactor! < 1.5,
         }
     })
-    return { rows, suppliedLabel: fmtUsd(supplied), borrowedLabel: fmtUsd(borrowed), netLabel: fmtUsd(supplied - borrowed) }
+    // per-protocol LTV rows (only protocols that carry debt)
+    const protoLtv = [...byProto.entries()]
+        .map(([protocol, p]) => {
+            const ltv = p.borrowed > 0.01 && p.supplied > 0 ? (p.borrowed / p.supplied) * 100 : null
+            return { protocol, ltv, ltvLabel: ltv == null ? '' : ltv.toFixed(1) + '%', ltvClass: ltvClass(ltv) }
+        })
+        .filter((x) => x.ltv != null)
+    const portLtv = borrowed > 0.01 && supplied > 0 ? (borrowed / supplied) * 100 : null
+    return {
+        rows,
+        suppliedLabel: fmtUsd(supplied),
+        borrowedLabel: fmtUsd(borrowed),
+        netLabel: fmtUsd(supplied - borrowed),
+        protoLtv,
+        portLtvLabel: portLtv == null ? '' : portLtv.toFixed(1) + '%',
+        portLtvClass: ltvClass(portLtv),
+        hasDebt: borrowed > 0.01,
+    }
 })
 
 const asOfLabel = computed(() => {
@@ -534,6 +564,14 @@ const syncedLabel = computed(() => {
                     <span>Supplied <strong>{{ lending.suppliedLabel }}</strong></span>
                     <span>Borrowed <strong>{{ lending.borrowedLabel }}</strong></span>
                     <span>Net <strong>{{ lending.netLabel }}</strong></span>
+                    <span v-if="lending.hasDebt">LTV <strong :class="lending.portLtvClass">{{ lending.portLtvLabel
+                            }}</strong></span>
+                </div>
+                <!-- per-protocol LTV (the project's risk benchmark) when there's debt -->
+                <div v-if="lending.protoLtv.length > 1" class="hlv-lend-ltv subtle num">
+                    <span v-for="pl in lending.protoLtv" :key="pl.protocol">
+                        {{ pl.protocol }} LTV <strong :class="pl.ltvClass">{{ pl.ltvLabel }}</strong>
+                    </span>
                 </div>
                 <ul class="hlv-list">
                     <li v-for="r in lending.rows" :key="r.key" class="hlv-lend-row num">
@@ -547,7 +585,7 @@ const syncedLabel = computed(() => {
                             borrowed {{ r.borrowedLabel }}<template v-if="r.borrowedQty"> · {{ r.borrowedQty
                                 }}</template>
                         </span>
-                        <span :class="{ 'hf-warn': r.hfWarn }">HF {{ r.hfLabel }}</span>
+                        <span v-if="r.hasHf" :class="{ 'hf-warn': r.hfWarn }">HF {{ r.hfLabel }}</span>
                     </li>
                 </ul>
             </div>
@@ -904,6 +942,26 @@ const syncedLabel = computed(() => {
 .hf-warn {
     color: var(--amber, var(--red));
     font-weight: 600;
+}
+
+.hlv-lend-ltv {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    margin: -2px 0 8px;
+}
+
+.ltv-green {
+    color: var(--green);
+}
+
+.ltv-yellow {
+    color: var(--amber, var(--gold));
+}
+
+.ltv-red {
+    color: var(--red);
 }
 
 .pos {

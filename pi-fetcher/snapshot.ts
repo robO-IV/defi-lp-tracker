@@ -399,16 +399,21 @@ async function run() {
   days = days.filter((d) => d.day !== day)
   days.push({ day, fetchedAt: startedAt, items: allItems })
   days.sort((a, b) => a.day.localeCompare(b.day)) // oldest → newest
-  // LP days are kept UNCAPPED for now — they feed the app's charts, and the browser
-  // localStorage is the durable long history. (LP retention scaling is a later task.)
-  // Lending/borrowing, by contrast, carries its own tight rolling 3-day block below
-  // (no charting needed — it's just current exposure for the light/on-load view).
+  // LP retention: a rolling window (default 30 days — a 4-week horizon for run-rate
+  // / projections, matching the browser localStorage cap). Raise it anytime via
+  // DEFI_LP_KEEP_DAYS without a code change. This caps only the combined file the
+  // app fetches; the per-day dated files (YYYY-MM-DD.json) are NEVER pruned, so the
+  // full archive persists on disk for a future long-history mode. DLMM shares this
+  // window (it's LP-class, charted exposure); lending keeps its own tight 3-day block.
+  const LP_KEEP_DAYS = Number(process.env.DEFI_LP_KEEP_DAYS || 30)
+  if (days.length > LP_KEEP_DAYS) days = days.slice(days.length - LP_KEEP_DAYS)
+  if (dlmmDays.length > LP_KEEP_DAYS) dlmmDays = dlmmDays.slice(dlmmDays.length - LP_KEEP_DAYS)
   const combined = {
     updatedAt: new Date().toISOString(),
     dayCount: days.length,
     days,
     lending: rollingLending, // tight rolling 3-day block (current exposure)
-    dlmm: dlmmDays,          // pool-keyed, uncapped like CL days
+    dlmm: dlmmDays,          // pool-keyed, shares the LP retention window
   }
   writeFileSync(historyFile, JSON.stringify(combined))
   console.info(
