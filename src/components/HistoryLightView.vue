@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import Sparkline from './Sparkline.vue'
+import HistoryPositionCard from './HistoryPositionCard.vue'
 import { useRebalanceStore } from '../stores/rebalanceStore'
 import type { ObserveItem } from '../stores/positionHistoryStore'
 
@@ -168,6 +169,14 @@ const positions = computed(() => {
         const v0 = it.currentValue0Usd, v1 = it.currentValue1Usd
         const hasComp = v0 != null && v1 != null && (v0 + v1) > 0
         const compPct0 = hasComp ? Math.round((v0! / (v0! + v1!)) * 100) : null
+        // token qty for composition, when the snapshot carries current amounts.
+        // symbols come from the pair label "T0/T1".
+        const fmtQ = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 1 : 3 })
+        const [cSym0, cSym1] = (it.pairLabel && it.pairLabel.includes('/'))
+            ? it.pairLabel.split('/') : ['', '']
+        const a0 = it.currentAmount0, a1 = it.currentAmount1
+        const hasQty = a0 != null && a1 != null
+        const compQtyLabel = hasQty ? `${fmtQ(a0!)} ${cSym0} / ${fmtQ(a1!)} ${cSym1}` : ''
 
         // fees vs rewards (separate)
         const feesUsd = it.unclaimedFeesUsd
@@ -209,6 +218,8 @@ const positions = computed(() => {
             hasComp,
             compPct0,
             compLabel: hasComp ? `${fmtUsd(v0)} / ${fmtUsd(v1)}` : '',
+            hasQty,
+            compQtyLabel,
             // P&L split: price P&L (value − principal) vs fees earned so far
             pnlSplitLabel: principal != null ? `price ${fmtUsd(pnlUsd)} · earned ${fmtUsd(feesUsd + emisUsd)}` : '',
             // price bar
@@ -223,8 +234,102 @@ const positions = computed(() => {
                 ? { recoveredLabel: fmtUsd(rec.recoveredUsd), targetLabel: fmtUsd(rec.targetUsd) }
                 : null,
             recovered: rec ? rec.recovered : false,
+            // raw numbers for pair-group aggregation (not displayed directly)
+            _chain: it.chain,
+            _pairLabel: it.pairLabel || '',
+            _value: it.valueUsd,
+            _principal: principal,
+            _feesUsd: feesUsd,
+            _emisUsd: emisUsd,
+            _v0: v0, _v1: v1,
+            _inRange: it.inRange,
         }
     })
+})
+
+// PAIR-STRATEGY GROUPING (mirrors positionsStore.strategiesByPair): group latest-
+// day positions by chain + sorted pair symbols; pairs with ≥2 positions become a
+// collapsible SUMMARY group, singles stay standalone cards. Pair summary blends
+// value / P&L / fees / composition / in-range; the pair sparkline sums the member
+// positions' daily values. Reuses the already-enriched `positions` objects.
+const expanded = ref<Set<string>>(new Set())
+function toggleGroup(key: string) {
+    const s = new Set(expanded.value)
+    if (s.has(key)) s.delete(key)
+    else s.add(key)
+    expanded.value = s
+}
+
+// sum member positions' daily value series into one pair series (aligned by day)
+function pairSeriesFor(members: { _chain: string; id: string }[]): { values: number[]; inRange: boolean[] } {
+    const values: number[] = []
+    const inRange: boolean[] = []
+    for (const d of days.value) {
+        let sum = 0, any = false, anyIn = false
+        for (const m of members) {
+            const it = d.items.find((x) => x.chain === m._chain && x.id === m.id)
+            if (it) { sum += it.valueUsd; any = true; if (it.inRange) anyIn = true }
+        }
+        if (any) { values.push(sum); inRange.push(anyIn) }
+    }
+    return { values, inRange }
+}
+
+const pairView = computed(() => {
+    // group the enriched positions by chain + sorted pair key
+    const groups = new Map<string, typeof positions.value>()
+    for (const p of positions.value) {
+        const syms = p._pairLabel.includes('/') ? p._pairLabel.split('/').map((x) => x.trim()) : [p._pairLabel]
+        const pairKey = `${p._chain}:${[...syms].sort().join('/')}`
+        if (!groups.has(pairKey)) groups.set(pairKey, [])
+        groups.get(pairKey)!.push(p)
+    }
+
+    const pairGroups: Array<{
+        key: string; label: string; count: number
+        valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
+        uncollectedLabel: string; inRangeLabel: string; compLabel: string
+        sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
+        members: typeof positions.value
+    }> = []
+    const singles: typeof positions.value = []
+
+    for (const [key, members] of groups) {
+        if (members.length < 2) { singles.push(...members); continue }
+        // aggregate
+        let value = 0, principal = 0, uncollected = 0, inRangeCount = 0, cmpVal = 0, cmpPrin = 0
+        let v0 = 0, v1 = 0, hasComp = true
+        for (const m of members) {
+            value += m._value
+            principal += m._principal ?? 0
+            uncollected += m._feesUsd + m._emisUsd
+            if (m._inRange) inRangeCount++
+            if (m._principal != null) { cmpVal += m._value; cmpPrin += m._principal }
+            if (m._v0 != null && m._v1 != null) { v0 += m._v0; v1 += m._v1 } else hasComp = false
+        }
+        const pnlPct = cmpPrin > 0 ? ((cmpVal - cmpPrin) / cmpPrin) * 100 : null
+        const pnlUsd = cmpVal - cmpPrin
+        const series = pairSeriesFor(members.map((m) => ({ _chain: m._chain, id: m.id })))
+        pairGroups.push({
+            key,
+            label: members[0]._pairLabel,
+            count: members.length,
+            valueLabel: fmtUsd(value),
+            pnlLabel: pnlPct != null ? fmtPct(pnlPct) : '—',
+            pnlPos: pnlUsd >= 0,
+            pnlNeg: pnlUsd < 0,
+            uncollectedLabel: fmtUsd(uncollected),
+            inRangeLabel: `${inRangeCount}/${members.length}`,
+            compLabel: hasComp ? `${fmtUsd(v0)} / ${fmtUsd(v1)}` : '',
+            sparkValues: series.values,
+            sparkInRange: series.inRange,
+            hasSpark: series.values.length >= 2,
+            members,
+        })
+    }
+    // sort groups by value desc, singles already in positions order
+    pairGroups.sort((a, b) => b.members.reduce((s, m) => s + m._value, 0) - a.members.reduce((s, m) => s + m._value, 0))
+    return { pairGroups, singles }
 })
 
 // portfolio totals (latest day)
@@ -361,61 +466,43 @@ const syncedLabel = computed(() => {
                 </div>
             </div>
 
-            <!-- LP positions -->
+            <!-- LP positions — pairs with ≥2 positions collapse into a summary group
+           (click to expand); singles render as standalone rich cards. -->
             <div class="hlv-section">
                 <div class="hlv-sec-label">LP positions ({{ positions.length }})</div>
                 <ul class="hlv-list">
-                    <li v-for="p in positions" :key="p.key" class="hlv-pos">
-                        <!-- header: name · value · P&L · APR -->
-                        <div class="hlv-pos-main">
-                            <div class="hlv-pos-id">
-                                <strong>{{ p.label }}</strong>
-                                <span class="subtle hlv-pos-sub">#{{ p.id }}<template v-if="p.dex"> · {{ p.dex
-                                        }}</template></span>
-                            </div>
-                            <div class="hlv-pos-figs num">
-                                <span class="hlv-pos-val">{{ p.valueLabel }}</span>
-                                <span :class="{ pos: p.pnlPos, neg: p.pnlNeg }">{{ p.pnlLabel }}</span>
-                                <span v-if="p.hasApr" class="hlv-apr"
-                                    title="Total-yield APR (fees + rewards, from the snapshot series)">{{
-                                    p.aprLabel }} APR</span>
-                            </div>
+                    <!-- pair-strategy groups (collapsed by default) -->
+                    <li v-for="g in pairView.pairGroups" :key="g.key" class="hlv-group">
+                        <button type="button" class="hlv-group-head" @click="toggleGroup(g.key)"
+                            :aria-expanded="expanded.has(g.key)">
+                            <span class="hlv-group-caret" :class="{ open: expanded.has(g.key) }">▸</span>
+                            <span class="hlv-group-id">
+                                <strong>{{ g.label }}</strong>
+                                <span class="subtle hlv-group-sub">{{ g.count }} positions</span>
+                            </span>
+                            <span class="hlv-group-figs num">
+                                <span class="hlv-pos-val">{{ g.valueLabel }}</span>
+                                <span :class="{ pos: g.pnlPos, neg: g.pnlNeg }">{{ g.pnlLabel }}</span>
+                                <span class="hlv-range" :class="g.inRangeLabel.startsWith('0/') ? 'out' : 'in'">{{
+                                    g.inRangeLabel }} in range</span>
+                            </span>
+                            <span class="hlv-group-spark">
+                                <Sparkline v-if="g.hasSpark" :values="g.sparkValues" :in-range="g.sparkInRange"
+                                    :width="140" :height="26" />
+                            </span>
+                        </button>
+                        <div v-if="!expanded.has(g.key)" class="hlv-group-meta subtle num">
+                            uncollected {{ g.uncollectedLabel }}<template v-if="g.compLabel"> · comp {{ g.compLabel
+                                }}</template>
                         </div>
+                        <div v-if="expanded.has(g.key)" class="hlv-group-members">
+                            <HistoryPositionCard v-for="m in g.members" :key="m.key" :p="m" compact />
+                        </div>
+                    </li>
 
-                        <!-- two-column body: price bar (left) · value sparkline (right) -->
-                        <div class="hlv-pos-body">
-                            <div class="hlv-pos-left">
-                                <div v-if="p.bar" class="hlv-bar" :class="p.bar.mode">
-                                    <div class="hlv-bar-track">
-                                        <!-- range mode: edges are lower|upper; drift mode: entry at center -->
-                                        <div v-if="p.bar.mode === 'drift'" class="hlv-bar-center"></div>
-                                        <div class="hlv-bar-marker" :class="p.inRange ? 'in' : 'out'"
-                                            :style="{ left: (p.bar.pos * 100) + '%' }"></div>
-                                    </div>
-                                    <div class="hlv-bar-cap subtle">{{ p.bar.label }}</div>
-                                </div>
-                                <div v-else class="hlv-range" :class="p.inRange ? 'in' : 'out'">{{ p.rangeLabel }}</div>
-                            </div>
-                            <div class="hlv-pos-right">
-                                <Sparkline v-if="p.hasSpark" :values="p.sparkValues" :in-range="p.sparkInRange"
-                                    :width="220" :height="34" />
-                                <span v-else class="subtle hlv-nospark">building history…</span>
-                            </div>
-                        </div>
-
-                        <!-- stats line: composition + fees/rewards split -->
-                        <div class="hlv-pos-stats subtle num">
-                            <span v-if="p.hasComp">comp {{ p.compLabel }}</span>
-                            <span>fees {{ p.feesLabel }}</span>
-                            <span v-if="p.emisLabel !== '—'">rewards {{ p.emisLabel }}</span>
-                            <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
-                        </div>
-
-                        <!-- lineage (in-app restore only; absent on the Pi page) -->
-                        <div v-if="p.recovery" class="hlv-recovery subtle">
-                            recovering {{ p.recovery.recoveredLabel }} of {{ p.recovery.targetLabel }} carried loss
-                        </div>
-                        <div v-else-if="p.recovered" class="hlv-recovery done">✓ lineage recovered</div>
+                    <!-- standalone single-position pairs -->
+                    <li v-for="p in pairView.singles" :key="p.key">
+                        <HistoryPositionCard :p="p" />
                     </li>
                 </ul>
             </div>
@@ -623,6 +710,90 @@ const syncedLabel = computed(() => {
 .hlv-apr {
     font-size: 11px;
     color: var(--gold);
+}
+
+/* pair-strategy group */
+.hlv-group {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    overflow: hidden;
+}
+
+.hlv-group-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--text);
+    text-align: left;
+}
+
+.hlv-group-head:hover {
+    background: color-mix(in srgb, var(--gold) 6%, transparent);
+}
+
+.hlv-group-caret {
+    font-size: 10px;
+    color: var(--muted);
+    transition: transform 0.12s;
+    flex: none;
+}
+
+.hlv-group-caret.open {
+    transform: rotate(90deg);
+}
+
+.hlv-group-id {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.hlv-group-sub {
+    font-size: 10.5px;
+}
+
+.hlv-group-figs {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    margin-left: auto;
+}
+
+.hlv-group-spark {
+    flex: none;
+    display: flex;
+    align-items: center;
+}
+
+.hlv-group-meta {
+    padding: 0 12px 10px 34px;
+    font-size: 11px;
+}
+
+.hlv-group-members {
+    padding: 2px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+@media (max-width: 520px) {
+    .hlv-group-spark {
+        display: none;
+    }
+
+    .hlv-group-figs {
+        font-size: 12px;
+    }
 }
 
 /* two-column body: price bar | sparkline, each ~half */

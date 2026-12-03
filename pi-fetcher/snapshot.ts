@@ -19,7 +19,7 @@ import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { buildEnrichedPositions, type PriceLookup } from '../src/services/buildEnrichedPositions'
 import { getCurrentPrice, getHistoricalPrice, primeCurrentPrices } from '../src/services/priceService'
-import { tickToPrice } from '../src/services/positionCalculator'
+import { tickToPrice, amountsFromLiquidity } from '../src/services/positionCalculator'
 import { fetchBenqiPositions } from '../src/services/benqiService'
 import { fetchAaveAccount, fetchAaveReserves } from '../src/services/aaveService'
 import { fetchDlmmPositions } from '../src/services/dlmmService'
@@ -236,6 +236,14 @@ const prices: PriceLookup = {
 
 /** Map an enriched LPPosition → ObserveItem, exactly as positionsStore does. */
 function toObserveItem(p: LPPosition): ObserveItem {
+  // current token quantities (human units) — recompute from liquidity + ticks
+  // (same proven math the app uses to derive currentValue0/1Usd). Lets the
+  // history view show composition as token qty, not just USD.
+  const { amount0Raw, amount1Raw } = amountsFromLiquidity(
+    p.liquidity, p.pool.currentTick, p.tickLower, p.tickUpper, p.pool.sqrtPriceX96,
+  )
+  const currentAmount0 = amount0Raw / 10 ** p.pool.token0.decimals
+  const currentAmount1 = amount1Raw / 10 ** p.pool.token1.decimals
   return {
     chain: p.chain,
     id: p.id,
@@ -257,6 +265,9 @@ function toObserveItem(p: LPPosition): ObserveItem {
     // range edges → the light/restore view's true price bar (lower | cur | upper)
     tickLower: p.tickLower,
     tickUpper: p.tickUpper,
+    // current token quantities → composition shown as token qty
+    currentAmount0,
+    currentAmount1,
     entryValue0Usd: p.entryValue0Usd,
     entryValue1Usd: p.entryValue1Usd,
     depositedToken0: p.depositedToken0,

@@ -59,6 +59,10 @@ export interface Snapshot {
     // Per-token current state (value split drives IL/P&L; amounts for exact replay)
     currentValue0Usd?: number | null
     currentValue1Usd?: number | null
+    // current token QUANTITIES (human units) — for composition shown as token qty,
+    // not just USD. Optional: pre-this-version rows + lean refreshes omit them.
+    currentAmount0?: number | null
+    currentAmount1?: number | null
     // Pool price context at the snapshot (token1 per token0, human) + tick
     pairPrice?: number | null
     currentTick?: number | null
@@ -126,6 +130,8 @@ export interface ObserveItem {
     // ── v5 rich (all optional) ──
     currentValue0Usd?: number | null
     currentValue1Usd?: number | null
+    currentAmount0?: number | null
+    currentAmount1?: number | null
     pairPrice?: number | null
     currentTick?: number | null
     tickLower?: number | null
@@ -155,6 +161,8 @@ function buildSnapshot(now: number, it: ObserveItem, inRange: boolean): Snapshot
         source: it.source ?? 'manual', // omitted ⇒ a live in-app refresh
         currentValue0Usd: it.currentValue0Usd,
         currentValue1Usd: it.currentValue1Usd,
+        currentAmount0: it.currentAmount0,
+        currentAmount1: it.currentAmount1,
         pairPrice: it.pairPrice,
         currentTick: it.currentTick,
         tickLower: it.tickLower,
