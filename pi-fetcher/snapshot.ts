@@ -15,7 +15,8 @@
 import './shim' // MUST be first — polyfills localStorage, loads .env, sets bases
 
 import { writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { buildEnrichedPositions, type PriceLookup } from '../src/services/buildEnrichedPositions'
 import { getCurrentPrice, getHistoricalPrice, primeCurrentPrices } from '../src/services/priceService'
@@ -278,6 +279,25 @@ function toObserveItem(p: LPPosition): ObserveItem {
   }
 }
 
+// Read the committed lineage ledger (pi-fetcher/lineage.json). The Pi gets it via
+// git pull — it's the book of record, user-authored (not fetchable). Returns a
+// safe empty block if the file is missing or unreadable.
+interface LineageFile { events: Record<string, unknown>; exportedAt: string | null }
+function readLineage(): LineageFile {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const path = resolve(here, 'lineage.json')
+  try {
+    if (!existsSync(path)) return { events: {}, exportedAt: null }
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const events = parsed && typeof parsed.events === 'object' && parsed.events ? parsed.events : {}
+    const exportedAt = typeof parsed?.exportedAt === 'string' ? parsed.exportedAt : null
+    return { events, exportedAt }
+  } catch (e) {
+    console.warn(`[snapshot] lineage.json unreadable — omitting lineage: ${(e as Error).message}`)
+    return { events: {}, exportedAt: null }
+  }
+}
+
 async function run() {
   const startedAt = new Date().toISOString()
   const wallets = loadWallets()
@@ -408,16 +428,25 @@ async function run() {
   const LP_KEEP_DAYS = Number(process.env.DEFI_LP_KEEP_DAYS || 30)
   if (days.length > LP_KEEP_DAYS) days = days.slice(days.length - LP_KEEP_DAYS)
   if (dlmmDays.length > LP_KEEP_DAYS) dlmmDays = dlmmDays.slice(dlmmDays.length - LP_KEEP_DAYS)
+
+  // LINEAGE: user-authored accountability ledger, the one thing the Pi can't fetch.
+  // Its book of record is pi-fetcher/lineage.json (committed to the repo, pulled to
+  // the Pi). Read it and fold into history.json so the history UI shows recovery
+  // bars WITHOUT any browser localStorage. Best-effort: a missing/corrupt file just
+  // omits lineage (the UI degrades gracefully, as it already does).
+  const lineageBlock = readLineage()
+
   const combined = {
     updatedAt: new Date().toISOString(),
     dayCount: days.length,
     days,
     lending: rollingLending, // tight rolling 3-day block (current exposure)
     dlmm: dlmmDays,          // pool-keyed, shares the LP retention window
+    lineage: lineageBlock,   // committed ledger (events + exportedAt), passed through
   }
   writeFileSync(historyFile, JSON.stringify(combined))
   console.info(
-    `[snapshot] history.json now spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s) + ${rollingLending.length} lending day(s) → ${historyFile}`,
+    `[snapshot] history.json now spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s), ${rollingLending.length} lending day(s) + ${Object.keys(lineageBlock.events).length} lineage event(s) → ${historyFile}`,
   )
 }
 

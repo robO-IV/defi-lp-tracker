@@ -107,6 +107,35 @@ const lineageRollup = computed(() => {
     return { carried, recovered, outstanding, count, pct, allRecovered: outstanding <= 0.005 }
 })
 
+// ── LINEAGE EXPORT (book of record = committed lineage.json; localStorage is a
+// cache). The export downloads the current ledger as lineage.json; the user
+// commits it. A dated stamp confirms it's been captured, and flags un-exported
+// edits so drift in localStorage is visible. ──
+const hasAnyLineage = computed(() => rebalance.allEvents.length > 0)
+
+// finished stamp string, built here (template interpolation stays a bare id)
+const exportStamp = computed(() => {
+    if (rebalance.hasUnexportedChanges) return 'unsaved changes since last export'
+    if (rebalance.exportedAt) {
+        const d = new Date(rebalance.exportedAt)
+        return `exported ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`
+    }
+    return 'not yet exported'
+})
+
+function exportLineage() {
+    const json = rebalance.exportLineage() // stamps exportedAt, returns the JSON
+    const blob = new Blob([json], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'lineage.json'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+}
+
 // set of live position keys, to detect which claims are orphaned
 const livePositionKeys = computed(
     () => new Set(positions.positions.map((p) => `${p.chain}:${p.id}`)),
@@ -317,6 +346,16 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
             <div class="lr-bar" role="img" :aria-label="`portfolio lineage recovery`">
                 <div class="lr-fill" :style="{ width: lineageRollup.pct + '%' }"></div>
             </div>
+        </div>
+
+        <!-- Lineage export: lineage.json (committed) is the book of record; this
+             downloads it to commit. Dated stamp confirms capture + flags drift. -->
+        <div v-if="hasAnyLineage" class="lineage-export" :class="{ unsaved: rebalance.hasUnexportedChanges }">
+            <div class="le-text">
+                <span class="le-title">Lineage ledger</span>
+                <span class="le-stamp" :class="{ warn: rebalance.hasUnexportedChanges }">{{ exportStamp }}</span>
+            </div>
+            <button type="button" class="le-btn" @click="exportLineage">Export lineage.json</button>
         </div>
 
         <!-- Pending rebalances — committed before the new position was minted;
@@ -789,6 +828,62 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 
 .lineage-rollup.done .lr-fill {
     background: var(--green);
+}
+
+.lineage-export {
+    margin-top: 10px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+}
+
+.lineage-export.unsaved {
+    border-color: color-mix(in srgb, var(--amber, var(--gold)) 45%, var(--line));
+}
+
+.le-text {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.le-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+.le-stamp {
+    font-size: 12px;
+    color: var(--green);
+}
+
+.le-stamp.warn {
+    color: var(--amber, var(--gold));
+    font-weight: 600;
+}
+
+.le-btn {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.le-btn:hover {
+    border-color: var(--gold);
 }
 
 /* pending rebalance assignment */

@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue'
 import Sparkline from './Sparkline.vue'
 import HistoryPositionCard from './HistoryPositionCard.vue'
 import { useRebalanceStore } from '../stores/rebalanceStore'
+import { seedLineageFromHistory } from '../services/historyToLineage'
 import type { ObserveItem } from '../stores/positionHistoryStore'
 
 /**
@@ -43,6 +44,7 @@ interface DlmmLightDay { day: string; fetchedAt: string; items: DlmmLightItem[] 
 interface HistoryFile {
     updatedAt: string; dayCount: number; days: LpDay[]
     lending?: LendingDay[]; dlmm?: DlmmLightDay[]
+    lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
 }
 
 // endpoints to try in order (LAN first, then Tailscale). Mirrors the app's sync.
@@ -69,6 +71,9 @@ async function load() {
             const data = (await res.json()) as HistoryFile
             if (!Array.isArray(data?.days)) continue // wrong shape (e.g. SPA index.html)
             history.value = data
+            // seed lineage from the file block so recovery bars show on the Pi page /
+            // fallback without any browser localStorage (no-op if a local ledger exists).
+            seedLineageFromHistory(data.lineage)
             loading.value = false
             return
         } catch { continue }
