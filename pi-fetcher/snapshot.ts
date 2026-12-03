@@ -22,6 +22,7 @@ import { getCurrentPrice, getHistoricalPrice, primeCurrentPrices } from '../src/
 import { tickToPrice } from '../src/services/positionCalculator'
 import { fetchBenqiPositions } from '../src/services/benqiService'
 import { fetchAaveAccount, fetchAaveReserves } from '../src/services/aaveService'
+import { fetchDlmmPositions } from '../src/services/dlmmService'
 import type { ChainKey } from '../src/config/contracts'
 import type { LPPosition } from '../src/types/positions'
 import type { ObserveItem } from '../src/stores/positionHistoryStore'
@@ -151,6 +152,72 @@ async function captureLending(
   return items
 }
 
+// ── DLMM snapshot shape ───────────────────────────────────────────────────────
+// DLMM (Pharaoh Liquidity-Book, bin-based) positions are a SEPARATE position type
+// from CL — pool-keyed, not NFT-keyed (a position = balances across price bins in
+// one LBPair). The app never fed these into the CL history (observeBatch is keyed
+// on chain:tokenId), so DLMM value was silently dropped from history.json. This
+// block captures it in its OWN section (pool-keyed), with LP-style retention —
+// it's real price-dominated LP exposure that the monthly close + history UI need.
+//
+// Like CL and unlike lending: valueUsd is as-of-sync (price-dominated, drifts);
+// the underlying amountX/amountY are the durable part. DLMM here carries no
+// principal or fees (the service doesn't track them) — value + composition only.
+export interface DlmmSnapshotItem {
+  chain: ChainKey | string
+  wallet: string
+  pool: string              // the LBPair contract (the position key)
+  pairLabel: string         // "symbolX/symbolY"
+  dex: string               // 'pharaoh-dlmm'
+  valueUsd: number          // total position value (as of sync)
+  amountX: number           // token X underlying (durable)
+  amountY: number           // token Y underlying (durable)
+  valueXUsd: number | null
+  valueYUsd: number | null
+  inRange: boolean          // active bin within the viewer's bin span
+  binCount: number
+  activeId: number
+}
+
+// Capture the viewer's DLMM positions per wallet. Reuses the app's EXACT
+// fetchDlmmPositions (already store-free: wallet in, valued positions out via
+// getProvider/getCurrentPrice/multicall3). Avalanche-only (Pharaoh DLMM). Never
+// throws — a DLMM failure must not sink the snapshot.
+async function captureDlmm(
+  wallets: WalletConfig[],
+  onError: (m: string) => void,
+): Promise<DlmmSnapshotItem[]> {
+  const items: DlmmSnapshotItem[] = []
+  for (const w of wallets) {
+    if (!w.chains.some((c) => c.chain === 'avalanche')) continue
+    const who = w.address.slice(0, 8)
+    try {
+      const { positions, errors } = await fetchDlmmPositions(w.address)
+      errors.forEach((e) => onError(e))
+      for (const p of positions) {
+        items.push({
+          chain: 'avalanche',
+          wallet: w.address,
+          pool: p.pool,
+          pairLabel: `${p.symbolX}/${p.symbolY}`,
+          dex: 'pharaoh-dlmm',
+          valueUsd: p.valueUsd ?? 0,
+          amountX: p.amountX,
+          amountY: p.amountY,
+          valueXUsd: p.valueXUsd,
+          valueYUsd: p.valueYUsd,
+          inRange: p.inRange,
+          binCount: p.binCount,
+          activeId: p.activeId,
+        })
+      }
+    } catch (e) {
+      onError(`${who}… DLMM: ${(e as Error).message}`)
+    }
+  }
+  return items
+}
+
 // ── prices: a plain in-flight-dedup wrapper over priceService (mirrors the app's
 // priceStore, minus Pinia). priceService owns the real cache. ──
 const inflight = new Map<string, Promise<number | null>>()
@@ -187,6 +254,9 @@ function toObserveItem(p: LPPosition): ObserveItem {
     currentValue1Usd: p.currentValue1Usd,
     pairPrice: tickToPrice(p.pool.currentTick, p.pool.token0.decimals, p.pool.token1.decimals),
     currentTick: p.pool.currentTick,
+    // range edges → the light/restore view's true price bar (lower | cur | upper)
+    tickLower: p.tickLower,
+    tickUpper: p.tickUpper,
     entryValue0Usd: p.entryValue0Usd,
     entryValue1Usd: p.entryValue1Usd,
     depositedToken0: p.depositedToken0,
@@ -269,13 +339,18 @@ async function run() {
   // lending/borrowing snapshot: current exposure captured per day, kept as a tight
   // rolling block (no charting — the light/on-load view just shows current state).
   type LendingDay = { day: string; fetchedAt: string; items: LendingSnapshotItem[] }
+  // DLMM: its own pool-keyed block, kept UNCAPPED like the CL `days` (real LP
+  // exposure that feeds the close + history UI), NOT the lending 3-day block.
+  type DlmmDay = { day: string; fetchedAt: string; items: DlmmSnapshotItem[] }
   let days: DayEntry[] = []
   let priorLending: LendingDay[] = []
+  let priorDlmm: DlmmDay[] = []
   if (existsSync(historyFile)) {
     try {
       const prev = JSON.parse(readFileSync(historyFile, 'utf8'))
       if (Array.isArray(prev?.days)) days = prev.days as DayEntry[]
       if (Array.isArray(prev?.lending)) priorLending = prev.lending as LendingDay[]
+      if (Array.isArray(prev?.dlmm)) priorDlmm = prev.dlmm as DlmmDay[]
     } catch {
       console.warn('[snapshot] history.json was unreadable — rebuilding from today.')
     }
@@ -295,6 +370,20 @@ async function run() {
   rollingLending.push({ day, fetchedAt: startedAt, items: lendingToday })
   rollingLending.sort((a, b) => a.day.localeCompare(b.day))
   if (rollingLending.length > LENDING_KEEP_DAYS) rollingLending = rollingLending.slice(rollingLending.length - LENDING_KEEP_DAYS)
+
+  // build today's DLMM snapshot — Pharaoh DLMM (Avalanche). Guarded like lending.
+  const dlmmToday: DlmmSnapshotItem[] = await captureDlmm(
+    wallets,
+    (m) => allErrors.push(`dlmm: ${m}`),
+  ).catch((e) => {
+    allErrors.push(`dlmm: ${(e as Error).message}`)
+    return [] as DlmmSnapshotItem[]
+  })
+  // DLMM rolls like CL days: replace today's entry, keep UNCAPPED.
+  let dlmmDays: DlmmDay[] = priorDlmm.filter((d) => d.day !== day)
+  dlmmDays.push({ day, fetchedAt: startedAt, items: dlmmToday })
+  dlmmDays.sort((a, b) => a.day.localeCompare(b.day))
+
   // drop any existing entry for today, then append today's
   days = days.filter((d) => d.day !== day)
   days.push({ day, fetchedAt: startedAt, items: allItems })
@@ -307,10 +396,13 @@ async function run() {
     updatedAt: new Date().toISOString(),
     dayCount: days.length,
     days,
-    lending: rollingLending, // separate 3-day block, built below
+    lending: rollingLending, // tight rolling 3-day block (current exposure)
+    dlmm: dlmmDays,          // pool-keyed, uncapped like CL days
   }
   writeFileSync(historyFile, JSON.stringify(combined))
-  console.info(`[snapshot] history.json now spans ${days.length} LP day(s) + ${rollingLending.length} lending day(s) → ${historyFile}`)
+  console.info(
+    `[snapshot] history.json now spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s) + ${rollingLending.length} lending day(s) → ${historyFile}`,
+  )
 }
 
 run().catch((e) => {

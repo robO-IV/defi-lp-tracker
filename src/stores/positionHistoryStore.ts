@@ -62,6 +62,11 @@ export interface Snapshot {
     // Pool price context at the snapshot (token1 per token0, human) + tick
     pairPrice?: number | null
     currentTick?: number | null
+    // the position's range edges (constant across its life) — so the light/
+    // restore view can draw a true price bar (lower | current | upper). Optional:
+    // pre-this-version rows and lean refreshes omit them.
+    tickLower?: number | null
+    tickUpper?: number | null
     // The NEW-position fee-yield APR as a fraction, when a metrics source has it
     // (Pi fetcher / enrichment). Live refresh leaves it null → projection absent.
     feeYieldAprFrac?: number | null
@@ -123,6 +128,8 @@ export interface ObserveItem {
     currentValue1Usd?: number | null
     pairPrice?: number | null
     currentTick?: number | null
+    tickLower?: number | null
+    tickUpper?: number | null
     feeYieldAprFrac?: number | null
     entryValue0Usd?: number | null
     entryValue1Usd?: number | null
@@ -150,6 +157,8 @@ function buildSnapshot(now: number, it: ObserveItem, inRange: boolean): Snapshot
         currentValue1Usd: it.currentValue1Usd,
         pairPrice: it.pairPrice,
         currentTick: it.currentTick,
+        tickLower: it.tickLower,
+        tickUpper: it.tickUpper,
         feeYieldAprFrac: it.feeYieldAprFrac,
         entryValue0Usd: it.entryValue0Usd,
         entryValue1Usd: it.entryValue1Usd,

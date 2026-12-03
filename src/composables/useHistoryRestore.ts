@@ -4,6 +4,7 @@ import { usePositionHistoryStore, type ObserveItem } from '../stores/positionHis
 import { useLendingStore } from '../stores/lendingStore'
 import { historyDayToPositions } from '../services/historyToPositions'
 import { historyToLending, type LendingSnapshotItem } from '../services/historyToLending'
+import { historyDayToDlmm, type DlmmSnapshotItem } from '../services/historyToDlmm'
 
 /**
  * useHistoryRestore — load the Pi's history.json and RESTORE the full app UI
@@ -41,11 +42,17 @@ interface LendingDay {
     fetchedAt: string
     items: LendingSnapshotItem[]
 }
+interface DlmmDay {
+    day: string
+    fetchedAt: string
+    items: DlmmSnapshotItem[]
+}
 interface HistoryFile {
     updatedAt: string
     dayCount: number
     days: LpDay[]
     lending?: LendingDay[]
+    dlmm?: DlmmDay[]
 }
 
 export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
@@ -96,6 +103,14 @@ export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
             // reconstruct the LATEST day as the current positions
             const latest = data.days[data.days.length - 1]
             positions.positions = historyDayToPositions(latest.items)
+
+            // restore DLMM from the latest dlmm day (value as-of-sync; composition
+            // exact) → positionsStore.dlmmPositions, so lpSplit / dlmmTotalValueUsd and
+            // the DLMM cards render. Only if the block exists and is non-empty.
+            const latestDlmm = data.dlmm?.[data.dlmm.length - 1]
+            if (latestDlmm && latestDlmm.items.length) {
+                positions.dlmmPositions = historyDayToDlmm(latestDlmm.items)
+            }
 
             // restore lending from the latest lending day (USD as-of-sync; underlying
             // token amounts exact). Only if the block exists and is non-empty.
