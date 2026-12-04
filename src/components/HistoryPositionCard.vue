@@ -14,12 +14,12 @@ interface PosView {
     key: string; label: string; dex: string; id: string
     valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
     aprLabel: string; hasApr: boolean; inRange: boolean; rangeLabel: string
-    feesLabel: string; emisLabel: string
+    feesLabel: string; emisLabel: string; claimedLabel: string; hasClaimed: boolean
     hasComp: boolean; compLabel: string; hasQty: boolean; compQtyLabel: string
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
     sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
-    recovery: { recoveredLabel: string; targetLabel: string; remainingLabel: string; pct: number } | null
+    recovery: { recoveredLabel: string; targetLabel: string; remainingLabel: string; pct: number; etaLabel: string } | null
     recovered: boolean
 }
 defineProps<{ p: PosView; compact?: boolean }>()
@@ -68,6 +68,7 @@ defineProps<{ p: PosView; compact?: boolean }>()
             <span v-if="p.hasQty">{{ p.compQtyLabel }}</span>
             <span>fees {{ p.feesLabel }}</span>
             <span v-if="p.emisLabel !== '—'">rewards {{ p.emisLabel }}</span>
+            <span v-if="p.hasClaimed">claimed {{ p.claimedLabel }}</span>
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
         </div>
 
@@ -77,6 +78,7 @@ defineProps<{ p: PosView; compact?: boolean }>()
             <div class="hlv-rec-head subtle num">
                 <span>recovery {{ p.recovery.recoveredLabel }} / {{ p.recovery.targetLabel }}</span>
                 <span class="hlv-rec-rem">· {{ p.recovery.remainingLabel }} to break even</span>
+                <span v-if="p.recovery.etaLabel" class="hlv-rec-eta">· {{ p.recovery.etaLabel }}</span>
             </div>
             <div class="hlv-rec-bar">
                 <div class="hlv-rec-fill" :style="{ width: p.recovery.pct + '%' }"></div>
@@ -261,6 +263,11 @@ defineProps<{ p: PosView; compact?: boolean }>()
 
 .hlv-rec-rem {
     opacity: 0.85;
+}
+
+.hlv-rec-eta {
+    opacity: 0.7;
+    font-style: italic;
 }
 
 .hlv-rec-bar {

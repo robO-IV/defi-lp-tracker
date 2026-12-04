@@ -34,6 +34,10 @@ git add pi-fetcher/lineage.json
 git commit -m "Lineage ledger: export %DATE%"
 git push
 
+REM --- cleanup: the processed file was MOVED (already gone); delete any stale
+REM     lineage*.json left in Downloads from earlier exports, so no "(1).json" pile-up ---
+del /q "%DL%\lineage*.json" 2>nul
+
 echo.
 echo Done. On the Pi: git pull, then re-run the snapshot (or wait for the cron).
 pause

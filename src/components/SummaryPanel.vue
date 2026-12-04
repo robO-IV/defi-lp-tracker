@@ -107,29 +107,50 @@ const lineageRollup = computed(() => {
     return { carried, recovered, outstanding, count, pct, allRecovered: outstanding <= 0.005 }
 })
 
-// ── LINEAGE EXPORT (book of record = committed lineage.json; localStorage is a
-// cache). The export downloads the current ledger as lineage.json; the user
-// commits it. A dated stamp confirms it's been captured, and flags un-exported
-// edits so drift in localStorage is visible. ──
-const hasAnyLineage = computed(() => rebalance.allEvents.length > 0)
+// ── LEDGER EXPORT (book of record = committed ledger.json { lineage, claims };
+// localStorage is a cache). ONE export downloads both sections as ledger.json; the
+// user commits it. The dated stamp confirms capture and flags un-exported drift in
+// EITHER section. Mutating lineage OR claims flips the stamp to "unsaved". ──
+const hasAnyLedger = computed(
+    () => rebalance.allEvents.length > 0 || Object.keys(claims.claims).length > 0,
+)
+const hasUnexported = computed(
+    () => rebalance.hasUnexportedChanges || claims.hasUnexportedChanges,
+)
+
+// the most recent export stamp across both stores (they're stamped together, but
+// be defensive and take the later of the two).
+const lastExportedAt = computed(() => {
+    const a = rebalance.exportedAt ? new Date(rebalance.exportedAt).getTime() : 0
+    const b = claims.exportedAt ? new Date(claims.exportedAt).getTime() : 0
+    const t = Math.max(a, b)
+    return t > 0 ? new Date(t) : null
+})
 
 // finished stamp string, built here (template interpolation stays a bare id)
 const exportStamp = computed(() => {
-    if (rebalance.hasUnexportedChanges) return 'unsaved changes since last export'
-    if (rebalance.exportedAt) {
-        const d = new Date(rebalance.exportedAt)
+    if (hasUnexported.value) return 'unsaved changes since last export'
+    const d = lastExportedAt.value
+    if (d) {
         return `exported ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`
     }
     return 'not yet exported'
 })
 
-function exportLineage() {
-    const json = rebalance.exportLineage() // stamps exportedAt, returns the JSON
-    const blob = new Blob([json], { type: 'application/json' })
+function exportLedger() {
+    const now = new Date().toISOString()
+    const payload = {
+        lineage: rebalance.events,
+        claims: claims.claims,
+        exportedAt: now,
+    }
+    rebalance.markExported(now)
+    claims.markExported(now)
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = 'lineage.json'
+    a.download = 'ledger.json'
     document.body.appendChild(a)
     a.click()
     a.remove()
@@ -348,14 +369,15 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
             </div>
         </div>
 
-        <!-- Lineage export: lineage.json (committed) is the book of record; this
-             downloads it to commit. Dated stamp confirms capture + flags drift. -->
-        <div v-if="hasAnyLineage" class="lineage-export" :class="{ unsaved: rebalance.hasUnexportedChanges }">
+        <!-- Ledger export: ledger.json (committed) is the book of record for BOTH
+             lineage + claims; this downloads it to commit. Dated stamp confirms
+             capture + flags drift in either section. -->
+        <div v-if="hasAnyLedger" class="lineage-export" :class="{ unsaved: hasUnexported }">
             <div class="le-text">
-                <span class="le-title">Lineage ledger</span>
-                <span class="le-stamp" :class="{ warn: rebalance.hasUnexportedChanges }">{{ exportStamp }}</span>
+                <span class="le-title">Ledger (lineage + claims)</span>
+                <span class="le-stamp" :class="{ warn: hasUnexported }">{{ exportStamp }}</span>
             </div>
-            <button type="button" class="le-btn" @click="exportLineage">Export lineage.json</button>
+            <button type="button" class="le-btn" @click="exportLedger">Export ledger.json</button>
         </div>
 
         <!-- Pending rebalances — committed before the new position was minted;

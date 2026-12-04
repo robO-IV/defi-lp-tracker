@@ -3,8 +3,11 @@ import { ref, computed, onMounted } from 'vue'
 import Sparkline from './Sparkline.vue'
 import HistoryPositionCard from './HistoryPositionCard.vue'
 import { useRebalanceStore } from '../stores/rebalanceStore'
+import { useClaimsStore } from '../stores/claimsStore'
 import { seedLineageFromHistory } from '../services/historyToLineage'
+import { seedClaimsFromHistory } from '../services/historyToClaims'
 import type { ObserveItem } from '../stores/positionHistoryStore'
+import type { ChainKey } from '../config/contracts'
 
 /**
  * HistoryLightView — a lightweight, READ-ONLY portfolio view rendered purely from
@@ -45,6 +48,7 @@ interface HistoryFile {
     updatedAt: string; dayCount: number; days: LpDay[]
     lending?: LendingDay[]; dlmm?: DlmmLightDay[]
     lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
+    claims?: { ledgers?: Record<string, unknown>; exportedAt?: string | null }
 }
 
 // endpoints to try in order (LAN first, then Tailscale). Mirrors the app's sync.
@@ -55,6 +59,19 @@ const DEFAULT_ENDPOINTS = [
 ]
 
 const rebalance = useRebalanceStore()
+const claims = useClaimsStore()
+
+// ONE-HOME RULE: positions that are a `source` in any lineage event have already
+// had their claims absorbed into that event's carriedReturnUsd. So their claims
+// must NOT be counted again as standalone income here. Build the set of absorbed
+// position keys once; a position in it gets claims suppressed as live income.
+const lineageSourceKeys = computed(() => {
+    const s = new Set<string>()
+    for (const e of rebalance.allEvents) {
+        for (const src of e.sources ?? []) if (src.key) s.add(src.key)
+    }
+    return s
+})
 
 const loading = ref(true)
 const error = ref('')
@@ -74,6 +91,7 @@ async function load() {
             // seed lineage from the file block so recovery bars show on the Pi page /
             // fallback without any browser localStorage (no-op if a local ledger exists).
             seedLineageFromHistory(data.lineage)
+            seedClaimsFromHistory(data.claims)
             loading.value = false
             return
         } catch { continue }
@@ -129,6 +147,22 @@ function totalYieldApr(rows: Dmy[], currentValue: number): number | null {
     if (spanSecs <= 0 || earned <= 0) return null
     const yearFrac = spanSecs / (365 * 86400)
     return (earned / currentValue) / yearFrac * 100 // percent
+}
+
+// Estimated income-only days to break even: remaining carried loss ÷ daily income
+// at the current total-yield APR. Returns a labeled string or '' when it can't be
+// estimated. DELIBERATELY income-only and labeled as one path — a volatile pair can
+// beat it via principal recovery (we don't model price moves). Caps the horizon so
+// a near-zero yield doesn't print an absurd number.
+function breakEvenEta(aprPct: number | null, value: number, remainingLoss: number): string {
+    if (aprPct == null || aprPct <= 0 || value <= 0 || remainingLoss <= 0) return ''
+    const dailyIncome = (value * (aprPct / 100)) / 365
+    if (dailyIncome <= 0) return ''
+    const days = remainingLoss / dailyIncome
+    if (days > 3650) return '10y+ at current yield' // beyond a useful horizon
+    if (days >= 365) return `~${(days / 365).toFixed(1)}y at current yield`
+    if (days >= 60) return `~${Math.round(days / 30)}mo at current yield`
+    return `~${Math.round(days)}d at current yield`
 }
 
 // Price-bar geometry. Prefer the TRUE range bar (lower|current|upper) when the
@@ -187,14 +221,25 @@ const positions = computed(() => {
         const feesUsd = it.unclaimedFeesUsd
         const emisUsd = it.unclaimedEmissionsUsd ?? 0
 
+        // CLAIMED income — realized fees/rewards taken to wallet. Claiming is a TRANSFER,
+        // not a loss: it leaves unclaimed/value but stays in total return via this term.
+        // ONE-HOME RULE: suppress it if this position is a lineage source (already inside
+        // the carried return) — otherwise it would double-count.
+        const key = `${it.chain}:${it.id}`
+        const absorbed = lineageSourceKeys.value.has(key)
+        // totalFor is typed ChainKey; ObserveItem.chain is a loose string from history —
+        // cast is safe (the stored value is always a real chain key).
+        const claimedUsd = absorbed ? 0 : claims.totalFor(it.chain as ChainKey, it.id)
+
         // total-yield APR from the series
         const aprPct = totalYieldApr(rows, it.valueUsd)
 
         // price bar
         const bar = priceBar(it)
 
-        // lineage recovery — only if the browser rebalanceStore has it (in-app restore)
-        const totalReturn = it.valueUsd - (principal ?? it.valueUsd) + feesUsd + emisUsd
+        // lineage recovery — only if the browser rebalanceStore has it (in-app restore).
+        // total return counts claimed income so a claim doesn't read as a loss.
+        const totalReturn = it.valueUsd - (principal ?? it.valueUsd) + feesUsd + emisUsd + claimedUsd
         const rec = rebalance.recoveryFor(it.chain, it.id, totalReturn)
 
         return {
@@ -216,6 +261,9 @@ const positions = computed(() => {
             feesLabel: fmtUsd(feesUsd),
             emisLabel: emisUsd > 0.005 ? fmtUsd(emisUsd) : '—',
             uncollectedLabel: fmtUsd(feesUsd + emisUsd),
+            // claimed (realized) income — shown when present and not absorbed into lineage
+            claimedLabel: claimedUsd > 0.005 ? fmtUsd(claimedUsd) : '—',
+            hasClaimed: claimedUsd > 0.005,
             // total-yield APR
             aprLabel: aprPct != null ? fmtPct(aprPct) : '—',
             hasApr: aprPct != null,
@@ -225,8 +273,8 @@ const positions = computed(() => {
             compLabel: hasComp ? `${fmtUsd(v0)} / ${fmtUsd(v1)}` : '',
             hasQty,
             compQtyLabel,
-            // P&L split: price P&L (value − principal) vs fees earned so far
-            pnlSplitLabel: principal != null ? `price ${fmtUsd(pnlUsd)} · earned ${fmtUsd(feesUsd + emisUsd)}` : '',
+            // P&L split: price P&L (value − principal) vs income earned (unclaimed + claimed)
+            pnlSplitLabel: principal != null ? `price ${fmtUsd(pnlUsd)} · earned ${fmtUsd(feesUsd + emisUsd + claimedUsd)}` : '',
             // price bar
             bar,
             // sparkline
@@ -242,6 +290,10 @@ const positions = computed(() => {
                     remainingLabel: fmtUsd(rec.remainingUsd),
                     // tight loading-range fill %, same math as the live LPPositionCard
                     pct: rec.targetUsd > 0 ? Math.min(100, (rec.recoveredUsd / rec.targetUsd) * 100) : 0,
+                    // est. income-only path to breakeven at the current yield. ONE path,
+                    // labeled as such — a volatile pair can recover faster via principal
+                    // moving back, lowering the income needed. Omitted when APR is unknown.
+                    etaLabel: breakEvenEta(aprPct, it.valueUsd, rec.remainingUsd),
                 }
                 : null,
             recovered: rec ? rec.recovered : false,

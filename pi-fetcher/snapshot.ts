@@ -279,22 +279,47 @@ function toObserveItem(p: LPPosition): ObserveItem {
   }
 }
 
-// Read the committed lineage ledger (pi-fetcher/lineage.json). The Pi gets it via
-// git pull — it's the book of record, user-authored (not fetchable). Returns a
-// safe empty block if the file is missing or unreadable.
-interface LineageFile { events: Record<string, unknown>; exportedAt: string | null }
-function readLineage(): LineageFile {
+// Read the committed ledger (pi-fetcher/ledger.json): the user-authored book of
+// record for BOTH lineage and claims, not fetchable on-chain. The Pi gets it via
+// git pull. Falls back to the legacy standalone lineage.json while migrating.
+// Returns safe empty blocks if nothing is readable.
+interface LedgerFile {
+  lineage: Record<string, unknown>
+  claims: Record<string, unknown>
+  exportedAt: string | null
+}
+function readLedger(): LedgerFile {
   const here = dirname(fileURLToPath(import.meta.url))
+  const asMap = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
+
+  // prefer ledger.json
+  const ledgerPath = resolve(here, 'ledger.json')
+  try {
+    if (existsSync(ledgerPath)) {
+      const p = JSON.parse(readFileSync(ledgerPath, 'utf8'))
+      const lineage = asMap(p?.lineage)
+      const claims = asMap(p?.claims)
+      const exportedAt = typeof p?.exportedAt === 'string' ? p.exportedAt : null
+      // if ledger's lineage is empty, fall back to legacy lineage.json for lineage
+      if (Object.keys(lineage).length === 0) {
+        return { lineage: readLegacyLineage(here), claims, exportedAt }
+      }
+      return { lineage, claims, exportedAt }
+    }
+  } catch (e) {
+    console.warn(`[snapshot] ledger.json unreadable — trying legacy lineage.json: ${(e as Error).message}`)
+  }
+  // no ledger.json → legacy lineage only, no claims
+  return { lineage: readLegacyLineage(here), claims: {}, exportedAt: null }
+}
+function readLegacyLineage(here: string): Record<string, unknown> {
   const path = resolve(here, 'lineage.json')
   try {
-    if (!existsSync(path)) return { events: {}, exportedAt: null }
+    if (!existsSync(path)) return {}
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    const events = parsed && typeof parsed.events === 'object' && parsed.events ? parsed.events : {}
-    const exportedAt = typeof parsed?.exportedAt === 'string' ? parsed.exportedAt : null
-    return { events, exportedAt }
-  } catch (e) {
-    console.warn(`[snapshot] lineage.json unreadable — omitting lineage: ${(e as Error).message}`)
-    return { events: {}, exportedAt: null }
+    return parsed && typeof parsed.events === 'object' && parsed.events ? parsed.events : {}
+  } catch {
+    return {}
   }
 }
 
@@ -429,12 +454,12 @@ async function run() {
   if (days.length > LP_KEEP_DAYS) days = days.slice(days.length - LP_KEEP_DAYS)
   if (dlmmDays.length > LP_KEEP_DAYS) dlmmDays = dlmmDays.slice(dlmmDays.length - LP_KEEP_DAYS)
 
-  // LINEAGE: user-authored accountability ledger, the one thing the Pi can't fetch.
-  // Its book of record is pi-fetcher/lineage.json (committed to the repo, pulled to
-  // the Pi). Read it and fold into history.json so the history UI shows recovery
-  // bars WITHOUT any browser localStorage. Best-effort: a missing/corrupt file just
-  // omits lineage (the UI degrades gracefully, as it already does).
-  const lineageBlock = readLineage()
+  // LEDGER: user-authored accountability — lineage + claims — the one thing the Pi
+  // can't fetch. Book of record is pi-fetcher/ledger.json (committed, pulled to the
+  // Pi). Fold both into history.json so the history UI shows recovery bars + claim-
+  // aware income WITHOUT any browser localStorage. Best-effort: missing/corrupt →
+  // empty blocks (the UI degrades gracefully).
+  const ledger = readLedger()
 
   const combined = {
     updatedAt: new Date().toISOString(),
@@ -442,11 +467,14 @@ async function run() {
     days,
     lending: rollingLending, // tight rolling 3-day block (current exposure)
     dlmm: dlmmDays,          // pool-keyed, shares the LP retention window
-    lineage: lineageBlock,   // committed ledger (events + exportedAt), passed through
+    // lineage kept as { events, exportedAt } for back-compat with the existing
+    // history reader; claims added alongside.
+    lineage: { events: ledger.lineage, exportedAt: ledger.exportedAt },
+    claims: { ledgers: ledger.claims, exportedAt: ledger.exportedAt },
   }
   writeFileSync(historyFile, JSON.stringify(combined))
   console.info(
-    `[snapshot] history.json now spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s), ${rollingLending.length} lending day(s) + ${Object.keys(lineageBlock.events).length} lineage event(s) → ${historyFile}`,
+    `[snapshot] history.json spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s), ${rollingLending.length} lending day(s) + ${Object.keys(ledger.lineage).length} lineage event(s), ${Object.keys(ledger.claims).length} claim ledger(s) → ${historyFile}`,
   )
 }
 

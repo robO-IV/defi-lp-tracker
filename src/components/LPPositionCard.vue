@@ -168,6 +168,16 @@ const claimLabel = computed(() => `${p.value.pool.token0.symbol}/${p.value.pool.
 const claimEntries = computed(() => claims.entriesFor(p.value.chain, p.value.id))
 const totalClaimedUsd = computed(() => claims.totalFor(p.value.chain, p.value.id))
 
+// DOUBLE-COUNT GUARDRAIL: claiming moves unclaimed → wallet. If you log a claim
+// while the card still shows non-zero unclaimed (i.e. before refreshing after the
+// on-chain claim), the same dollars live in BOTH unclaimed and the claim ledger —
+// double-counted until you refresh. This flags that window. Soft (doesn't block —
+// partial claims are valid), just makes the risk visible so you refresh.
+const unclaimedNowUsd = computed(
+  () => (p.value.fees?.totalUsd ?? 0) + p.value.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
+)
+const claimWarn = computed(() => unclaimedNowUsd.value > 0.01)
+
 function addClaim() {
   const usd = parseFloat(newClaimInput.value)
   if (Number.isNaN(usd)) return
@@ -482,6 +492,10 @@ const currentSplit = computed(() => {
         </dl>
         <div v-if="ledgerOpen" class="claims-ledger">
           <p class="subtle claim-note">Manual ledger — not fetched. Negatives allowed for adjustments.</p>
+          <p v-if="claimWarn" class="claim-warn">
+            ⚠ This position still shows unclaimed income. If you just claimed on-chain, refresh
+            first — logging now double-counts until the unclaimed figure updates.
+          </p>
           <ul v-if="claimEntries.length" class="claim-list num">
             <li v-for="(entry, i) in claimEntries" :key="entry.ts">
               <span class="subtle">{{ fmtClaimDate(entry.ts) }}</span>
@@ -499,8 +513,12 @@ const currentSplit = computed(() => {
 
     </div><!-- /card-body -->
 
-    <!-- history overlay (opened by the sparkline click; self-contained) -->
-    <PositionHistoryModal v-if="showHistory" :position="p" @close="showHistory = false" />
+    <!-- history overlay (opened by the sparkline click; self-contained). Teleported
+         to <body> because this card sets container-type:inline-size, which would
+         otherwise trap the modal's position:fixed backdrop inside the card. -->
+    <Teleport to="body">
+      <PositionHistoryModal v-if="showHistory" :position="p" @close="showHistory = false" />
+    </Teleport>
   </article>
 </template>
 
@@ -754,6 +772,17 @@ header {
   text-align: right;
   margin: 6px 0 0;
   font-size: 11px;
+}
+
+.claim-warn {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--amber, var(--gold));
+  border: 1px solid color-mix(in srgb, var(--amber, var(--gold)) 40%, var(--line));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--amber, var(--gold)) 7%, transparent);
 }
 
 .claim-list li span:nth-child(2) {

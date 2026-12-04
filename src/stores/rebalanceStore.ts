@@ -76,27 +76,20 @@ const META_KEY = 'lp:rebalance:meta:v1' // exportedAt / lastMutatedAt cache
 
 type RebalanceMap = Record<string, RebalanceEvent> // key = event id
 
-// ── SOURCE OF TRUTH: lineage.json (committed to the repo), NOT localStorage ──
-// lineage.json is the book of record. localStorage is only a liveness/offline
-// cache that holds edits made SINCE the last export (commit). On load we take the
-// committed file as the base, then overlay localStorage so un-exported edits are
-// preserved; a successful export writes the current ledger back to the file (via
-// a download the user commits) and clears the "unsaved" state.
-//
-// The file lives at pi-fetcher/lineage.json so BOTH the app (static import here)
-// and the Pi fetcher (readFileSync) read the same bytes. Shape:
-//   { events: RebalanceMap, exportedAt: string | null }
-import lineageFile from '../../pi-fetcher/lineage.json'
+// ── SOURCE OF TRUTH: ledger.json (committed to the repo), NOT localStorage ──
+// ledger.json is the combined book of record { lineage, claims, exportedAt }.
+// localStorage is only a liveness/offline cache holding edits made SINCE the last
+// export (commit). On load we take the committed file as the base, overlay the
+// cache so un-exported edits survive; a successful export writes BOTH sections
+// back to the file (a download the user commits) and clears the "unsaved" state.
+// The shared ledgerFile helper reads ledger.json (falling back to the legacy
+// lineage.json while migrating), so this store and claimsStore share one base.
+import { fileLineage, fileExportedAt } from '../services/ledgerFile'
 
 interface LineageMeta { exportedAt: string | null; lastMutatedAt: string | null }
 
 function fileEvents(): RebalanceMap {
-    const f = lineageFile as { events?: RebalanceMap }
-    return f && f.events && typeof f.events === 'object' ? f.events : {}
-}
-function fileExportedAt(): string | null {
-    const f = lineageFile as { exportedAt?: string | null }
-    return f?.exportedAt ?? null
+    return fileLineage() as RebalanceMap
 }
 
 function cacheEvents(): RebalanceMap {
@@ -342,21 +335,17 @@ export const useRebalanceStore = defineStore('rebalance', {
         },
 
         /**
-         * Export the ledger as the lineage.json the user commits to the repo. Returns
-         * the pretty-printed JSON string (the caller triggers the download) and stamps
-         * exportedAt = now, so the UI shows the ledger has been captured. After this,
-         * hasUnexportedChanges is false until the next mutation.
+         * Mark this store's lineage section exported at `stamp` (the combined ledger
+         * export, orchestrated by the panel, stamps both stores with one timestamp).
+         * Clears hasUnexportedChanges until the next mutation.
          */
-        exportLineage(): string {
-            const now = new Date().toISOString()
-            this.exportedAt = now
-            const payload = { events: this.events, exportedAt: now }
+        markExported(stamp: string) {
+            this.exportedAt = stamp
             try {
                 localStorage.setItem(META_KEY, JSON.stringify({
-                    exportedAt: now, lastMutatedAt: this.lastMutatedAt,
+                    exportedAt: stamp, lastMutatedAt: this.lastMutatedAt,
                 }))
             } catch { /* ignore */ }
-            return JSON.stringify(payload, null, 2)
         },
     },
 })

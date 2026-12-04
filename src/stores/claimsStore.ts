@@ -21,10 +21,19 @@ export interface ClaimLedger {
 }
 
 const STORAGE_KEY = 'lp:claims:v2' // v2: centralized blob (v1 was per-card keys)
+const META_KEY = 'lp:claims:meta:v1' // exportedAt / lastMutatedAt cache
 
 type ClaimsMap = Record<string, ClaimLedger> // key = `${chain}:${tokenId}`
 
-function loadAll(): ClaimsMap {
+// ── SOURCE OF TRUTH: ledger.json claims section (committed), NOT localStorage ──
+// Same model as rebalanceStore's lineage: the committed file is the base, the
+// localStorage blob is a liveness/offline cache of edits since the last export.
+// The shared ledgerFile helper reads ledger.json's claims section.
+import { fileClaims, fileExportedAt } from '../services/ledgerFile'
+
+interface ClaimsMeta { exportedAt: string | null; lastMutatedAt: string | null }
+
+function cacheClaims(): ClaimsMap {
     try {
         const raw = localStorage.getItem(STORAGE_KEY)
         return raw ? (JSON.parse(raw) as ClaimsMap) : {}
@@ -32,11 +41,27 @@ function loadAll(): ClaimsMap {
         return {}
     }
 }
+function loadMeta(): ClaimsMeta {
+    try {
+        const raw = localStorage.getItem(META_KEY)
+        if (raw) return JSON.parse(raw) as ClaimsMeta
+    } catch { /* ignore */ }
+    return { exportedAt: fileExportedAt(), lastMutatedAt: null }
+}
+// committed file (base) overlaid with the cache (un-exported edits win per key).
+function loadAll(): ClaimsMap {
+    return { ...(fileClaims() as ClaimsMap), ...cacheClaims() }
+}
 
 export const useClaimsStore = defineStore('claims', {
-    state: () => ({
-        claims: loadAll() as ClaimsMap,
-    }),
+    state: () => {
+        const meta = loadMeta()
+        return {
+            claims: loadAll() as ClaimsMap,
+            exportedAt: meta.exportedAt as string | null,
+            lastMutatedAt: meta.lastMutatedAt as string | null,
+        }
+    },
     getters: {
         /** All entries for a position. */
         entriesFor: (s) => (chain: ChainKey, tokenId: string): ClaimEntry[] =>
@@ -50,6 +75,13 @@ export const useClaimsStore = defineStore('claims', {
                 (sum, ledger) => sum + ledger.entries.reduce((a, e) => a + e.usd, 0),
                 0,
             ),
+
+        /** True when claims have edits newer than the last export (needs committing). */
+        hasUnexportedChanges: (s): boolean => {
+            if (!s.lastMutatedAt) return false
+            if (!s.exportedAt) return Object.keys(s.claims).length > 0
+            return new Date(s.lastMutatedAt).getTime() > new Date(s.exportedAt).getTime()
+        },
         /**
  * Orphaned ledgers: claim entries whose chain:tokenId no longer matches any
  * live position. Pass the current positions' keys to compare against.
@@ -86,11 +118,25 @@ export const useClaimsStore = defineStore('claims', {
             this.persist()
         },
         persist() {
+            this.lastMutatedAt = new Date().toISOString()
             try {
                 localStorage.setItem(STORAGE_KEY, JSON.stringify(this.claims))
+                localStorage.setItem(META_KEY, JSON.stringify({
+                    exportedAt: this.exportedAt, lastMutatedAt: this.lastMutatedAt,
+                }))
             } catch {
                 /* storage unavailable — in-memory only this session */
             }
+        },
+
+        /** Mark claims exported at `stamp` (combined ledger export stamps both stores). */
+        markExported(stamp: string) {
+            this.exportedAt = stamp
+            try {
+                localStorage.setItem(META_KEY, JSON.stringify({
+                    exportedAt: stamp, lastMutatedAt: this.lastMutatedAt,
+                }))
+            } catch { /* ignore */ }
         },
     },
 })
