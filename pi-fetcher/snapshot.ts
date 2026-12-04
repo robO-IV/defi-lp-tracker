@@ -281,8 +281,7 @@ function toObserveItem(p: LPPosition): ObserveItem {
 
 // Read the committed ledger (pi-fetcher/ledger.json): the user-authored book of
 // record for BOTH lineage and claims, not fetchable on-chain. The Pi gets it via
-// git pull. Falls back to the legacy standalone lineage.json while migrating.
-// Returns safe empty blocks if nothing is readable.
+// git pull. Returns safe empty blocks if the file is missing or unreadable.
 interface LedgerFile {
   lineage: Record<string, unknown>
   claims: Record<string, unknown>
@@ -291,36 +290,20 @@ interface LedgerFile {
 function readLedger(): LedgerFile {
   const here = dirname(fileURLToPath(import.meta.url))
   const asMap = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
-
-  // prefer ledger.json
   const ledgerPath = resolve(here, 'ledger.json')
   try {
     if (existsSync(ledgerPath)) {
       const p = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-      const lineage = asMap(p?.lineage)
-      const claims = asMap(p?.claims)
-      const exportedAt = typeof p?.exportedAt === 'string' ? p.exportedAt : null
-      // if ledger's lineage is empty, fall back to legacy lineage.json for lineage
-      if (Object.keys(lineage).length === 0) {
-        return { lineage: readLegacyLineage(here), claims, exportedAt }
+      return {
+        lineage: asMap(p?.lineage),
+        claims: asMap(p?.claims),
+        exportedAt: typeof p?.exportedAt === 'string' ? p.exportedAt : null,
       }
-      return { lineage, claims, exportedAt }
     }
   } catch (e) {
-    console.warn(`[snapshot] ledger.json unreadable — trying legacy lineage.json: ${(e as Error).message}`)
+    console.warn(`[snapshot] ledger.json unreadable — omitting ledger: ${(e as Error).message}`)
   }
-  // no ledger.json → legacy lineage only, no claims
-  return { lineage: readLegacyLineage(here), claims: {}, exportedAt: null }
-}
-function readLegacyLineage(here: string): Record<string, unknown> {
-  const path = resolve(here, 'lineage.json')
-  try {
-    if (!existsSync(path)) return {}
-    const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    return parsed && typeof parsed.events === 'object' && parsed.events ? parsed.events : {}
-  } catch {
-    return {}
-  }
+  return { lineage: {}, claims: {}, exportedAt: null }
 }
 
 async function run() {
