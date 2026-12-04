@@ -25,7 +25,32 @@
       "deployedUsd": 1260,
       "carriedReturnUsd": -609.9124994375667,
       "note": "p33/usdc --> phar/wavax"
+    },
+    "rb_1796391578764_vq2wcl": {
+      "id": "rb_1796391578764_vq2wcl",
+      "ts": 1796391578764,
+      "toKey": "avalanche:693402",
+      "toLabel": "p33/USDC #693402",
+      "toChain": "avalanche",
+      "toPoolLabel": "p33/USDC 1%",
+      "sources": [
+        {
+          "key": "avalanche:676903",
+          "label": "p33/USDC #676903",
+          "exitUsd": 1007.1526719835356,
+          "basisUsd": 1184.4395217087242,
+          "principalPnlUsd": -177.28684972518863,
+          "incomeEarnedUsd": 79.91103390524374,
+          "partial": false,
+          "realizedReturnUsd": -97.37581581994489
+        }
+      ],
+      "exitTotalUsd": 1007.1526719835356,
+      "rolledOverUsd": 1007.1526719835355,
+      "newCapitalUsd": 724.3269240000001,
+      "deployedUsd": 1731.4795959835355,
+      "carriedReturnUsd": -97.37581581994489
     }
   },
-  "exportedAt": "2026-12-03T17:22:35.471Z"
+  "exportedAt": "2026-12-04T14:26:59.103Z"
 }
