@@ -19,7 +19,7 @@ interface PosView {
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
     sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
-    recovery: { recoveredLabel: string; targetLabel: string } | null
+    recovery: { recoveredLabel: string; targetLabel: string; remainingLabel: string; pct: number } | null
     recovered: boolean
 }
 defineProps<{ p: PosView; compact?: boolean }>()
@@ -71,9 +71,16 @@ defineProps<{ p: PosView; compact?: boolean }>()
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
         </div>
 
-        <!-- lineage (in-app restore only; absent on the Pi page) -->
-        <div v-if="p.recovery" class="hlv-recovery subtle">
-            recovering {{ p.recovery.recoveredLabel }} of {{ p.recovery.targetLabel }} carried loss
+        <!-- lineage recovery — a tight loading range of carried-loss claw-back,
+         mirroring the live card (recovered / target · remaining to break even) -->
+        <div v-if="p.recovery" class="hlv-rec">
+            <div class="hlv-rec-head subtle num">
+                <span>recovery {{ p.recovery.recoveredLabel }} / {{ p.recovery.targetLabel }}</span>
+                <span class="hlv-rec-rem">· {{ p.recovery.remainingLabel }} to break even</span>
+            </div>
+            <div class="hlv-rec-bar">
+                <div class="hlv-rec-fill" :style="{ width: p.recovery.pct + '%' }"></div>
+            </div>
         </div>
         <div v-else-if="p.recovered" class="hlv-recovery done">✓ lineage recovered</div>
     </div>
@@ -237,5 +244,36 @@ defineProps<{ p: PosView; compact?: boolean }>()
 
 .hlv-recovery.done {
     color: var(--green);
+}
+
+/* tight recovery loading range (mirrors the live card's rec-bar) */
+.hlv-rec {
+    margin-top: 7px;
+}
+
+.hlv-rec-head {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    margin-bottom: 4px;
+}
+
+.hlv-rec-rem {
+    opacity: 0.85;
+}
+
+.hlv-rec-bar {
+    height: 5px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--muted) 20%, transparent);
+    overflow: hidden;
+}
+
+.hlv-rec-fill {
+    height: 100%;
+    background: var(--amber, var(--gold));
+    border-radius: 3px;
+    transition: width 0.3s ease;
 }
 </style>

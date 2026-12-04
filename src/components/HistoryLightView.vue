@@ -236,7 +236,13 @@ const positions = computed(() => {
             daysCovered: rows.length,
             // recovery hint (optional, in-app only)
             recovery: rec && !rec.recovered
-                ? { recoveredLabel: fmtUsd(rec.recoveredUsd), targetLabel: fmtUsd(rec.targetUsd) }
+                ? {
+                    recoveredLabel: fmtUsd(rec.recoveredUsd),
+                    targetLabel: fmtUsd(rec.targetUsd),
+                    remainingLabel: fmtUsd(rec.remainingUsd),
+                    // tight loading-range fill %, same math as the live LPPositionCard
+                    pct: rec.targetUsd > 0 ? Math.min(100, (rec.recoveredUsd / rec.targetUsd) * 100) : 0,
+                }
                 : null,
             recovered: rec ? rec.recovered : false,
             // raw numbers for pair-group aggregation (not displayed directly)
