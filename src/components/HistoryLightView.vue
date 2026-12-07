@@ -129,6 +129,24 @@ function seriesFor(chain: string, id: string): Dmy[] {
     return out
 }
 
+// Portfolio value series: one point per UTC day = sum of every CL position's value
+// that day + every DLMM position's value that day. Drives the portfolio sparkline
+// and the portfolio-level deltas. Days are already ascending in `days`.
+const portfolioSeries = computed<{ ts: number; value: number }[]>(() => {
+    const dlmmDays = history.value?.dlmm ?? []
+    const out: { ts: number; value: number }[] = []
+    for (const d of days.value) {
+        const ts = Math.floor(new Date(`${d.day}T00:00:00Z`).getTime() / 1000)
+        let v = 0
+        for (const it of d.items) v += it.valueUsd
+        // add DLMM value for the same calendar day, if a dlmm day matches
+        const dd = dlmmDays.find((x) => x.day === d.day)
+        if (dd) for (const it of dd.items) v += it.valueUsd
+        out.push({ ts, value: v })
+    }
+    return out
+})
+
 // Total-yield APR from the snapshot series itself (NOT the localStorage store —
 // the Pi page has none). Sums POSITIVE day-over-day deltas of unclaimed
 // fees+emissions (a claim resets the counter, so negatives are skipped), divides
@@ -147,6 +165,50 @@ function totalYieldApr(rows: Dmy[], currentValue: number): number | null {
     if (spanSecs <= 0 || earned <= 0) return null
     const yearFrac = spanSecs / (365 * 86400)
     return (earned / currentValue) / yearFrac * 100 // percent
+}
+
+// ── VALUE DELTAS over fixed day windows (1/7/14/30d) ──────────────────────────
+// A window's change = current value vs the snapshot at-or-before (now − N days).
+// Day-granular (snapshots are one per UTC day). A window is NULL when no snapshot
+// is old enough to cover it (early history) — the UI hides it rather than show 0.
+export interface DeltaCell { label: string; up: boolean; down: boolean }
+export interface Deltas { d1: DeltaCell | null; d7: DeltaCell | null; d14: DeltaCell | null; d30: DeltaCell | null }
+const DAY = 86400
+
+// value as of the newest snapshot at or before `cutoffTs`, or null if the series
+// doesn't reach that far back.
+function valueAsOf(series: { ts: number; value: number }[], cutoffTs: number): number | null {
+    let v: number | null = null
+    for (const s of series) {
+        if (s.ts <= cutoffTs) v = s.value
+        else break
+    }
+    return v
+}
+
+// `win` is the window tag (1d/7d/…). Builds a finished label "7d ▲ +2.1%" so the
+// template interpolation stays a bare field (no inline string ternary → no
+// word-wrap-in-interpolation hazard).
+function deltaCell(win: string, current: number, past: number | null): DeltaCell | null {
+    if (past == null || past === 0) return null
+    const pct = ((current - past) / Math.abs(past)) * 100
+    const up = pct > 0.05, down = pct < -0.05
+    const arrow = up ? '▲' : down ? '▼' : '·'
+    const sign = pct >= 0 ? '+' : ''
+    return { label: `${win} ${arrow} ${sign}${pct.toFixed(1)}%`, up, down }
+}
+
+// deltas for a value series (ascending by ts). `current` is the latest value.
+function deltasFor(series: { ts: number; value: number }[], current: number): Deltas {
+    if (series.length < 2) return { d1: null, d7: null, d14: null, d30: null }
+    const now = series[series.length - 1].ts
+    // require a snapshot at least ~N days old (half-day tolerance) to show a window
+    const win = (n: number, tag: string) => {
+        const oldest = series[0].ts
+        if (now - oldest < (n - 0.5) * DAY) return null // history doesn't span the window
+        return deltaCell(tag, current, valueAsOf(series, now - n * DAY))
+    }
+    return { d1: win(1, '1d'), d7: win(7, '7d'), d14: win(14, '14d'), d30: win(30, '30d') }
 }
 
 // Estimated income-only days to break even: remaining carried loss ÷ daily income
@@ -203,6 +265,8 @@ const positions = computed(() => {
         const rows = seriesFor(it.chain, it.id)
         const sparkValues = rows.map((r) => r.value)
         const sparkInRange = rows.map((r) => r.inRange)
+        // value deltas over 1/7/14/30d (hidden windows where history is too short)
+        const deltas = deltasFor(rows, it.valueUsd)
 
         // composition split (per-token dollar value)
         const v0 = it.currentValue0Usd, v1 = it.currentValue1Usd
@@ -282,6 +346,7 @@ const positions = computed(() => {
             sparkInRange,
             hasSpark: sparkValues.length >= 2,
             daysCovered: rows.length,
+            deltas,
             // recovery hint (optional, in-app only)
             recovery: rec && !rec.recovered
                 ? {
@@ -323,19 +388,24 @@ function toggleGroup(key: string) {
     expanded.value = s
 }
 
-// sum member positions' daily value series into one pair series (aligned by day)
-function pairSeriesFor(members: { _chain: string; id: string }[]): { values: number[]; inRange: boolean[] } {
+// sum member positions' daily value series into one pair series (aligned by day).
+// Also returns a ts-tagged series so pair deltas can use the same window logic.
+function pairSeriesFor(members: { _chain: string; id: string }[]): { values: number[]; inRange: boolean[]; tsSeries: { ts: number; value: number }[] } {
     const values: number[] = []
     const inRange: boolean[] = []
+    const tsSeries: { ts: number; value: number }[] = []
     for (const d of days.value) {
         let sum = 0, any = false, anyIn = false
         for (const m of members) {
             const it = d.items.find((x) => x.chain === m._chain && x.id === m.id)
             if (it) { sum += it.valueUsd; any = true; if (it.inRange) anyIn = true }
         }
-        if (any) { values.push(sum); inRange.push(anyIn) }
+        if (any) {
+            values.push(sum); inRange.push(anyIn)
+            tsSeries.push({ ts: Math.floor(new Date(`${d.day}T00:00:00Z`).getTime() / 1000), value: sum })
+        }
     }
-    return { values, inRange }
+    return { values, inRange, tsSeries }
 }
 
 const pairView = computed(() => {
@@ -353,6 +423,7 @@ const pairView = computed(() => {
         valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
         uncollectedLabel: string; inRangeLabel: string; compLabel: string
         sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
+        deltas: Deltas
         members: typeof positions.value
     }> = []
     const singles: typeof positions.value = []
@@ -387,6 +458,7 @@ const pairView = computed(() => {
             sparkValues: series.values,
             sparkInRange: series.inRange,
             hasSpark: series.values.length >= 2,
+            deltas: deltasFor(series.tsSeries, value),
             members,
         })
     }
@@ -422,6 +494,7 @@ const totals = computed(() => {
     // principal", honest rather than diluted by DLMM value with no cost basis.
     const clValue = clItems.reduce((s, it) => s + it.valueUsd, 0)
     const clPnlPct = principal > 0 ? ((clValue - principal) / principal) * 100 : null
+    const ps = portfolioSeries.value
     return {
         valueLabel: fmtUsd(value),
         pnlLabel: clPnlPct != null ? fmtPct(clPnlPct) : '—',
@@ -430,6 +503,10 @@ const totals = computed(() => {
         uncollectedLabel: fmtUsd(uncollected),
         inRangeLabel: `${inRangeCount}/${posCount}`,
         count: posCount,
+        // portfolio value deltas + sparkline (from the summed daily series)
+        deltas: deltasFor(ps, value),
+        sparkValues: ps.map((p) => p.value),
+        hasSpark: ps.length >= 2,
     }
 })
 
@@ -483,6 +560,11 @@ const lending = computed(() => {
             ? `${fmtQty(it.borrowedUnderlying)} ${it.asset}` : ''
         // HF only when it genuinely exists
         const hasHf = it.healthFactor != null
+        // APR captured at snapshot (fractions → %). Supply shown when supplying,
+        // borrow shown when there's debt.
+        const aprPct = (f: number | null) => (f == null ? '' : (f * 100).toFixed(1) + '%')
+        const supplyApr = it.suppliedUsd > 0.01 ? aprPct(it.aprSupply) : ''
+        const borrowApr = it.borrowedUsd > 0.01 ? aprPct(it.aprBorrow) : ''
         return {
             key: `${it.chain}:${it.protocol}:${it.asset}`,
             asset: it.asset,
@@ -491,6 +573,8 @@ const lending = computed(() => {
             borrowedLabel: it.borrowedUsd > 0.01 ? fmtUsd(it.borrowedUsd) : '—',
             suppliedQty,
             borrowedQty,
+            supplyApr,
+            borrowApr,
             hasHf,
             hfLabel: hasHf ? it.healthFactor!.toFixed(2) : '',
             hfWarn: hasHf && it.healthFactor! < 1.5,
@@ -557,6 +641,27 @@ const syncedLabel = computed(() => {
                     <span class="hlv-cap">In range</span>
                     <strong class="num">{{ totals.inRangeLabel }}</strong>
                 </div>
+                <div v-if="totals.hasSpark" class="hlv-t hlv-t-spark">
+                    <span class="hlv-cap">Value trail</span>
+                    <Sparkline :values="totals.sparkValues" :width="160" :height="30" />
+                </div>
+            </div>
+            <!-- portfolio value deltas (1/7/14/30d) -->
+            <div v-if="totals && (totals.deltas.d1 || totals.deltas.d7 || totals.deltas.d14 || totals.deltas.d30)"
+                class="hlv-portfolio-deltas num">
+                <span class="hlv-cap">Change</span>
+                <span v-if="totals.deltas.d1" class="hlv-dlt"
+                    :class="{ up: totals.deltas.d1.up, down: totals.deltas.d1.down }">{{ totals.deltas.d1.label
+                    }}</span>
+                <span v-if="totals.deltas.d7" class="hlv-dlt"
+                    :class="{ up: totals.deltas.d7.up, down: totals.deltas.d7.down }">{{ totals.deltas.d7.label
+                    }}</span>
+                <span v-if="totals.deltas.d14" class="hlv-dlt"
+                    :class="{ up: totals.deltas.d14.up, down: totals.deltas.d14.down }">{{ totals.deltas.d14.label
+                    }}</span>
+                <span v-if="totals.deltas.d30" class="hlv-dlt"
+                    :class="{ up: totals.deltas.d30.up, down: totals.deltas.d30.down }">{{ totals.deltas.d30.label
+                    }}</span>
             </div>
 
             <!-- LP positions — pairs with ≥2 positions collapse into a summary group
@@ -587,6 +692,21 @@ const syncedLabel = computed(() => {
                         <div v-if="!expanded.has(g.key)" class="hlv-group-meta subtle num">
                             uncollected {{ g.uncollectedLabel }}<template v-if="g.compLabel"> · comp {{ g.compLabel
                                 }}</template>
+                        </div>
+                        <div v-if="!expanded.has(g.key) && (g.deltas.d1 || g.deltas.d7 || g.deltas.d14 || g.deltas.d30)"
+                            class="hlv-group-deltas num">
+                            <span v-if="g.deltas.d1" class="hlv-dlt"
+                                :class="{ up: g.deltas.d1.up, down: g.deltas.d1.down }">{{
+                                g.deltas.d1.label }}</span>
+                            <span v-if="g.deltas.d7" class="hlv-dlt"
+                                :class="{ up: g.deltas.d7.up, down: g.deltas.d7.down }">{{
+                                g.deltas.d7.label }}</span>
+                            <span v-if="g.deltas.d14" class="hlv-dlt"
+                                :class="{ up: g.deltas.d14.up, down: g.deltas.d14.down }">{{
+                                g.deltas.d14.label }}</span>
+                            <span v-if="g.deltas.d30" class="hlv-dlt"
+                                :class="{ up: g.deltas.d30.up, down: g.deltas.d30.down }">{{
+                                g.deltas.d30.label }}</span>
                         </div>
                         <div v-if="expanded.has(g.key)" class="hlv-group-members">
                             <HistoryPositionCard v-for="m in g.members" :key="m.key" :p="m" compact />
@@ -642,11 +762,11 @@ const syncedLabel = computed(() => {
                                 }}</span></span>
                         <span class="subtle">
                             supplied {{ r.suppliedLabel }}<template v-if="r.suppliedQty"> · {{ r.suppliedQty
-                                }}</template>
+                                }}</template><template v-if="r.supplyApr"> · {{ r.supplyApr }} APR</template>
                         </span>
                         <span class="subtle">
                             borrowed {{ r.borrowedLabel }}<template v-if="r.borrowedQty"> · {{ r.borrowedQty
-                                }}</template>
+                                }}</template><template v-if="r.borrowApr"> · {{ r.borrowApr }} APR</template>
                         </span>
                         <span v-if="r.hasHf" :class="{ 'hf-warn': r.hfWarn }">HF {{ r.hfLabel }}</span>
                     </li>
@@ -878,6 +998,44 @@ const syncedLabel = computed(() => {
 .hlv-group-meta {
     padding: 0 12px 10px 34px;
     font-size: 11px;
+}
+
+/* value-delta rows (portfolio + pair group) */
+.hlv-portfolio-deltas {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    margin: -4px 0 14px;
+    color: var(--muted);
+}
+
+.hlv-group-deltas {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    padding: 0 12px 10px 34px;
+    color: var(--muted);
+}
+
+.hlv-dlt {
+    color: var(--muted);
+}
+
+.hlv-dlt.up {
+    color: var(--green);
+}
+
+.hlv-dlt.down {
+    color: var(--red);
+}
+
+.hlv-t-spark {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
 }
 
 .hlv-group-members {

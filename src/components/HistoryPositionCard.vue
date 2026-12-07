@@ -19,6 +19,12 @@ interface PosView {
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
     sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
+    deltas: {
+        d1: { label: string; up: boolean; down: boolean } | null
+        d7: { label: string; up: boolean; down: boolean } | null
+        d14: { label: string; up: boolean; down: boolean } | null
+        d30: { label: string; up: boolean; down: boolean } | null
+    }
     recovery: { recoveredLabel: string; targetLabel: string; remainingLabel: string; pct: number; etaLabel: string } | null
     recovered: boolean
 }
@@ -70,6 +76,19 @@ defineProps<{ p: PosView; compact?: boolean }>()
             <span v-if="p.emisLabel !== '—'">rewards {{ p.emisLabel }}</span>
             <span v-if="p.hasClaimed">claimed {{ p.claimedLabel }}</span>
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
+        </div>
+
+        <!-- value deltas over 1/7/14/30d — up green / down red, windows hidden until
+         enough history exists -->
+        <div class="hlv-deltas num" v-if="p.deltas.d1 || p.deltas.d7 || p.deltas.d14 || p.deltas.d30">
+            <span v-if="p.deltas.d1" class="hlv-dlt" :class="{ up: p.deltas.d1.up, down: p.deltas.d1.down }">{{
+                p.deltas.d1.label }}</span>
+            <span v-if="p.deltas.d7" class="hlv-dlt" :class="{ up: p.deltas.d7.up, down: p.deltas.d7.down }">{{
+                p.deltas.d7.label }}</span>
+            <span v-if="p.deltas.d14" class="hlv-dlt" :class="{ up: p.deltas.d14.up, down: p.deltas.d14.down }">{{
+                p.deltas.d14.label }}</span>
+            <span v-if="p.deltas.d30" class="hlv-dlt" :class="{ up: p.deltas.d30.up, down: p.deltas.d30.down }">{{
+                p.deltas.d30.label }}</span>
         </div>
 
         <!-- lineage recovery — a tight loading range of carried-loss claw-back,
@@ -237,6 +256,28 @@ defineProps<{ p: PosView; compact?: boolean }>()
     flex-wrap: wrap;
     font-size: 11px;
     margin-top: 8px;
+}
+
+/* value deltas (1/7/14/30d) */
+.hlv-deltas {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    margin-top: 7px;
+    color: var(--muted);
+}
+
+.hlv-dlt {
+    color: var(--muted);
+}
+
+.hlv-dlt.up {
+    color: var(--green);
+}
+
+.hlv-dlt.down {
+    color: var(--red);
 }
 
 .hlv-recovery {
