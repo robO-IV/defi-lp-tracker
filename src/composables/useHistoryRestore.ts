@@ -95,14 +95,12 @@ export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
                 return false
             }
 
-            // feed every retained day through observeBatch at its real timestamp, so the
-            // in-card charts have history. observeBatch stamps rows by the item's own
-            // createdAtTs/day bucketing — Pi items carry source:'pi'.
-            for (const day of data.days) {
-                if (Array.isArray(day.items) && day.items.length) {
-                    history.observeBatch(day.items)
-                }
-            }
+            // feed every retained day through ingestHistoricalDays, which places each
+            // day's items at that day's REAL 00:00-UTC timestamp — NOT now. (observeBatch
+            // stamps everything Date.now(), right for a live refresh but wrong for
+            // replaying dated history: it would collapse all days onto today, resetting
+            // the "since in range" clock + heat and plotting old in-range dots as recent.)
+            history.ingestHistoricalDays(data.days)
 
             // reconstruct the LATEST day as the current positions
             const latest = data.days[data.days.length - 1]

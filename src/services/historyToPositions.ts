@@ -82,10 +82,12 @@ export function observeItemToPosition(it: ObserveItem): LPPosition {
             feeGrowthGlobal0X128: 0n,
             feeGrowthGlobal1X128: 0n,
         },
-        // ticks aren't in the snapshot; 0/0 is a harmless placeholder (the card shows
-        // a range bar from currentTick vs lower/upper, which simply reads flat here).
-        tickLower: 0,
-        tickUpper: 0,
+        // range edges from the snapshot (added for the price bar). Real ticks are what
+        // let PairRangeBar position + make each per-NFT row clickable to expand its
+        // card — with 0/0 placeholders the restored pair wouldn't expand. Fall back to
+        // 0 only for pre-tick snapshots (older history), which read flat.
+        tickLower: it.tickLower ?? 0,
+        tickUpper: it.tickUpper ?? 0,
         liquidity: 0n,
         feeGrowthInside0LastX128: 0n,
         feeGrowthInside1LastX128: 0n,

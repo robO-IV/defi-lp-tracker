@@ -390,10 +390,22 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
         // days since last in-range sighting — NULL until the position has EVER been
         // observed in range (so the column stays blank rather than reporting
         // days-since-mint for a position never caught in range).
+        //
+        // DERIVED from the snapshot log (the newest in-range snapshot's real ts),
+        // NOT from the stored lastInRangeTs. The stored field can be corrupted by a
+        // past bug that stamped it Date.now() while replaying dated history (old
+        // restores), and Math.max() never heals a too-high value. The snapshots
+        // carry the true per-day in-range flags at real timestamps, so deriving
+        // here self-corrects: an 8-day-out position reads 8 days regardless of any
+        // stale lastInRangeTs. Falls back to the stored field only if there are no
+        // snapshots at all.
         daysSinceInRange: (s) => (chain: ChainKey | string, id: string): number | null => {
             const r = s.records[keyOf(chain, id)]
             if (!r || !r.everInRange) return null
-            return Math.max(0, (Date.now() / 1000 - r.lastInRangeTs) / 86400)
+            const snaps = r.snapshots ?? []
+            const inRangeTs = snaps.filter((sn) => sn.inRange).map((sn) => sn.ts)
+            const lastTs = inRangeTs.length ? Math.max(...inRangeTs) : r.lastInRangeTs
+            return Math.max(0, (Date.now() / 1000 - lastTs) / 86400)
         },
 
         /** Heat v2 liveness: { unlocked, alive }. */
@@ -604,8 +616,15 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
                     // pi reading (pi preferred). No row → add.
                     const existingIdx = (rec?.snapshots ?? []).findIndex((s) => dayKey(s.ts) === dk)
                     if (rec && existingIdx >= 0) {
-                        if (rec.snapshots[existingIdx].source === 'pi') continue // already authoritative
-                        rec.snapshots[existingIdx] = buildSnapshot(ts, piItem, it.inRange) // manual → pi
+                        const ex = rec.snapshots[existingIdx]
+                        // An existing 'pi' row is normally authoritative → skip. BUT if its
+                        // stored ts doesn't sit at this day's canonical 00:00-UTC mark, it
+                        // was written by the old buggy restore (observeBatch stamped it
+                        // Date.now() while keeping source:'pi') — a corrupt row. Replace it
+                        // with this correctly-dated fresh read so history self-heals.
+                        const corruptPiRow = ex.source === 'pi' && ex.ts !== ts
+                        if (ex.source === 'pi' && !corruptPiRow) continue // genuine, authoritative
+                        rec.snapshots[existingIdx] = buildSnapshot(ts, piItem, it.inRange) // manual/corrupt → fresh pi
                         if (it.inRange) { rec.everInRange = true; rec.lastInRangeTs = Math.max(rec.lastInRangeTs, ts) }
                         added++
                         continue

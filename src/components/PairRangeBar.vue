@@ -428,21 +428,18 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
                 </span>
             </span>
         </div>
+        <!-- heat scale — compact inline row (why a bar glows). Replaces the old tall
+             side panel, which left an L-shaped gap next to a short 2-row ladder. -->
+        <div v-if="anyHeat" class="rb-heatrow" aria-label="Heat scale">
+            <span class="rb-hr-title">Heat</span>
+            <span v-for="h in heatLegend" :key="h.label" class="rb-hr-item" :title="`${h.label} — ${h.detail}`">
+                <span class="rb-hr-swatch" :class="{ matte: h.matte }"
+                    :style="h.matte ? {} : { background: h.color }"></span>
+                <b>{{ h.label }}</b><i>{{ h.detail }}</i>
+            </span>
+            <span class="rb-hr-note">yield = fees + emissions, annualized ÷ age</span>
+        </div>
         <div class="rb-body">
-            <!-- vertical heat legend — why a row glows (or doesn't) -->
-            <aside v-if="anyHeat" class="rb-heat-legend" aria-label="Heat scale">
-                <span class="rb-hl-title">Heat</span>
-                <span v-for="h in heatLegend" :key="h.label" class="rb-hl-item">
-                    <span class="rb-hl-swatch" :class="{ matte: h.matte }"
-                        :style="h.matte ? {} : { background: h.color }"></span>
-                    <span class="rb-hl-text">
-                        <b>{{ h.label }}</b>
-                        <i>{{ h.detail }}</i>
-                    </span>
-                </span>
-                <span class="rb-hl-note">yield = fees + emissions, annualized ÷ age</span>
-            </aside>
-
             <svg :viewBox="`0 0 ${WIDTH} ${svgHeight}`" width="100%" :height="svgHeight" class="rb-svg">
                 <defs>
                     <!-- top gloss for the 3D bar feel -->
@@ -487,7 +484,7 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
                     <template v-if="!b.prospective">
                         <text :x="ID_X" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-caret">{{ b.open ?
                             '▾' : '▸'
-                            }}</text>
+                        }}</text>
                         <text :x="ID_X + 12" :y="b.y + ROW_H / 2" dominant-baseline="central" class="rb-id"
                             :class="{ open: b.open }">#{{ b.id }}</text>
                     </template>
@@ -518,7 +515,7 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
                     <!-- width · value · return -->
                     <text :x="WIDTH_X + WIDTH_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
                         class="rb-width">{{
-                        fmtWidth(b.width) }}</text>
+                            fmtWidth(b.width) }}</text>
                     <text :x="VAL_X + VAL_W" :y="b.y + ROW_H / 2" text-anchor="end" dominant-baseline="central"
                         class="rb-val">{{
                             b.prospective ? '—' : fmtUsd(b.value) }}</text>
@@ -532,7 +529,7 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
                     :class="priceCovered ? 'rb-now-in' : 'rb-now-out'" />
                 <!-- axis labels (edge labels suppressed when the current marker is near them) -->
                 <text v-if="showLoLabel" :x="TRACK_X" :y="svgHeight - 4" text-anchor="start" class="rb-axis">{{ axisLo
-                    }}</text>
+                }}</text>
                 <text :x="currentX" :y="svgHeight - 4" text-anchor="middle"
                     :class="priceCovered ? 'rb-axis-now-in' : 'rb-axis-now-out'">{{ axisNow }}</text>
                 <text v-if="showHiLabel" :x="TRACK_X + TRACK_W" :y="svgHeight - 4" text-anchor="end" class="rb-axis">{{
@@ -581,101 +578,79 @@ const anyHeat = computed(() => rows.value.some((b) => b.rowHeat !== 'transparent
     margin: 12px 0;
 }
 
-/* ladder + heat legend side by side; legend is slim and on the left */
+/* ladder is now full-width; the heat scale sits in a compact row above it */
 .rb-body {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
+    display: block;
 }
 
 .rb-body .rb-svg {
-    flex: 1;
+    width: 100%;
     min-width: 0;
 }
 
-.rb-heat-legend {
-    flex: 0 0 auto;
-    width: 108px;
-    padding: 8px 8px 6px;
+/* compact inline heat scale (replaces the old tall side panel) */
+.rb-heatrow {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin: 2px 0 8px;
+    padding: 5px 8px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background: color-mix(in srgb, var(--gold) 3%, transparent);
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    margin-top: 26px;
-    /* drop below the column headers so it aligns with rows */
 }
 
-.rb-hl-title {
+.rb-hr-title {
     font-size: 9.5px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--muted);
-    margin-bottom: 1px;
+    font-weight: 600;
 }
 
-.rb-hl-item {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+.rb-hr-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
 }
 
-.rb-hl-swatch {
+.rb-hr-swatch {
     flex: 0 0 auto;
-    width: 12px;
-    height: 12px;
+    width: 11px;
+    height: 11px;
     border-radius: 3px;
     border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+    align-self: center;
 }
 
-.rb-hl-swatch.matte {
+.rb-hr-swatch.matte {
     background: var(--panel);
     border-style: dashed;
 }
 
-.rb-hl-text {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.15;
-}
-
-.rb-hl-text b {
+.rb-hr-item b {
     font-size: 10.5px;
     font-weight: 600;
     color: var(--text);
 }
 
-.rb-hl-text i {
+.rb-hr-item i {
     font-style: normal;
     font-size: 9px;
     color: var(--muted);
 }
 
-.rb-hl-note {
+/* the note trails to the right, dropping to its own line when space is tight */
+.rb-hr-note {
     font-size: 8.5px;
     color: var(--muted);
-    line-height: 1.25;
-    margin-top: 3px;
-    padding-top: 4px;
-    border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+    margin-left: auto;
 }
 
-/* on narrow screens, stack the legend above the ladder */
 @media (max-width: 620px) {
-    .rb-body {
-        flex-direction: column;
-    }
-
-    .rb-heat-legend {
-        width: 100%;
-        flex-direction: row;
-        flex-wrap: wrap;
-        margin-top: 0;
-        gap: 8px 12px;
-    }
-
-    .rb-hl-note {
+    .rb-hr-note {
+        margin-left: 0;
         flex-basis: 100%;
     }
 }
