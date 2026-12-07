@@ -280,6 +280,25 @@ const positions = computed(() => {
         const a0 = it.currentAmount0, a1 = it.currentAmount1
         const hasQty = a0 != null && a1 != null
         const compQtyLabel = hasQty ? `${fmtQ(a0!)} ${cSym0} / ${fmtQ(a1!)} ${cSym1}` : ''
+        // current composition as % share (not just $) — more legible than a bare dollar
+        // split, and the basis for reading drift from entry.
+        const compPctLabel = hasComp ? `${compPct0}% ${cSym0} / ${100 - compPct0!}% ${cSym1}` : ''
+
+        // ENTRY composition — from deposited token amounts + entry USD values. Lets the
+        // card show DRIFT from entry (how the mix shifted as price moved). % share at
+        // entry + the deposited token quantities.
+        const ev0 = it.entryValue0Usd, ev1 = it.entryValue1Usd
+        const dep0 = it.depositedToken0, dep1 = it.depositedToken1
+        const hasEntry = ev0 != null && ev1 != null && (ev0 + ev1) > 0 && dep0 != null && dep1 != null
+        const entryPct0 = hasEntry ? Math.round((ev0! / (ev0! + ev1!)) * 100) : null
+        const entryCompLabel = hasEntry ? `${entryPct0}% ${cSym0} / ${100 - entryPct0!}% ${cSym1}` : ''
+        const entryQtyLabel = hasEntry ? `${fmtQ(dep0!)} ${cSym0} / ${fmtQ(dep1!)} ${cSym1}` : ''
+        // drift = current token0 share − entry token0 share (points). Signals how far
+        // the position has rotated toward one side since entry.
+        const driftPts = (hasComp && entryPct0 != null) ? compPct0! - entryPct0 : null
+        const driftLabel = driftPts != null
+            ? `${driftPts >= 0 ? '+' : ''}${driftPts}pt ${cSym0} vs entry`
+            : ''
 
         // fees vs rewards (separate)
         const feesUsd = it.unclaimedFeesUsd
@@ -331,12 +350,17 @@ const positions = computed(() => {
             // total-yield APR
             aprLabel: aprPct != null ? fmtPct(aprPct) : '—',
             hasApr: aprPct != null,
-            // composition
+            // composition — % share + token qty (dollar split dropped from the headline
+            // stat; % and qty are what's meaningful). Entry comp + drift for context.
             hasComp,
             compPct0,
-            compLabel: hasComp ? `${fmtUsd(v0)} / ${fmtUsd(v1)}` : '',
+            compLabel: compPctLabel,
             hasQty,
             compQtyLabel,
+            hasEntry,
+            entryCompLabel,
+            entryQtyLabel,
+            driftLabel,
             // P&L split: price P&L (value − principal) vs income earned (unclaimed + claimed)
             pnlSplitLabel: principal != null ? `price ${fmtUsd(pnlUsd)} · earned ${fmtUsd(feesUsd + emisUsd + claimedUsd)}` : '',
             // price bar
@@ -370,6 +394,8 @@ const positions = computed(() => {
             _feesUsd: feesUsd,
             _emisUsd: emisUsd,
             _v0: v0, _v1: v1,
+            _a0: a0 ?? null, _a1: a1 ?? null,
+            _sym0: cSym0, _sym1: cSym1,
             _inRange: it.inRange,
         }
     })
@@ -421,7 +447,8 @@ const pairView = computed(() => {
     const pairGroups: Array<{
         key: string; label: string; count: number
         valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
-        uncollectedLabel: string; inRangeLabel: string; compLabel: string
+        uncollectedLabel: string; inRangeLabel: string
+        compPctLabel: string; compQtyLabel: string
         sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
         deltas: Deltas
         members: typeof positions.value
@@ -433,6 +460,7 @@ const pairView = computed(() => {
         // aggregate
         let value = 0, principal = 0, uncollected = 0, inRangeCount = 0, cmpVal = 0, cmpPrin = 0
         let v0 = 0, v1 = 0, hasComp = true
+        let a0 = 0, a1 = 0, hasQty = true
         for (const m of members) {
             value += m._value
             principal += m._principal ?? 0
@@ -440,9 +468,16 @@ const pairView = computed(() => {
             if (m._inRange) inRangeCount++
             if (m._principal != null) { cmpVal += m._value; cmpPrin += m._principal }
             if (m._v0 != null && m._v1 != null) { v0 += m._v0; v1 += m._v1 } else hasComp = false
+            if (m._a0 != null && m._a1 != null) { a0 += m._a0; a1 += m._a1 } else hasQty = false
         }
         const pnlPct = cmpPrin > 0 ? ((cmpVal - cmpPrin) / cmpPrin) * 100 : null
         const pnlUsd = cmpVal - cmpPrin
+        // pair composition as % share + token qty (labeled), NOT a bare dollar split.
+        const pSym0 = members[0]._sym0, pSym1 = members[0]._sym1
+        const pFmtQ = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: n >= 100 ? 1 : 3 })
+        const pct0 = hasComp && (v0 + v1) > 0 ? Math.round((v0 / (v0 + v1)) * 100) : null
+        const compPctLabel = pct0 != null ? `${pct0}% ${pSym0} / ${100 - pct0}% ${pSym1}` : ''
+        const compQtyLabel = hasQty ? `${pFmtQ(a0)} ${pSym0} / ${pFmtQ(a1)} ${pSym1}` : ''
         const series = pairSeriesFor(members.map((m) => ({ _chain: m._chain, id: m.id })))
         pairGroups.push({
             key,
@@ -454,7 +489,8 @@ const pairView = computed(() => {
             pnlNeg: pnlUsd < 0,
             uncollectedLabel: fmtUsd(uncollected),
             inRangeLabel: `${inRangeCount}/${members.length}`,
-            compLabel: hasComp ? `${fmtUsd(v0)} / ${fmtUsd(v1)}` : '',
+            compPctLabel,
+            compQtyLabel,
             sparkValues: series.values,
             sparkInRange: series.inRange,
             hasSpark: series.values.length >= 2,
@@ -690,7 +726,8 @@ const syncedLabel = computed(() => {
                             </span>
                         </button>
                         <div v-if="!expanded.has(g.key)" class="hlv-group-meta subtle num">
-                            uncollected {{ g.uncollectedLabel }}<template v-if="g.compLabel"> · comp {{ g.compLabel
+                            uncollected {{ g.uncollectedLabel }}<template v-if="g.compPctLabel"> · comp {{
+                                g.compPctLabel }}</template><template v-if="g.compQtyLabel"> · {{ g.compQtyLabel
                                 }}</template>
                         </div>
                         <div v-if="!expanded.has(g.key) && (g.deltas.d1 || g.deltas.d7 || g.deltas.d14 || g.deltas.d30)"
@@ -762,11 +799,13 @@ const syncedLabel = computed(() => {
                                 }}</span></span>
                         <span class="subtle">
                             supplied {{ r.suppliedLabel }}<template v-if="r.suppliedQty"> · {{ r.suppliedQty
-                                }}</template><template v-if="r.supplyApr"> · {{ r.supplyApr }} APR</template>
+                                }}</template><template v-if="r.supplyApr"> · <span class="hlv-apr-green">{{ r.supplyApr
+                                    }} APR</span></template>
                         </span>
                         <span class="subtle">
                             borrowed {{ r.borrowedLabel }}<template v-if="r.borrowedQty"> · {{ r.borrowedQty
-                                }}</template><template v-if="r.borrowApr"> · {{ r.borrowApr }} APR</template>
+                                }}</template><template v-if="r.borrowApr"> · <span class="hlv-apr-green">{{ r.borrowApr
+                                    }} APR</span></template>
                         </span>
                         <span v-if="r.hasHf" :class="{ 'hf-warn': r.hfWarn }">HF {{ r.hfLabel }}</span>
                     </li>
@@ -1032,10 +1071,25 @@ const syncedLabel = computed(() => {
     color: var(--red);
 }
 
+/* the value-trail cell spans the full row and its SVG scales to fit — a fixed-
+   width sparkline in a 1fr grid cell spills past the card on wide screens. */
 .hlv-t-spark {
     display: flex;
     flex-direction: column;
     gap: 3px;
+    grid-column: 1 / -1;
+    min-width: 0;
+}
+
+.hlv-t-spark :deep(svg) {
+    width: 100%;
+    max-width: 320px;
+    height: auto;
+}
+
+/* lending APR in green (mirrors the LTV benchmark color for readability) */
+.hlv-apr-green {
+    color: var(--green);
 }
 
 .hlv-group-members {

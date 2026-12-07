@@ -16,6 +16,7 @@ interface PosView {
     aprLabel: string; hasApr: boolean; inRange: boolean; rangeLabel: string
     feesLabel: string; emisLabel: string; claimedLabel: string; hasClaimed: boolean
     hasComp: boolean; compLabel: string; hasQty: boolean; compQtyLabel: string
+    hasEntry: boolean; entryCompLabel: string; entryQtyLabel: string; driftLabel: string
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
     sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
@@ -78,6 +79,13 @@ defineProps<{ p: PosView; compact?: boolean }>()
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
         </div>
 
+        <!-- entry composition + drift — how the mix has rotated since entry -->
+        <div v-if="p.hasEntry" class="hlv-pos-entry subtle num">
+            <span>entry {{ p.entryCompLabel }}</span>
+            <span>{{ p.entryQtyLabel }}</span>
+            <span v-if="p.driftLabel" class="hlv-drift">{{ p.driftLabel }}</span>
+        </div>
+
         <!-- value deltas over 1/7/14/30d — up green / down red, windows hidden until
          enough history exists -->
         <div class="hlv-deltas num" v-if="p.deltas.d1 || p.deltas.d7 || p.deltas.d14 || p.deltas.d30">
@@ -94,7 +102,7 @@ defineProps<{ p: PosView; compact?: boolean }>()
         <!-- lineage recovery — a tight loading range of carried-loss claw-back,
          mirroring the live card (recovered / target · remaining to break even) -->
         <div v-if="p.recovery" class="hlv-rec">
-            <div class="hlv-rec-head subtle num">
+            <div class="hlv-rec-head num">
                 <span>recovery {{ p.recovery.recoveredLabel }} / {{ p.recovery.targetLabel }}</span>
                 <span class="hlv-rec-rem">· {{ p.recovery.remainingLabel }} to break even</span>
                 <span v-if="p.recovery.etaLabel" class="hlv-rec-eta">· {{ p.recovery.etaLabel }}</span>
@@ -258,6 +266,19 @@ defineProps<{ p: PosView; compact?: boolean }>()
     margin-top: 8px;
 }
 
+.hlv-pos-entry {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 10.5px;
+    margin-top: 5px;
+    opacity: 0.85;
+}
+
+.hlv-drift {
+    color: var(--gold);
+}
+
 /* value deltas (1/7/14/30d) */
 .hlv-deltas {
     display: flex;
@@ -290,6 +311,8 @@ defineProps<{ p: PosView; compact?: boolean }>()
 }
 
 /* tight recovery loading range (mirrors the live card's rec-bar) */
+/* gold recovery accents — mirrors the position-APR gold so the lineage claw-back
+   reads as the "earning back" signal rather than a muted warning */
 .hlv-rec {
     margin-top: 7px;
 }
@@ -300,27 +323,28 @@ defineProps<{ p: PosView; compact?: boolean }>()
     flex-wrap: wrap;
     font-size: 11px;
     margin-bottom: 4px;
+    color: var(--gold);
 }
 
 .hlv-rec-rem {
-    opacity: 0.85;
+    opacity: 0.9;
 }
 
 .hlv-rec-eta {
-    opacity: 0.7;
+    opacity: 0.75;
     font-style: italic;
 }
 
 .hlv-rec-bar {
     height: 5px;
     border-radius: 3px;
-    background: color-mix(in srgb, var(--muted) 20%, transparent);
+    background: color-mix(in srgb, var(--gold) 14%, transparent);
     overflow: hidden;
 }
 
 .hlv-rec-fill {
     height: 100%;
-    background: var(--amber, var(--gold));
+    background: var(--gold);
     border-radius: 3px;
     transition: width 0.3s ease;
 }
