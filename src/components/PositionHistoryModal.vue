@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { LPPosition } from '../types/positions'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
+import { useRebalanceStore } from '../stores/rebalanceStore'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
 
 /**
@@ -21,6 +22,7 @@ const emit = defineEmits<{ (e: 'close'): void }>()
 
 const history = usePositionHistoryStore()
 const claims = useClaimsStore()
+const rebalance = useRebalanceStore()
 const p = computed(() => props.position)
 
 const series = computed(() => history.chartSeriesFor(p.value.chain, p.value.id))
@@ -195,9 +197,59 @@ function buildReturn(
             pi: x.source === 'pi',
             label: `${fmtDay(x.ts)}: ${fmtUsd(x.valueUsd)}${x.inRange ? ' · in range' : ' · out'}${x.source === 'pi' ? '' : ' · manual'}`,
         })),
+        // HOVER points — one per real history day (projection days excluded). Each
+        // carries the x and the y of all three lines in their own panels, plus
+        // pre-formatted labels so the crosshair tooltip does no arithmetic.
+        hoverPts: s.map((x, i) => ({
+            x: xAt(i, n, projDays),
+            dateLabel: fmtDay(x.ts),
+            srcLabel: x.source === 'pi' ? 'daily' : 'manual',
+            inRange: x.inRange,
+            valueY: yInPanel(values[i], topR, TOP_T, TOP_H),
+            returnY: yInPanel(totalRet[i], topR, TOP_T, TOP_H),
+            incomeY: yInPanel(income[i], incR, BOT_T, BOT_H),
+            valueLabel: fmtUsd(values[i]),
+            returnLabel: fmtUsd(totalRet[i]),
+            incomeLabel: fmtUsd(income[i]),
+        })),
         first: s[0], last: s[s.length - 1],
     }
 }
+
+// ── crosshair hover ── a styled guide + per-line dots + a themed tooltip (NOT a
+// native SVG <title>). On pointer move we map the mouse x (in viewBox units) to
+// the nearest REAL history day, then read that day's pre-computed hoverPt. The
+// guide spans both panels so one hover reports value, return AND income at once.
+const hoverIdx = ref<number | null>(null)
+const hovered = computed(() => {
+    const c = chart.value
+    if (!c || hoverIdx.value == null) return null
+    return c.hoverPts[hoverIdx.value] ?? null
+})
+// tooltip x sits beside the guide but flips to the left near the right edge so it
+// never spills past the plot. Width is a fixed estimate (the box is min-width-ish).
+const TIP_W = 132
+const tipX = computed(() => {
+    const h = hovered.value
+    if (!h) return 0
+    return h.x + 10 + TIP_W > W - PAD_R ? h.x - 10 - TIP_W : h.x + 10
+})
+function onChartMove(e: MouseEvent) {
+    const c = chart.value
+    if (!c) return
+    const svg = e.currentTarget as SVGSVGElement
+    const rect = svg.getBoundingClientRect()
+    if (rect.width === 0) return
+    const mx = ((e.clientX - rect.left) / rect.width) * W // client px → viewBox units
+    // nearest real-history day by x (ignore projected tail)
+    let best = 0, bestD = Infinity
+    for (let i = 0; i < c.hoverPts.length; i++) {
+        const d = Math.abs(c.hoverPts[i].x - mx)
+        if (d < bestD) { bestD = d; best = i }
+    }
+    hoverIdx.value = best
+}
+function onChartLeave() { hoverIdx.value = null }
 
 // ── reported facts (from the latest charted point) ──
 const facts = computed(() => {
@@ -250,6 +302,56 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
     if (emisUsd > 0.005) parts.push(`emissions ${fmtUsd(emisUsd)}`)
     return parts.length ? parts.join(' · ') : 'none'
 }
+
+// ── LINEAGE ── the holistic breakeven across this position's funding rebalances.
+// This position's OWN total return = unclaimed fees + rewards + logged claims +
+// capital P&L (same formula as the card). The lineage's holistic debt is the sum
+// of carried returns into this position (one hop back — each source's exit total
+// return already absorbs its own ancestry). Holistic recovery = this total return
+// vs that debt. Distinct from the position's own breakeven: this asks whether the
+// whole rebalance journey has returned to even.
+const ownTotalReturnUsd = computed(() => {
+    const unclaimedFees = p.value.fees?.totalUsd ?? 0
+    const rewards = (p.value.rewards ?? []).reduce((sum, r) => sum + (r.usd ?? 0), 0)
+    const claimed = claims.totalFor(p.value.chain, p.value.id)
+    const pnl = (p.value.currentValueUsd != null && p.value.principalUsd != null)
+        ? p.value.currentValueUsd - p.value.principalUsd : 0
+    return unclaimedFees + rewards + claimed + pnl
+})
+const lineageEvents = computed(() => rebalance.lineageInto(p.value.chain, p.value.id))
+const lineage = computed(() => {
+    const evs = lineageEvents.value
+    if (evs.length === 0) return null
+    const rec = rebalance.recoveryFor(p.value.chain, p.value.id, ownTotalReturnUsd.value)
+    // the bricks: every exited source across the funding rebalances, with its figures
+    const bricks = evs.flatMap((e) =>
+        e.sources.map((src) => ({
+            label: src.label,
+            exitUsd: src.exitUsd,
+            realizedReturnUsd: src.realizedReturnUsd,
+            date: fmtDay(e.ts / 1000),
+            retLabel: `${src.realizedReturnUsd >= 0 ? '+' : '−'}${fmtUsd(Math.abs(src.realizedReturnUsd))}`,
+            retNeg: src.realizedReturnUsd < 0,
+        })),
+    )
+    const carried = evs.reduce((sum, e) => sum + e.carriedReturnUsd, 0)
+    const pct = rec && rec.targetUsd > 0 ? Math.min(100, (rec.recoveredUsd / rec.targetUsd) * 100) : 100
+    return {
+        bricks,
+        deployedUsd: evs.reduce((sum, e) => sum + e.deployedUsd, 0),
+        carriedLabel: `${carried >= 0 ? '+' : '−'}${fmtUsd(Math.abs(carried))}`,
+        carriedNeg: carried < 0,
+        ownReturnLabel: `${ownTotalReturnUsd.value >= 0 ? '+' : '−'}${fmtUsd(Math.abs(ownTotalReturnUsd.value))}`,
+        // recovery (only when underwater)
+        hasDebt: rec != null,
+        recoveredLabel: rec ? fmtUsd(rec.recoveredUsd) : '',
+        targetLabel: rec ? fmtUsd(rec.targetUsd) : '',
+        remainingLabel: rec ? fmtUsd(rec.remainingUsd) : '',
+        recovered: rec ? rec.recovered : true,
+        pct,
+        pctLabel: `${pct.toFixed(0)}%`,
+    }
+})
 </script>
 
 <template>
@@ -265,7 +367,8 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
 
             <template v-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
-                    :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`">
+                    :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`"
+                    @mousemove="onChartMove" @mouseleave="onChartLeave">
                     <!-- ── PRIMARY panel: value, total return, breakeven ── -->
                     <!-- panel frame (faint top & bottom rules) -->
                     <line :x1="chart.plotLeft" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMaxY"
@@ -308,6 +411,32 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
                         }}</text>
                     <text :x="W - PAD_R" :y="H - 6" text-anchor="end" class="hm-axis">{{ fmtDay(chart.last.ts) }}
                         (UTC)</text>
+
+                    <!-- ── crosshair (styled, not a native <title>): a dashed guide across
+               both panels, a dot on each line, and a themed tooltip ── -->
+                    <g v-if="hovered" class="hm-cross" aria-hidden="true">
+                        <line :x1="hovered.x" :y1="chart.topMaxY" :x2="hovered.x" :y2="chart.botBottom"
+                            class="hm-cross-guide" />
+                        <circle :cx="hovered.x" :cy="hovered.returnY" r="3.5" class="hm-cross-dot hm-dot-return" />
+                        <circle :cx="hovered.x" :cy="hovered.valueY" r="3.5" class="hm-cross-dot hm-dot-value" />
+                        <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.5" class="hm-cross-dot hm-dot-income" />
+                        <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="100" style="overflow: visible">
+                            <div xmlns="http://www.w3.org/1999/xhtml" class="hm-tip">
+                                <div class="hm-tip-date">{{ hovered.dateLabel }} <span class="hm-tip-src">{{
+                                        hovered.srcLabel }}</span>
+                                </div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-return">Return</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.returnLabel }}</span></div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-value">Value</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.valueLabel }}</span></div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.incomeLabel }}</span></div>
+                            </div>
+                        </foreignObject>
+                    </g>
                 </svg>
 
                 <div class="hm-legend subtle">
@@ -346,6 +475,44 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
                         <span class="sub">unclaimed {{ facts.lastIncomeLabel }}</span>
                     </div>
                 </div>
+
+                <!-- ── LINEAGE ── the holistic breakeven across this position's funding
+             rebalances — a bigger question than the position's own breakeven above. -->
+                <div v-if="lineage" class="hm-lineage" :class="{ done: lineage.recovered }">
+                    <div class="hm-lin-head">
+                        <span class="hm-lin-title">Lineage</span>
+                        <span class="subtle">this position was funded by a rebalance — holistic breakeven across the
+                            whole
+                            journey</span>
+                    </div>
+                    <!-- the bricks: exited positions that streamed value in -->
+                    <ul class="hm-lin-bricks num">
+                        <li v-for="(b, i) in lineage.bricks" :key="i" class="hm-brick">
+                            <span class="hm-brick-label">{{ b.label }}</span>
+                            <span class="subtle">· {{ b.date }} · {{ fmtUsd(b.exitUsd) }} exit</span>
+                            <span class="hm-brick-ret" :class="{ neg: b.retNeg }">{{ b.retLabel }} total return</span>
+                        </li>
+                    </ul>
+                    <!-- holistic breakeven -->
+                    <div v-if="lineage.hasDebt" class="hm-lin-recovery">
+                        <div class="hm-lin-figs num">
+                            <span>Holistic: this position's <strong>{{ lineage.ownReturnLabel }}</strong> return vs
+                                lineage debt <strong :class="{ neg: lineage.carriedNeg }">{{ lineage.carriedLabel
+                                    }}</strong></span>
+                            <span v-if="!lineage.recovered" class="subtle">· {{ lineage.remainingLabel }} to
+                                whole</span>
+                            <span v-else class="hm-lin-done-tag">✓ whole</span>
+                        </div>
+                        <div class="hm-lin-bar" role="img"
+                            :aria-label="`${lineage.pctLabel} of lineage debt recovered`">
+                            <div class="hm-lin-fill" :style="{ width: lineage.pct + '%' }"></div>
+                        </div>
+                    </div>
+                    <p v-else class="subtle hm-lin-note">
+                        The lineage entered in profit ({{ lineage.carriedLabel }} carried) — nothing to recover.
+                    </p>
+                </div>
+
                 <p class="subtle hm-note">
                     Top: total return (liquidity value + all income) vs. value alone — the gap between them is
                     what you've earned, and the position is net profitable once total return rises above the
@@ -500,6 +667,79 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
     opacity: 0.35;
 }
 
+/* crosshair: the guide follows the pointer; dots mark each line; the tooltip is a
+   themed box (foreignObject HTML), matching the sparkline hover — not SVG <title>. */
+.hm-cross-guide {
+    stroke: var(--muted);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+    opacity: 0.7;
+}
+
+.hm-cross-dot {
+    stroke: var(--panel-2);
+    stroke-width: 1.5;
+}
+
+.hm-dot-return {
+    fill: var(--gold);
+}
+
+.hm-dot-value {
+    fill: var(--muted);
+}
+
+.hm-dot-income {
+    fill: var(--green);
+}
+
+.hm-tip {
+    font: 11px/1.4 inherit;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 8px;
+    box-shadow: 0 4px 14px color-mix(in srgb, #000 35%, transparent);
+}
+
+.hm-tip-date {
+    color: var(--muted);
+    font-size: 10.5px;
+    margin-bottom: 4px;
+}
+
+.hm-tip-src {
+    opacity: 0.7;
+}
+
+.hm-tip-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.hm-tip-k {
+    font-size: 10.5px;
+}
+
+.hm-tip-k-return {
+    color: var(--gold);
+}
+
+.hm-tip-k-value {
+    color: var(--muted);
+}
+
+.hm-tip-k-income {
+    color: var(--green);
+}
+
+.hm-tip-v {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
 .hm-legend {
     display: flex;
     gap: 14px;
@@ -595,6 +835,109 @@ function unclaimedIncomeLabel(feesUsd: number, emisUsd: number): string {
     display: block;
     font-size: 10px;
     color: var(--muted);
+}
+
+/* lineage / holistic breakeven */
+.hm-lineage {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--amber, var(--gold)) 30%, var(--line));
+    background: color-mix(in srgb, var(--amber, var(--gold)) 5%, transparent);
+}
+
+.hm-lineage.done {
+    border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+    background: color-mix(in srgb, var(--green) 6%, transparent);
+}
+
+.hm-lin-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+.hm-lin-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+.hm-lin-bricks {
+    list-style: none;
+    margin: 0 0 8px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+}
+
+.hm-brick {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.hm-brick-label {
+    font-weight: 600;
+    color: var(--gold);
+}
+
+.hm-brick-ret {
+    margin-left: auto;
+    font-weight: 600;
+    color: var(--green);
+}
+
+.hm-brick-ret.neg {
+    color: var(--red);
+}
+
+.hm-lin-figs {
+    font-size: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: baseline;
+    margin-bottom: 5px;
+}
+
+.hm-lin-figs strong.neg {
+    color: var(--red);
+}
+
+.hm-lin-done-tag {
+    color: var(--green);
+    font-weight: 600;
+}
+
+.hm-lin-bar {
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--muted) 20%, transparent);
+    overflow: hidden;
+}
+
+.hm-lin-fill {
+    height: 100%;
+    background: var(--amber, var(--gold));
+    border-radius: 3px;
+    transition: width 0.3s ease;
+}
+
+.hm-lineage.done .hm-lin-fill {
+    background: var(--green);
+}
+
+.hm-lin-note {
+    font-size: 11px;
+    margin: 0;
 }
 
 .hm-note {

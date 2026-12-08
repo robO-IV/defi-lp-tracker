@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { PairStrategy } from '../stores/positionsStore'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
@@ -179,9 +179,54 @@ function buildReturn(
             r: x.inRange ? Math.min(3.4, 2 + x.inRangeCount * 0.4) : 2.2,
             label: `${fmtDay(x.ts)}: ${fmtUsd(x.valueUsd)} · ${x.inRangeCount}/${x.positions} in range`,
         })),
+        // HOVER points — one per real history day (projection excluded). Carries the x
+        // and the y of all three lines, plus pre-formatted labels (incl. the in-range
+        // count, which the pair chart tracks per day) so the tooltip does no arithmetic.
+        hoverPts: d.map((x, i) => ({
+            x: xAt(i, n, projDays),
+            dateLabel: fmtDay(x.ts),
+            rangeLabel: `${x.inRangeCount}/${x.positions} in range`,
+            valueY: yInPanel(values[i], topR, TOP_T, TOP_H),
+            returnY: yInPanel(totalRet[i], topR, TOP_T, TOP_H),
+            incomeY: yInPanel(income[i], incR, BOT_T, BOT_H),
+            valueLabel: fmtUsd(values[i]),
+            returnLabel: fmtUsd(totalRet[i]),
+            incomeLabel: fmtUsd(income[i]),
+        })),
         first: d[0], last: d[d.length - 1],
     }
 }
+
+// ── crosshair hover ── styled guide + per-line dots + themed tooltip (NOT a native
+// SVG <title>), identical in behaviour to the single-position modal. Maps mouse x
+// to the nearest REAL history day; the guide spans both panels.
+const hoverIdx = ref<number | null>(null)
+const hovered = computed(() => {
+    const c = chart.value
+    if (!c || hoverIdx.value == null) return null
+    return c.hoverPts[hoverIdx.value] ?? null
+})
+const TIP_W = 132
+const tipX = computed(() => {
+    const h = hovered.value
+    if (!h) return 0
+    return h.x + 10 + TIP_W > W - PAD_R ? h.x - 10 - TIP_W : h.x + 10
+})
+function onChartMove(e: MouseEvent) {
+    const c = chart.value
+    if (!c) return
+    const svg = e.currentTarget as SVGSVGElement
+    const rect = svg.getBoundingClientRect()
+    if (rect.width === 0) return
+    const mx = ((e.clientX - rect.left) / rect.width) * W
+    let best = 0, bestD = Infinity
+    for (let i = 0; i < c.hoverPts.length; i++) {
+        const dist = Math.abs(c.hoverPts[i].x - mx)
+        if (dist < bestD) { bestD = dist; best = i }
+    }
+    hoverIdx.value = best
+}
+function onChartLeave() { hoverIdx.value = null }
 
 // ── pair-level reported facts (from the latest summed day) ──
 const facts = computed(() => {
@@ -218,7 +263,8 @@ const facts = computed(() => {
 
             <template v-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
-                    :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`">
+                    :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`"
+                    @mousemove="onChartMove" @mouseleave="onChartLeave">
                     <!-- ── PRIMARY panel: value, total return, breakeven ── -->
                     <line :x1="chart.plotLeft" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMaxY"
                         class="hm-grid" />
@@ -259,6 +305,31 @@ const facts = computed(() => {
                         }}</text>
                     <text :x="W - PAD_R" :y="H - 6" text-anchor="end" class="hm-axis">{{ fmtDay(chart.last.ts) }}
                         (UTC)</text>
+
+                    <!-- ── crosshair (styled, not a native <title>): dashed guide across both
+               panels, a dot on each line, a themed tooltip incl. the in-range count ── -->
+                    <g v-if="hovered" class="hm-cross" aria-hidden="true">
+                        <line :x1="hovered.x" :y1="chart.topMaxY" :x2="hovered.x" :y2="chart.botBottom"
+                            class="hm-cross-guide" />
+                        <circle :cx="hovered.x" :cy="hovered.returnY" r="3.5" class="hm-cross-dot hm-dot-return" />
+                        <circle :cx="hovered.x" :cy="hovered.valueY" r="3.5" class="hm-cross-dot hm-dot-value" />
+                        <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.5" class="hm-cross-dot hm-dot-income" />
+                        <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="120" style="overflow: visible">
+                            <div xmlns="http://www.w3.org/1999/xhtml" class="hm-tip">
+                                <div class="hm-tip-date">{{ hovered.dateLabel }}</div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-return">Return</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.returnLabel }}</span></div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-value">Value</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.valueLabel }}</span></div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
+                                        class="hm-tip-v">{{
+                                        hovered.incomeLabel }}</span></div>
+                                <div class="hm-tip-range">{{ hovered.rangeLabel }}</div>
+                            </div>
+                        </foreignObject>
+                    </g>
                 </svg>
 
                 <div class="hm-legend subtle">
@@ -444,6 +515,82 @@ const facts = computed(() => {
     stroke: var(--line);
     stroke-width: 1;
     opacity: 0.35;
+}
+
+/* crosshair: styled guide + per-line dots + themed tooltip (foreignObject HTML),
+   matching the single-position modal and the sparkline hover — not SVG <title>. */
+.hm-cross-guide {
+    stroke: var(--muted);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+    opacity: 0.7;
+}
+
+.hm-cross-dot {
+    stroke: var(--panel-2);
+    stroke-width: 1.5;
+}
+
+.hm-dot-return {
+    fill: var(--gold);
+}
+
+.hm-dot-value {
+    fill: var(--muted);
+}
+
+.hm-dot-income {
+    fill: var(--green);
+}
+
+.hm-tip {
+    font: 11px/1.4 inherit;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 8px;
+    box-shadow: 0 4px 14px color-mix(in srgb, #000 35%, transparent);
+}
+
+.hm-tip-date {
+    color: var(--muted);
+    font-size: 10.5px;
+    margin-bottom: 4px;
+}
+
+.hm-tip-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.hm-tip-k {
+    font-size: 10.5px;
+}
+
+.hm-tip-k-return {
+    color: var(--gold);
+}
+
+.hm-tip-k-value {
+    color: var(--muted);
+}
+
+.hm-tip-k-income {
+    color: var(--green);
+}
+
+.hm-tip-v {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
+.hm-tip-range {
+    color: var(--muted);
+    font-size: 10px;
+    margin-top: 4px;
+    opacity: 0.85;
 }
 
 .hm-legend {
