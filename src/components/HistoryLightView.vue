@@ -365,9 +365,10 @@ const positions = computed(() => {
             pnlSplitLabel: principal != null ? `price ${fmtUsd(pnlUsd)} · earned ${fmtUsd(feesUsd + emisUsd + claimedUsd)}` : '',
             // price bar
             bar,
-            // sparkline
+            // sparkline (+ dates for hover)
             sparkValues,
             sparkInRange,
+            sparkDates: rows.map((r) => r.ts),
             hasSpark: sparkValues.length >= 2,
             daysCovered: rows.length,
             deltas,
@@ -449,7 +450,7 @@ const pairView = computed(() => {
         valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
         uncollectedLabel: string; inRangeLabel: string
         compPctLabel: string; compQtyLabel: string
-        sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
+        sparkValues: number[]; sparkInRange: boolean[]; sparkDates: number[]; hasSpark: boolean
         deltas: Deltas
         members: typeof positions.value
     }> = []
@@ -493,6 +494,7 @@ const pairView = computed(() => {
             compQtyLabel,
             sparkValues: series.values,
             sparkInRange: series.inRange,
+            sparkDates: series.tsSeries.map((s) => s.ts),
             hasSpark: series.values.length >= 2,
             deltas: deltasFor(series.tsSeries, value),
             members,
@@ -542,6 +544,7 @@ const totals = computed(() => {
         // portfolio value deltas + sparkline (from the summed daily series)
         deltas: deltasFor(ps, value),
         sparkValues: ps.map((p) => p.value),
+        sparkDates: ps.map((p) => p.ts),
         hasSpark: ps.length >= 2,
     }
 })
@@ -679,7 +682,8 @@ const syncedLabel = computed(() => {
                 </div>
                 <div v-if="totals.hasSpark" class="hlv-t hlv-t-spark">
                     <span class="hlv-cap">Value trail</span>
-                    <Sparkline :values="totals.sparkValues" :width="160" :height="30" />
+                    <Sparkline :values="totals.sparkValues" :dates="totals.sparkDates" :width="200" :height="34"
+                        aria-label="Portfolio value history" />
                 </div>
             </div>
             <!-- portfolio value deltas (1/7/14/30d) -->
@@ -722,7 +726,7 @@ const syncedLabel = computed(() => {
                             </span>
                             <span class="hlv-group-spark">
                                 <Sparkline v-if="g.hasSpark" :values="g.sparkValues" :in-range="g.sparkInRange"
-                                    :width="140" :height="26" />
+                                    :dates="g.sparkDates" :width="140" :height="26" />
                             </span>
                         </button>
                         <div v-if="!expanded.has(g.key)" class="hlv-group-meta subtle num">

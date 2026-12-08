@@ -40,7 +40,14 @@ const history = usePositionHistoryStore()
 
 const isOpen = (id: string) => !!props.openIds?.has(id)
 
-const live = computed(() => props.positions.filter((p) => p.liquidity > 0n))
+// "live" = an open position with value. Keys off currentValueUsd, NOT raw
+// liquidity: a position RESTORED from history has value but liquidity 0n (the
+// snapshot doesn't carry raw liquidity), and gating on liquidity hid the whole
+// ladder on restore — so pairs wouldn't expand. Value > 0 is the real intent
+// (a closed position has none; a live or restored-open one does).
+const live = computed(() =>
+    props.positions.filter((p) => (p.currentValueUsd ?? 0) > 0 || p.liquidity > 0n),
+)
 // With a prospective overlay, show even a single existing position (the point is
 // to see the planned range against whatever you already hold — or against none).
 const show = computed(() => live.value.length >= 2 || (!!props.prospective && live.value.length >= 0))

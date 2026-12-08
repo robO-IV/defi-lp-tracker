@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
 import WalletInput from './WalletInput.vue'
 import LPPositions from './LPPositions.vue'
 import LendingBorrowing from './LendingBorrowing.vue'
 import Docs from './Docs.vue'
 import ToolBox from './ToolBox.vue'
+import PoolDiscovery from './PoolDiscovery.vue'
 import HistoryLightView from './HistoryLightView.vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useMarketStore } from '../stores/marketStore'
@@ -14,8 +15,18 @@ import FearGreedGauge from './FearGreedGauge.vue'
 import ManualHoldingsPanel from './ManualHoldingsPanel.vue'
 
 const market = useMarketStore()
-const tab = ref<'lp' | 'lending' | 'toolbox' | 'docs'>('lp')
+const tab = ref<'lp' | 'lending' | 'discovery' | 'toolbox' | 'docs'>('lp')
 const positions = usePositionsStore()
+const toolboxRef = ref<InstanceType<typeof ToolBox> | null>(null)
+
+// Discovery now lives in its own tab. When it hands a pool to the Planner, switch
+// to the Toolbox tab and trigger the planner load (the pool is also persisted via
+// localStorage by PoolDiscovery, so the load survives the tab switch).
+async function onDiscoveryOpenPlanner() {
+  tab.value = 'toolbox'
+  await nextTick()
+  toolboxRef.value?.loadPendingPool?.()
+}
 
 // AUTO-FALLBACK / RESTORE. When there's no live LP data and we're not mid-refresh
 // (initial load before a refresh, a failed/empty refresh, or no wallet), restore
@@ -117,6 +128,10 @@ const showRestoreBanner = computed(() => restored.value && !positions.lastRefres
           @click="tab = 'lending'">
           Lending &amp; borrowing
         </button>
+        <button role="tab" :aria-selected="tab === 'discovery'" :class="{ active: tab === 'discovery' }"
+          @click="tab = 'discovery'">
+          Discovery
+        </button>
         <button role="tab" :aria-selected="tab === 'toolbox'" :class="{ active: tab === 'toolbox' }"
           @click="tab = 'toolbox'">
           Toolbox
@@ -131,7 +146,8 @@ const showRestoreBanner = computed(() => restored.value && !positions.lastRefres
          position/pair card (sparklines, collapse) — so no separate History view. -->
     <LPPositions v-if="tab === 'lp'" />
     <LendingBorrowing v-else-if="tab === 'lending'" />
-    <ToolBox v-else-if="tab === 'toolbox'" />
+    <PoolDiscovery v-else-if="tab === 'discovery'" @open-planner="onDiscoveryOpenPlanner" />
+    <ToolBox v-else-if="tab === 'toolbox'" ref="toolboxRef" />
     <Docs v-else-if="tab === 'docs'" />
   </template>
 </template>

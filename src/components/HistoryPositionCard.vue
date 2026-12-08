@@ -19,7 +19,7 @@ interface PosView {
     hasEntry: boolean; entryCompLabel: string; entryQtyLabel: string; driftLabel: string
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
-    sparkValues: number[]; sparkInRange: boolean[]; hasSpark: boolean
+    sparkValues: number[]; sparkInRange: boolean[]; sparkDates: number[]; hasSpark: boolean
     deltas: {
         d1: { label: string; up: boolean; down: boolean } | null
         d7: { label: string; up: boolean; down: boolean } | null
@@ -63,8 +63,8 @@ defineProps<{ p: PosView; compact?: boolean }>()
                 <div v-else class="hlv-range" :class="p.inRange ? 'in' : 'out'">{{ p.rangeLabel }}</div>
             </div>
             <div class="hlv-pos-right">
-                <Sparkline v-if="p.hasSpark" :values="p.sparkValues" :in-range="p.sparkInRange" :width="220"
-                    :height="34" />
+                <Sparkline v-if="p.hasSpark" :values="p.sparkValues" :in-range="p.sparkInRange" :dates="p.sparkDates"
+                    :width="220" :height="34" />
                 <span v-else class="subtle hlv-nospark">building history…</span>
             </div>
         </div>
