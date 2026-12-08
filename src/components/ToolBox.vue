@@ -4,17 +4,20 @@
 // rate-limited endpoints.
 import { ref, nextTick } from 'vue'
 import PairEntryPlanner from './PairEntryPlanner.vue'
-import PoolDiscovery from './PoolDiscovery.vue'
 
 const plannerRef = ref<InstanceType<typeof PairEntryPlanner> | null>(null)
 const plannerAnchor = ref<HTMLElement | null>(null)
 
-// Discovery hands a pool to the Planner: trigger its load + scroll it into view.
-async function onOpenPlanner() {
+// Discovery now lives in its own tab; when it hands a pool to the Planner, the
+// Dashboard switches to this tab and calls loadPendingPool() (exposed below). The
+// pending pool is persisted via localStorage by PoolDiscovery, so it survives the
+// tab switch. Triggers the planner load + scrolls it into view.
+async function loadPendingPool() {
     await nextTick()
     await plannerRef.value?.loadPendingPool?.()
     plannerAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
+defineExpose({ loadPendingPool })
 </script>
 
 <template>
@@ -27,12 +30,8 @@ async function onOpenPlanner() {
             </p>
         </header>
 
-        <!-- Pool Discovery — separate tool, shares poolSearchService with the Planner -->
-        <PoolDiscovery @open-planner="onOpenPlanner" />
-
-        <hr class="tb-sep" />
-
-        <!-- Pair Entry Planner — the first live tool; Discovery can hand it a pool -->
+        <!-- Pair Entry Planner — the first live tool; Discovery (its own tab) can
+             hand it a pool, which loads here via loadPendingPool(). -->
         <div ref="plannerAnchor">
             <PairEntryPlanner ref="plannerRef" />
         </div>
