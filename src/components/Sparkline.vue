@@ -100,9 +100,16 @@ const tip = computed(() => {
 </template>
 
 <style scoped>
+/* clip to the SVG's own box (the viewBox already reserves the TIP_H top strip for
+   the tooltip). overflow:visible let the hit rects + tooltip bleed over the labels
+   above/beside it on the tight mobile card — hidden keeps everything contained.
+   max-width:100% lets a fixed-width spark scale DOWN to a narrow column (mobile)
+   instead of overflowing it; the viewBox keeps the geometry correct at any size. */
 .spark-svg {
     display: block;
-    overflow: visible;
+    overflow: hidden;
+    max-width: 100%;
+    height: auto;
 }
 
 .spark-line {
