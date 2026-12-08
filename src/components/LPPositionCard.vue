@@ -239,6 +239,39 @@ const recovery = computed(() =>
 )
 // the rebalance events that funded this position (its lineage bricks), for context.
 const lineage = computed(() => rebalance.lineageInto(p.value.chain, p.value.id))
+// Estimated income-only days to close a USD gap at the current total-yield APR.
+// Returns a labeled string or '' when it can't be estimated. DELIBERATELY
+// income-only and labeled as ONE path — a volatile pair can beat it via principal
+// recovery (price moves aren't modelled). Caps the horizon so a near-zero yield
+// doesn't print an absurd number. Ported from HistoryLightView.breakEvenEta so the
+// live card and the history view read the same way. (This is the allowed forward
+// number per the projection-vs-reporting rule: income-only, current-rate.)
+// The rate that drives the ETAs: the history store's "since active" run-rate APR.
+// This is the ONLY honest choice, and it's the same engine the projected-revenue box
+// uses. Crucially it is CLAIM-NEUTRAL in both directions:
+//   • it COUNTS claimed income (combined aprPct folds claimedInWindow back in), so
+//     harvesting is not punished — a claim is realized income on the journey; and
+//   • a claim does NOT zero the rate — accrual steps use max(0, Δunclaimed), so the
+//     drop-to-$0 at claim time is read as "no accrual that step", not lost income.
+// The point-in-time unclaimed÷principal÷age APRs can't do this: right after a claim
+// they collapse toward zero and the ETA balloons. Needs ≥2 snapshots + unlock; null
+// otherwise (then no ETA shows — honest about thin data).
+const runRateAprPct = computed(() => {
+  const rr = history.runRateFor(p.value.chain, p.value.id, p.value.principalUsd ?? null, 0)
+  return rr ? rr.aprPct : null
+})
+
+function incomeEta(aprPct: number | null, value: number, gapUsd: number): string {
+  if (aprPct == null || aprPct <= 0 || value <= 0 || gapUsd <= 0) return ''
+  const dailyIncome = (value * (aprPct / 100)) / 365
+  if (dailyIncome <= 0) return ''
+  const days = gapUsd / dailyIncome
+  if (days > 3650) return '10y+ at current yield'
+  if (days >= 365) return `~${(days / 365).toFixed(1)}y at current yield`
+  if (days >= 60) return `~${Math.round(days / 30)}mo at current yield`
+  return `~${Math.round(days)}d at current yield`
+}
+
 // pre-formatted recovery strings (keep template free of nullable arithmetic)
 const recoveryLabels = computed(() => {
   const r = recovery.value
@@ -252,7 +285,28 @@ const recoveryLabels = computed(() => {
     pctLabel: `${pct.toFixed(0)}%`,
     recovered: r.recovered,
     sourceCount: lineage.value.reduce((n, e) => n + e.sources.length, 0),
+    // income-only days to claw back the REMAINING carried loss at current yield —
+    // the lineage-recovery ETA the live card had lost (history still showed it).
+    etaLabel: r.recovered
+      ? ''
+      : incomeEta(runRateAprPct.value, p.value.currentValueUsd ?? 0, r.remainingUsd),
   }
+})
+
+// ── OWN breakeven projection ── separate from lineage: how long this position's
+// income alone would lift its OWN total return back to its principal (breakeven),
+// when it's currently underwater on its own. null/'' when already at or above
+// breakeven or when yield can't carry it. Same income-only, current-rate basis.
+const ownBreakeven = computed(() => {
+  const principal = p.value.principalUsd
+  if (principal == null || principal <= 0) return null
+  // gap to breakeven = principal − (current value + income already earned)
+  //                  = −totalReturnUsd  (since totalReturnUsd = value + income − principal)
+  const toBreakeven = -totalReturnUsd.value
+  if (toBreakeven <= 0) return null // already whole on its own
+  const eta = incomeEta(runRateAprPct.value, p.value.currentValueUsd ?? 0, toBreakeven)
+  if (!eta) return null
+  return { remainingLabel: fmtUsd(toBreakeven), etaLabel: eta }
 })
 
 const fmtUsd = (n: number | null) =>
@@ -373,6 +427,7 @@ const currentSplit = computed(() => {
           {{ recoveryLabels.recoveredLabel }} / {{ recoveryLabels.targetLabel }}
           <span v-if="!recoveryLabels.recovered" class="subtle">· {{ recoveryLabels.remainingLabel }} to break
             even</span>
+          <span v-if="recoveryLabels.etaLabel" class="rec-eta">· {{ recoveryLabels.etaLabel }}</span>
         </span>
       </div>
       <div class="rec-bar" role="img" :aria-label="`${recoveryLabels.pctLabel} of carried loss recovered`">
@@ -456,6 +511,15 @@ const currentSplit = computed(() => {
             <dt>Total yield APR</dt>
             <dd class="pos">{{ totalYieldAprPct.toFixed(1) }}%</dd>
             <dd class="sub">lifetime · all income incl. claimed</dd>
+          </div>
+          <!-- OWN breakeven projection — only when underwater on its own total return.
+             Income-only days to lift total return back to principal, at current
+             yield. One modelled path (price moves can beat it), hence "at current
+             yield". Distinct from the lineage-recovery ETA above. -->
+          <div v-if="ownBreakeven" class="cell">
+            <dt>Breakeven ETA</dt>
+            <dd class="collect">{{ ownBreakeven.etaLabel }}</dd>
+            <dd class="sub">{{ ownBreakeven.remainingLabel }} to principal · income only</dd>
           </div>
           <div v-if="feeAprPct != null && showFeeApr" class="cell">
             <dt>Fee APR</dt>
@@ -1000,6 +1064,13 @@ header {
 
 .rec-figs {
   font-size: 12.5px;
+  font-weight: 600;
+}
+
+/* lineage-recovery ETA — gold, matching the position-APR / recovery accent and the
+   history card's rec-eta, so the "days to whole" projection reads as forward yield. */
+.rec-eta {
+  color: var(--gold);
   font-weight: 600;
 }
 
