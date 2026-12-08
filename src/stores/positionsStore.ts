@@ -22,17 +22,24 @@ export interface StrategyAggregate {
   principalUsd: number
   pnlUsd: number
   pnlPct: number | null
-  feesUsd: number            // lifetime fees (unclaimed + claimed), used for APR
+  feesUsd: number            // lifetime fee-sourced USD (unclaimed + claimed), display total
   unclaimedFeesUsd: number   // uncollected swap fees only
-  claimedUsd: number         // manually-recorded claimed fees (claims ledger)
+  claimedUsd: number         // manually-recorded claims (kind-agnostic realized income)
   emissionsUsd: number
   unclaimedPlusRewardsUsd: number // unclaimed fees + unclaimed emissions
   /** total return = (unclaimed + claimed + emissions + capital P&L) ÷ principal */
   totalReturnPct: number | null
-  /** principal-weighted annualized APRs (null when no principal to measure) */
+  /** principal-weighted annualized APRs, per SOURCE, CLAIMS EXCLUDED (a claim is
+   *  kind-agnostic and a one-time claim would distort an annualized rate — claims
+   *  live only in totalReturn). null when no principal to measure. */
   feeAprPct: number | null
   emissionsAprPct: number | null
   blendedAprPct: number | null
+  /** whether this aggregate actually has each income source — the single flag every
+   *  surface uses to conditionally show a fee line / emissions line. Claims-independent:
+   *  a $0-fee (emissions-only) pool has hasFeeSource === false. */
+  hasFeeSource: boolean
+  hasEmissionSource: boolean
   inRangeUsd: number
   outRangeUsd: number
   pctInRange: number | null
@@ -329,9 +336,15 @@ export const usePositionsStore = defineStore('positions', {
 
       const feeTierLabel = (ft: number) => `${(ft / 10000).toFixed(ft % 10000 === 0 ? 0 : 2)}%`
 
-      // lifetime fee USD (collected+uncollected via fees.totalUsd) + recorded claimed
-      const feeUsdFor = (p: LPPosition) =>
-        (p.fees.totalUsd ?? 0) + claims.totalFor(p.chain, p.id)
+      // Per-SOURCE earned USD for the source-specific APRs. These must stay pure to
+      // their source so an emissions-only pool never shows a fee APR (and vice
+      // versa): fee APR from fee-sourced income ONLY, emissions APR from rewards
+      // ONLY. A CLAIM is kind-agnostic realized income — it is NOT added to either
+      // source bucket here. Claims roll only into the consolidated total return /
+      // total income below, never into a per-source APR (a one-time claim would
+      // also distort an annualized source rate). This was the recurring bug: claimed
+      // emissions income was being annualized as "fee APR".
+      const feeUsdFor = (p: LPPosition) => p.fees.totalUsd ?? 0
       const emissionsUsdFor = (p: LPPosition) =>
         p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
       const daysHeld = (p: LPPosition) =>
@@ -383,6 +396,15 @@ export const usePositionsStore = defineStore('positions', {
         // total return = (unclaimed + claimed + emissions + capital P&L) ÷ principal
         const totalReturnPct =
           cmpPrin > 0 ? ((unclaimedFeesUsd + claimedUsd + emissionsUsd + pnlUsd) / cmpPrin) * 100 : null
+        // Source presence — the ONE definition every surface uses to decide
+        // whether to show a fee line / an emissions line. A source is present when
+        // it has actually produced income (unclaimed now, OR any was earned over the
+        // position's life). Deliberately independent of CLAIMS: a claim is
+        // kind-agnostic, so it can't tell us whether fees vs emissions were the
+        // source, and must never make a $0-fee pool look like it has a fee source.
+        const lifetimeFeesUsd = ps.reduce((sum, p) => sum + feeUsdFor(p), 0)
+        const hasFeeSource = lifetimeFeesUsd > 0.005
+        const hasEmissionSource = emissionsUsd > 0.005
         return {
           positionCount: ps.length,
           currentValueUsd, principalUsd, pnlUsd, pnlPct,
@@ -391,6 +413,7 @@ export const usePositionsStore = defineStore('positions', {
           unclaimedPlusRewardsUsd: unclaimedFeesUsd + emissionsUsd,
           totalReturnPct,
           feeAprPct, emissionsAprPct, blendedAprPct,
+          hasFeeSource, hasEmissionSource,
           inRangeUsd, outRangeUsd,
           pctInRange: denom > 0 ? (inRangeUsd / denom) * 100 : null,
         }

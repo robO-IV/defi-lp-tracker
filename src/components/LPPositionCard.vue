@@ -89,6 +89,11 @@ const emissionsAprPct = computed(() => {
 const FEE_EPS = 0.005
 const hasFeeEarnings = computed(() => (p.value.fees.totalUsd ?? 0) > FEE_EPS)
 const showFeeApr = computed(() => hasFeeEarnings.value || (feeAprPct.value ?? 0) > 0.05)
+// Whether to surface the fee SOURCE at all (the "Unclaimed fees" tile, Fee APR, …).
+// Same claims-excluded, swap-fee-only test as the pair card's hasFeeSource, so an
+// emissions-only pool never shows a fee line anywhere. A logged harvest (possibly
+// emissions) must not flip this on — hence fees.totalUsd only, not claims.
+const showFeeSource = computed(() => showFeeApr.value)
 
 // BLENDED total-yield APR — all income streams as one lifetime number, the
 // apples-to-apples figure against a DEX UI's "lifetime APR". Per-stream APRs above
@@ -394,21 +399,22 @@ const currentSplit = computed(() => {
         </button>
         <!-- forward run-rate (projection) -->
         <div v-if="projSince || proj7 || proj14" class="proj">
-          <span class="proj-label">Projected <i>at current rate</i></span>
+          <span class="proj-label">Projected <i>/mo at current rate</i></span>
           <div class="proj-rows">
-            <div v-if="projSince"><b>Since active</b> {{ fmtUsd0(projSince.annualUsd) }}/yr · {{
-              fmtUsd0(projSince.monthlyUsd) }}/mo</div>
-            <div v-if="proj7"><b>7-day</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo</div>
-            <div v-if="proj14"><b>14-day</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
-            </div>
+            <div v-if="projSince"><b>Since active</b> {{ fmtUsd0(projSince.monthlyUsd) }}/mo</div>
+            <div v-if="proj7"><b>7-day</b> {{ fmtUsd0(proj7.monthlyUsd) }}/mo</div>
+            <div v-if="proj14"><b>14-day</b> {{ fmtUsd0(proj14.monthlyUsd) }}/mo</div>
           </div>
         </div>
       </div>
       <p v-else class="spark-locked subtle">History &amp; projected rate appear once in range ≥2 days</p>
 
-      <!-- GROUP 1 — Value & collectable ("what can I collect now") -->
+      <!-- Metrics — ONE flowing grid so tiles pack continuously and no band is left
+         half-empty (previously two separate full-width grids each left a ragged
+         trailing gap, worse when a tile is suppressed). The section labels are
+         full-width row headers inside the same grid, so grouping is kept without
+         forcing a row break that empties the band. -->
       <div class="group">
-        <div class="group-label">Value &amp; collectable</div>
         <dl class="grid3 num">
           <div class="cell">
             <dt>Principal</dt>
@@ -428,7 +434,11 @@ const currentSplit = computed(() => {
               positionPnlPct.toFixed(2) +
               '%' }} vs. entry</dd>
           </div>
-          <div class="cell">
+          <!-- Unclaimed fees tile — shown only when this position actually has a fee
+             source. On an emissions-only pool (fees $0.00 lifetime) the tile is noise
+             and misreads as "this pool earns fees"; emissions lead instead. Matches
+             the pair card's accurate-sourcing rule. -->
+          <div v-if="showFeeSource" class="cell">
             <dt>Unclaimed fees</dt>
             <dd :class="{ collect: hasFees }">{{ fmtUsd(p.fees.totalUsd) }}</dd>
             <dd v-if="hasFees" class="sub">
@@ -441,13 +451,7 @@ const currentSplit = computed(() => {
             </dd>
             <dd v-if="roiLabel" class="sub">{{ roiLabel }}</dd>
           </div>
-        </dl>
-      </div>
 
-      <!-- GROUP 2 — Yield & concentration -->
-      <div class="group">
-        <div class="group-label">Yield &amp; concentration</div>
-        <dl class="grid3 num">
           <div v-if="showTotalYieldApr && totalYieldAprPct != null" class="cell">
             <dt>Total yield APR</dt>
             <dd class="pos">{{ totalYieldAprPct.toFixed(1) }}%</dd>
@@ -1116,25 +1120,17 @@ header {
   margin-top: 10px;
 }
 
-.group-label {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--muted);
-  margin-bottom: 8px;
-}
-
-.grid3 {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px 16px;
-  margin: 0;
-}
-
+/* ONE dense, header-less metrics grid. The section sub-headers were dropped: every
+   tile already self-labels via its <dt> (PRINCIPAL, POSITION P&L, …), so the two
+   captions were decoration that forced a full-width row break each — leaving the
+   half-empty bands. Now all tiles pack continuously and REFLOW around whichever
+   render (a suppressed fee tile leaves no hole). Tighter min so a wide card fits
+   4-up; tighter row gap trims vertical space. */
+.grid3,
 .grid2 {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 12px 16px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px 16px;
   margin: 0;
 }
 

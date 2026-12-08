@@ -340,8 +340,11 @@ const positions = computed(() => {
             // inline ternary string here is what an editor auto-format splits across a
             // newline, breaking the SFC parse (the multiline string-in-interpolation bug).
             rangeLabel: it.inRange ? 'in range' : 'out of range',
-            // fees/rewards split
+            // fees/rewards split — each surfaced only when that source is actually present
+            // (accurate sourcing: no "fees $0.00" on an emissions-only pool). Claims are
+            // kind-agnostic and shown separately; the APR here is one consolidated figure.
             feesLabel: fmtUsd(feesUsd),
+            hasFees: feesUsd > 0.005,
             emisLabel: emisUsd > 0.005 ? fmtUsd(emisUsd) : '—',
             uncollectedLabel: fmtUsd(feesUsd + emisUsd),
             // claimed (realized) income — shown when present and not absorbed into lineage

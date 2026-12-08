@@ -55,12 +55,27 @@ const sparkFact = computed(() => {
 // opens the pair history modal (built next); self-contained like the LP card
 const showPairHistory = ref(false)
 
-// Show Fee APR only when the pair actually earns fees. For an emissions-only
-// correlated pair (0 swap fees), "Fee APR 0.0%" is noise — the emissions rate
-// is the real yield, so we suppress fees and let emissions lead.
-const FEE_EPS = 0.005 // $0.005 — treat sub-cent lifetime fees as "no fees"
-const hasFees = computed(() => (s.value.feesUsd ?? 0) > FEE_EPS)
-const showFeeApr = computed(() => hasFees.value || (s.value.feeAprPct ?? 0) > 0.05)
+// Conditionally surface each income source so sourcing is accurate. The store's
+// hasFeeSource / hasEmissionSource are the single definition (claims-INDEPENDENT:
+// a claim is kind-agnostic, so it never makes a $0-fee / emissions-only pool look
+// like it has a fee source). "Fee APR 0.0%" on an emissions-only pair is noise —
+// suppress fees and let emissions lead; and vice versa for a fee-only pool.
+const showFeeApr = computed(() => s.value.hasFeeSource)
+const showEmissions = computed(() => s.value.hasEmissionSource)
+
+// Source-accurate basis line for Total return — names only the income sources this
+// pair actually has (never "incl. fees" for an emissions-only pool), and notes
+// claims since they consolidate into this total. Built here as a finished string so
+// the template interpolation stays a bare identifier (avoids the multiline-in-{{}}
+// SFC parse hazard).
+const totalReturnBasisLabel = computed(() => {
+    const parts: string[] = []
+    if (showFeeApr.value) parts.push('fees')
+    if (showEmissions.value) parts.push('emissions')
+    if (s.value.claimedUsd > 0.005) parts.push('claims')
+    parts.push('capital P&L')
+    return 'incl. ' + parts.join(' + ')
+})
 
 // Unclaimed amounts BY TOKEN (qty), summed across the pair's positions — same
 // by-asset pattern the store uses for the pool view. Separated into fee tokens
@@ -109,8 +124,8 @@ const fmtDaysAgo = (d: number | null) =>
 // Sums each position's run-rate projection for a window (0 = since active).
 // Only unlocked positions contribute (runRateFor returns null otherwise).
 function pairProjection(windowDays: number): {
-    annualUsd: number; monthlyUsd: number
-    feeAnnualUsd: number; emissionsAnnualUsd: number; claimedAnnualUsd: number; contributing: number
+    monthlyUsd: number
+    feeMonthlyUsd: number; emissionsMonthlyUsd: number; claimedMonthlyUsd: number; contributing: number
 } | null {
     let annual = 0, feeAnnual = 0, emisAnnual = 0, claimedAnnual = 0, contributing = 0
     for (const p of allPositions.value) {
@@ -124,15 +139,23 @@ function pairProjection(windowDays: number): {
         }
     }
     if (contributing === 0) return null
+    // Monthly only — annual estimates dropped as noise on thin data. (Run-rates are
+    // computed annually upstream; we divide to the month here for display.)
     return {
-        annualUsd: annual, monthlyUsd: annual / 12,
-        feeAnnualUsd: feeAnnual, emissionsAnnualUsd: emisAnnual, claimedAnnualUsd: claimedAnnual,
+        monthlyUsd: annual / 12,
+        feeMonthlyUsd: feeAnnual / 12, emissionsMonthlyUsd: emisAnnual / 12,
+        claimedMonthlyUsd: claimedAnnual / 12,
         contributing,
     }
 }
 const projSinceActive = computed(() => pairProjection(0))
 const proj7 = computed(() => pairProjection(7))
 const proj14 = computed(() => pairProjection(14))
+// active-position count for the compact header note (folded inline so it no longer
+// floats to its own line)
+const projContributing = computed(() =>
+    (projSinceActive.value ?? proj7.value ?? proj14.value)?.contributing ?? 0,
+)
 const fmtUsd0 = (n: number | null) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 
@@ -276,24 +299,36 @@ const avgDays = computed(() => {
                     <span class="label">Total return</span>
                     <span :class="{ pos: (s.totalReturnPct ?? 0) > 0, neg: (s.totalReturnPct ?? 0) < 0 }">{{
                         fmtPct(s.totalReturnPct) }}</span>
-                    <span class="sub">incl. fees + emissions</span>
+                    <span class="sub">{{ totalReturnBasisLabel }}</span>
                 </div>
-                <div>
-                    <span class="label">Fees (unclaimed · claimed)</span>
-                    {{ fmtUsd(s.unclaimedFeesUsd) }} · {{ fmtUsd(s.claimedUsd) }}
+                <!-- Income by SOURCE — each line appears only when that source actually
+                 produced income (accurate sourcing). A claim is kind-agnostic, so it
+                 is NOT shown as fee or emission here; it rolls into the consolidated
+                 total below. -->
+                <div v-if="showFeeApr">
+                    <span class="label">Fees (unclaimed)</span>
+                    {{ fmtUsd(s.unclaimedFeesUsd) }}
                     <span v-if="unclaimedFeeAssets.length" class="sub qty">{{ qtyLabel(unclaimedFeeAssets) }}</span>
-                    <span class="sub">+ {{ fmtUsd(s.emissionsUsd) }} emissions<template
-                            v-if="unclaimedEmissionAssets.length"> · {{ qtyLabel(unclaimedEmissionAssets)
-                            }}</template></span>
                 </div>
-                <!-- Fee APR: suppressed when there are no fees — an emissions-only pair's
-                 value is its emissions rate, so showing "0.0%" is noise. -->
+                <div v-if="showEmissions">
+                    <span class="label">Emissions (unclaimed)</span>
+                    {{ fmtUsd(s.emissionsUsd) }}
+                    <span v-if="unclaimedEmissionAssets.length" class="sub qty">{{ qtyLabel(unclaimedEmissionAssets)
+                        }}</span>
+                </div>
+                <!-- Consolidated realized income — claims live here, source-agnostic. -->
+                <div v-if="s.claimedUsd > 0.005">
+                    <span class="label">Claimed (realized)</span>
+                    {{ fmtUsd(s.claimedUsd) }}
+                    <span class="sub">rolls into total — source-agnostic</span>
+                </div>
+                <!-- Fee APR: only when fees are a real source (claims-excluded). -->
                 <div v-if="showFeeApr">
                     <span class="label">Fee APR</span>
                     <span class="pos">{{ fmtApr(s.feeAprPct) }}</span>
-                    <span class="sub">annualized</span>
+                    <span class="sub">annualized · fees only</span>
                 </div>
-                <div v-if="(s.emissionsAprPct ?? 0) > 0">
+                <div v-if="showEmissions">
                     <span class="label">Emissions APR</span>
                     <span class="pos">{{ fmtApr(s.emissionsAprPct) }}</span>
                     <span class="sub">annualized<template v-if="!showFeeApr"> · this pair's yield</template></span>
@@ -337,30 +372,30 @@ const avgDays = computed(() => {
                     average</span>
             </div>
 
-            <!-- projected revenue run-rates (active positions only; downtime + claims included) -->
+            <!-- projected revenue run-rates (active positions only; downtime + claims
+             included). MONTHLY only — the annual estimate was one more number built on
+             thin data (noise); $/mo on the 7d/14d windows is the useful read. -->
             <div v-if="projSinceActive || proj7 || proj14" class="proj num">
-                <span class="proj-label">Projected revenue <i class="proj-note">at current rate</i></span>
+                <span class="proj-label">Projected revenue <i class="proj-note">/mo at current rate · {{
+                        projContributing }}
+                        active</i></span>
                 <span v-if="projSinceActive" class="proj-win">
-                    <b>Since active</b> {{ fmtUsd0(projSinceActive.annualUsd) }}/yr · {{
-                        fmtUsd0(projSinceActive.monthlyUsd)
-                    }}/mo
+                    <b>Since active</b> {{ fmtUsd0(projSinceActive.monthlyUsd) }}/mo
                 </span>
                 <span v-if="proj7" class="proj-win">
-                    <b>7d rate</b> {{ fmtUsd0(proj7.annualUsd) }}/yr · {{ fmtUsd0(proj7.monthlyUsd) }}/mo
+                    <b>7d</b> {{ fmtUsd0(proj7.monthlyUsd) }}/mo
                 </span>
                 <span v-if="proj14" class="proj-win">
-                    <b>14d rate</b> {{ fmtUsd0(proj14.annualUsd) }}/yr · {{ fmtUsd0(proj14.monthlyUsd) }}/mo
+                    <b>14d</b> {{ fmtUsd0(proj14.monthlyUsd) }}/mo
                 </span>
-                <span class="proj-basis">{{ (projSinceActive ?? proj7 ?? proj14)?.contributing }} active position{{
-                    ((projSinceActive ?? proj7 ?? proj14)?.contributing) === 1 ? '' : 's' }}</span>
-                <!-- split (since-active basis): fee vs emission is pure unclaimed accrual;
-                 emissions are temporary (keep them visible). Claimed harvests are
-                 realized income counted separately, never folded into fees. -->
+                <!-- split (since-active basis, monthly): fee vs emission is pure unclaimed
+                 accrual; emissions are temporary (kept visible). Claimed harvests are
+                 realized income, counted separately, never folded into fees. -->
                 <span v-if="projSinceActive" class="proj-split">
-                    of which: {{ fmtUsd0(projSinceActive.feeAnnualUsd) }}/yr fees ·
-                    <em>{{ fmtUsd0(projSinceActive.emissionsAnnualUsd) }}/yr emissions</em><template
-                        v-if="projSinceActive.claimedAnnualUsd > 0"> · {{ fmtUsd0(projSinceActive.claimedAnnualUsd)
-                        }}/yr claimed</template>
+                    of which: {{ fmtUsd0(projSinceActive.feeMonthlyUsd) }} fees ·
+                    <em>{{ fmtUsd0(projSinceActive.emissionsMonthlyUsd) }} emissions</em><template
+                        v-if="projSinceActive.claimedMonthlyUsd > 0"> · {{ fmtUsd0(projSinceActive.claimedMonthlyUsd) }}
+                        claimed</template>
                 </span>
             </div>
         </div><!-- /pair-detail -->
@@ -564,7 +599,9 @@ const avgDays = computed(() => {
 
 .pair-metrics {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    /* wider min so cells fill the row on a broad card instead of leaving ragged
+       empty trailing columns; wraps to fewer-but-fuller columns on narrow views */
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 10px 16px;
     font-size: 13px;
     padding-bottom: 12px;
@@ -683,16 +720,11 @@ const avgDays = computed(() => {
     margin-right: 4px;
 }
 
-.proj-basis {
-    font-size: 10.5px;
-    color: var(--muted);
-    margin-left: auto;
-}
-
 .proj-split {
     flex-basis: 100%;
     font-size: 11px;
     color: var(--muted);
+    margin-top: 2px;
 }
 
 .proj-split em {

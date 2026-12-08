@@ -14,7 +14,7 @@ interface PosView {
     key: string; label: string; dex: string; id: string
     valueLabel: string; pnlLabel: string; pnlPos: boolean; pnlNeg: boolean
     aprLabel: string; hasApr: boolean; inRange: boolean; rangeLabel: string
-    feesLabel: string; emisLabel: string; claimedLabel: string; hasClaimed: boolean
+    feesLabel: string; hasFees: boolean; emisLabel: string; claimedLabel: string; hasClaimed: boolean
     hasComp: boolean; compLabel: string; hasQty: boolean; compQtyLabel: string
     hasEntry: boolean; entryCompLabel: string; entryQtyLabel: string; driftLabel: string
     pnlSplitLabel: string
@@ -73,7 +73,7 @@ defineProps<{ p: PosView; compact?: boolean }>()
         <div class="hlv-pos-stats subtle num">
             <span v-if="p.hasComp">comp {{ p.compLabel }}</span>
             <span v-if="p.hasQty">{{ p.compQtyLabel }}</span>
-            <span>fees {{ p.feesLabel }}</span>
+            <span v-if="p.hasFees">fees {{ p.feesLabel }}</span>
             <span v-if="p.emisLabel !== '—'">rewards {{ p.emisLabel }}</span>
             <span v-if="p.hasClaimed">claimed {{ p.claimedLabel }}</span>
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
