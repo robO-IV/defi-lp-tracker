@@ -6,9 +6,12 @@ import { useRebalanceStore } from '../stores/rebalanceStore'
  * browser localStorage. Lineage's book of record is the committed lineage.json,
  * which the Pi folds into history.json; this reads it back out.
  *
- * It fills the store ONLY when the store is otherwise empty (a true read-only
- * history context — the Pi page, or an app with no local ledger). It never
- * overwrites a live/local ledger, so a normal in-app session keeps its own events.
+ * PER-KEY MERGE (not all-or-nothing) — same fix as historyToClaims. The old guard
+ * ("seed only if the store is empty") meant a browser with STALE localStorage refused
+ * the committed ledger wholesale, so a lineage event that existed only in history.json
+ * (committed after that browser's last local write) never surfaced. Now we add only
+ * the events the store is MISSING and leave existing ones untouched (local stays
+ * authoritative for keys it already holds — never clobber an unexported local event).
  */
 
 // The lineage block shape in history.json (events map + export stamp).
@@ -17,15 +20,23 @@ export interface HistoryLineageBlock {
     exportedAt?: string | null
 }
 
-/** Seed rebalanceStore.events from the history lineage block, if the store is empty. */
+/**
+ * Merge the history lineage block into rebalanceStore.events, adding only keys the
+ * store doesn't already have. Existing keys are left as-is.
+ */
 export function seedLineageFromHistory(block: HistoryLineageBlock | undefined): void {
     if (!block || !block.events || typeof block.events !== 'object') return
+    const incoming = block.events as Record<string, unknown>
+    if (Object.keys(incoming).length === 0) return
     const store = useRebalanceStore()
-    // only seed a genuinely empty store — never clobber a live/local ledger
-    if (Object.keys(store.events).length > 0) return
-    const count = Object.keys(block.events).length
-    if (count === 0) return
-    // the events are the same RebalanceEvent shape the store holds; assign directly.
-    // Cast through unknown since the history JSON is loosely typed at the boundary.
-    store.events = block.events as typeof store.events
+    const current = store.events as Record<string, unknown>
+    let added = 0
+    const merged: Record<string, unknown> = { ...current }
+    for (const key of Object.keys(incoming)) {
+        if (!(key in merged)) {
+            merged[key] = incoming[key]
+            added++
+        }
+    }
+    if (added > 0) store.events = merged as typeof store.events
 }
