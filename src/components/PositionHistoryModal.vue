@@ -129,8 +129,17 @@ const chart = computed(() => {
     const principal = s[s.length - 1].principalUsd ?? null
 
     // ── PRIMARY panel range: value + total-return + the breakeven line all share it,
-    // so breakeven is always visible even if both lines sit above or below it.
+    // so breakeven is always visible even if both lines sit above or below it. The
+    // lineage target (principal + carried loss) sits above principal, so fold it in too
+    // or the target line + recovery rays would clip off the top of the panel.
     const topExtra = principal != null ? [principal] : []
+    if (principal != null) {
+        const evs = rebalance.lineageInto(p.value.chain, p.value.id)
+        if (evs.length > 0) {
+            const rec = rebalance.recoveryFor(p.value.chain, p.value.id, ownTotalReturnUsd.value)
+            if (rec && !rec.recovered) topExtra.push(principal + rec.targetUsd)
+        }
+    }
     const topR = rangeFor([...values, ...totalRet], topExtra)
 
     // ── SECONDARY panel: cumulative income + a forward projection at run-rate.
@@ -189,6 +198,9 @@ function buildReturn(
         incomePeakLabel: fmtUsd(Math.max(...income)),
         // shared x-axis geometry
         plotLeft: PAD_L, plotRight: W - PAD_R,
+        // exposed so the recovery-projection computed can draw top-panel SMAs/rays in the
+        // exact same range + x-extent as the return line (otherwise they'd misalign)
+        topRange: topR, projDays,
         // in-range day dots ride the VALUE line in the top panel
         dots: s.map((x, i) => ({
             x: xAt(i, n, projDays),
@@ -215,6 +227,148 @@ function buildReturn(
         first: s[0], last: s[s.length - 1],
     }
 }
+
+// ════════════════════════════════════════════════════════════════════════════════
+// RECOVERY / BREAKEVEN PROJECTION (top panel) — trailing SMAs of total-return drawn
+// over history, each continued forward as a dashed ray toward the breakeven target(s),
+// with forecast dates in a caption. Reported history + explicitly-projected forward,
+// per the projection-vs-reporting rule.
+//
+// Targets, both in the SAME absolute-dollar scale as the total-return line:
+//   • principal breakeven — total return reaches principal (position whole on its own).
+//   • lineage target = principal + carriedLoss — total return has climbed the carried
+//     loss above principal (the lineage is paid back). Sits above principal breakeven
+//     by exactly the carried amount; only present when the position has lineage.
+//
+// Adaptive window set by history age (Rob's rule):
+//   <7d  → ONE line: cumulative "so far" (no SMA window yet, just the trajectory).
+//   7–30d → TWO lines: 7d + 14d.
+//   >30d → THREE lines: 7d + 30d + cumulative (14d retires; cumulative earns the 3rd).
+// Each line: trailing SMA over history (reactive to slow/speed) + forward ray at that
+// window's run-rate daily income (value held flat — we don't model price).
+const MAX_PROJ_DAYS = 3650 // cap the forecast horizon (flat slope → no absurd date)
+
+const recoveryProjection = computed(() => {
+    const c = chart.value
+    const s = series.value
+    if (!c || s.length < 2) return null
+    const principal = s[s.length - 1].principalUsd ?? null
+    if (principal == null) return null
+
+    const n = s.length
+    const tsSec = s.map((x) => x.ts)
+    // same total-return basis as the chart's returnLine (value + cumulative income)
+    const totalRet = s.map((x) => x.valueUsd + cumulativeIncomeAt(x.ts, x.unclaimedFeesUsd + (x.unclaimedEmissionsUsd ?? 0)))
+    const histDays = Math.max(0.1, (tsSec[n - 1] - tsSec[0]) / 86400)
+    const lastRet = totalRet[n - 1]
+    const lastTs = tsSec[n - 1]
+
+    // targets in top-panel dollars
+    const principalTarget = principal
+    const lineageTargetUsd = lineage.value && !lineage.value.recovered
+        ? principal + (rebalance.recoveryFor(p.value.chain, p.value.id, ownTotalReturnUsd.value)?.targetUsd ?? 0)
+        : null
+
+    // ONE ray on the chart: cumulative — lifetime income ÷ age, the position's sustained
+    // pace and the confident "where I'm headed" anchor (matches the "since active"
+    // run-rate). A second 7d window is kept for the FORECAST CAPTION only (numbers, no
+    // line): on a lineage position both rays are shallow and far-out, so a second line
+    // overlaps the first — but the 7d date is still useful as a recent-pace read. `drawn`
+    // gates whether a window renders a ray; both appear in the caption.
+    type Win = { days: number; key: '7d' | 'cumulative'; label: string; drawn: boolean }
+    const windows: Win[] = histDays < 7
+        ? [{ days: 0, key: 'cumulative', label: 'so far', drawn: true }]
+        : [
+            { days: 0, key: 'cumulative', label: 'cumulative', drawn: true },
+            { days: 7, key: '7d', label: '7d', drawn: false },
+        ]
+
+    // The ray's target is the FARTHEST relevant line (lineage if present, else
+    // principal) — that's the one the recovery journey actually aims at.
+    const rayTarget = lineageTargetUsd ?? principalTarget
+    const projDays = c.projDays // forward x-extent shared with the chart (capped horizon)
+
+    const lines = windows.map((w) => {
+        // forward ray from TODAY's actual total return, sloped at this window's run-rate
+        // daily income (return grows by income; value held flat — we don't model price).
+        const rr = history.runRateFor(p.value.chain, p.value.id, principal, w.days)
+        const dailyIncome = rr && rr.annualUsd > 0 ? rr.annualUsd / 365 : 0
+
+        // days to reach the target at this slope (null if flat/unreachable, 0 if already there)
+        const daysToTarget = dailyIncome <= 0
+            ? null
+            : rayTarget - lastRet <= 0 ? 0 : (rayTarget - lastRet) / dailyIncome
+        const etaLabel = daysToTarget == null ? ''
+            : daysToTarget <= 0 ? 'now'
+                : daysToTarget > MAX_PROJ_DAYS ? ''
+                    : fmtDay(lastTs + daysToTarget * 86400)
+
+        // The ray is drawn over the CAPPED horizon (projDays). If the target is within the
+        // horizon, stop the ray AT the crossing (lands on the target line with a dot). If
+        // it's beyond, draw the full horizon and carry a "→ <date>" marker at the ray end
+        // pointing onward. This fixes the "running off to nowhere" read: the ray either
+        // lands on the target or is explicitly labeled with where it's heading.
+        let rayEndDays = projDays
+        let landsOnTarget = false
+        if (daysToTarget != null && daysToTarget > 0 && daysToTarget <= projDays) {
+            rayEndDays = daysToTarget
+            landsOnTarget = true
+        }
+        const rayEndV = dailyIncome > 0 ? lastRet + dailyIncome * rayEndDays : lastRet
+        const hasRay = dailyIncome > 0 && projDays > 0
+        const rayLine = hasRay
+            ? polyline([{ i: n - 1, v: lastRet }, { i: (n - 1) + rayEndDays, v: rayEndV }], n, c.topRange, TOP_T, TOP_H, projDays)
+            : ''
+        // end-point pixel coords for the label / crossing dot
+        const endX = xAt((n - 1) + rayEndDays, n, projDays)
+        const endY = yInPanel(rayEndV, c.topRange, TOP_T, TOP_H)
+
+        return {
+            key: w.key, label: w.label,
+            // only a `drawn` window with a real ray renders on the chart; the other rides in
+            // the caption only (its ETA still computed above).
+            hasRay: hasRay && w.drawn,
+            rayLine, endX, endY, landsOnTarget,
+            etaLabel,
+            endLabel: w.label, // on-chart tag is just the name; the date is in the caption
+        }
+    })
+
+    // anti-overlap: when two ray labels would sit within LBL_MIN_GAP px vertically (far
+    // targets → rays end at the same right-edge spot), nudge the lower ones down so the
+    // "7d"/"14d" tags stack cleanly instead of printing on top of each other.
+    const LBL_MIN_GAP = 11
+    const drawn = [...lines].filter((l) => l.hasRay).sort((a, b) => a.endY - b.endY)
+    const labelYs = new Map<string, number>()
+    let prevY = -Infinity
+    for (const l of drawn) {
+        let y = l.endY - 5
+        if (y - prevY < LBL_MIN_GAP) y = prevY + LBL_MIN_GAP
+        labelYs.set(l.key, y)
+        prevY = y
+    }
+    const linesWithLabel = lines.map((l) => ({ ...l, labelY: labelYs.get(l.key) ?? l.endY - 5 }))
+
+    return {
+        lines: linesWithLabel,
+        hasLineage: lineageTargetUsd != null,
+        targetLabelText: lineageTargetUsd != null ? 'lineage' : 'breakeven',
+        principalY: yInPanel(principalTarget, c.topRange, TOP_T, TOP_H),
+        lineageY: lineageTargetUsd != null ? yInPanel(lineageTargetUsd, c.topRange, TOP_T, TOP_H) : null,
+        lineageTargetLabel: lineageTargetUsd != null ? fmtUsd(lineageTargetUsd) : '',
+    }
+})
+
+// Forecast caption — per-window projected breakeven date(s), built as finished
+// strings so the template stays free of multiline interpolation. Shows the lineage
+// date when the position has lineage, else the own-principal date. Lines whose ray
+// can't reach a target (flat/negative yield) are shown as "—".
+const forecastCaption = computed(() => {
+    const rp = recoveryProjection.value
+    if (!rp) return null
+    const items = rp.lines.map((ln) => ({ key: ln.key, label: ln.label, eta: ln.etaLabel || '—' }))
+    return { toTarget: rp.targetLabelText, items }
+})
 
 // ── crosshair hover ── a styled guide + per-line dots + a themed tooltip (NOT a
 // native SVG <title>). On pointer move we map the mouse x (in viewBox units) to
@@ -383,8 +537,30 @@ const lineage = computed(() => {
                     <template v-if="chart.breakevenY != null">
                         <line :x1="chart.plotLeft" :y1="chart.breakevenY" :x2="chart.plotRight" :y2="chart.breakevenY"
                             class="hm-breakeven" />
-                        <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
+                        <text :x="chart.plotLeft + 4" :y="chart.breakevenY - 4" text-anchor="start"
                             class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
+                    </template>
+                    <!-- ── recovery / breakeven projection ── lineage target line (principal +
+               carried loss) + one forward ray per window toward the target. Each ray
+               either LANDS on the target (dot + date near it) or, if the target is
+               beyond the capped horizon, ends with a "window → date" marker pointing
+               onward. Drawn under the actual return line so it stays on top. Target
+               labels sit on the LEFT to avoid colliding with the lines on the right. -->
+                    <template v-if="recoveryProjection">
+                        <template v-if="recoveryProjection.lineageY != null">
+                            <line :x1="chart.plotLeft" :y1="recoveryProjection.lineageY" :x2="chart.plotRight"
+                                :y2="recoveryProjection.lineageY" class="hm-lineage-target" />
+                            <text :x="chart.plotLeft + 4" :y="recoveryProjection.lineageY - 4" text-anchor="start"
+                                class="hm-lineage-label">lineage {{ recoveryProjection.lineageTargetLabel }}</text>
+                        </template>
+                        <template v-for="ln in recoveryProjection.lines" :key="ln.key">
+                            <polyline v-if="ln.hasRay" :points="ln.rayLine" class="hm-ray"
+                                :class="`hm-ray-${ln.key}`" />
+                            <circle v-if="ln.hasRay && ln.landsOnTarget" :cx="ln.endX" :cy="ln.endY" r="3"
+                                class="hm-ray-dot" :class="`hm-ray-${ln.key}`" />
+                            <text v-if="ln.hasRay" :x="ln.endX - 3" :y="ln.labelY" text-anchor="end"
+                                class="hm-ray-label" :class="`hm-ray-lbl-${ln.key}`">{{ ln.endLabel }}</text>
+                        </template>
                     </template>
                     <polyline :points="chart.valueLine" class="hm-line-value" />
                     <polyline :points="chart.returnLine" class="hm-line-return" />
@@ -446,6 +622,16 @@ const lineage = computed(() => {
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
                     <span class="hm-basis">{{ facts.sourceLabel }}</span>
+                </div>
+
+                <!-- forecast caption: projected date each window reaches the target, at its
+             current run-rate (income only — price moves can beat it) -->
+                <div v-if="forecastCaption" class="hm-forecast subtle">
+                    <span class="hm-forecast-label">Projected {{ forecastCaption.toTarget }}</span>
+                    <span v-for="it in forecastCaption.items" :key="it.label" class="hm-forecast-item">
+                        <b :class="`hm-ray-lbl-${it.key}`">{{ it.label }}</b> {{ it.eta }}
+                    </span>
+                    <span class="hm-forecast-note">at current rate</span>
                 </div>
 
                 <div class="hm-facts">
@@ -617,6 +803,107 @@ const lineage = computed(() => {
     font-size: 9px;
     fill: var(--muted);
     opacity: 0.8;
+}
+
+/* lineage target (principal + carried loss) — gold, distinct from the grey principal
+   breakeven, since this is the lineage-recovery finish line */
+.hm-lineage-target {
+    stroke: var(--gold);
+    stroke-width: 1;
+    stroke-dasharray: 4 3;
+    opacity: 0.6;
+}
+
+.hm-lineage-label {
+    font-size: 9px;
+    fill: var(--gold);
+    opacity: 0.9;
+}
+
+/* forward projection rays — TWO lines that say different things. Dashed (projected,
+   not observed). Cumulative is the CONFIDENT anchor (solid blue, heavier); 7d is the
+   recent-pace read (amber, lighter) — its divergence from cumulative shows accel/decel.
+   A small end-label names each. */
+.hm-ray {
+    fill: none;
+    stroke-dasharray: 4 3;
+}
+
+.hm-ray-cumulative {
+    stroke: #85B7EB;
+    stroke-width: 1.5;
+    opacity: 0.9;
+}
+
+/* anchor */
+.hm-ray-7d {
+    stroke: #BA7517;
+    stroke-width: 1.25;
+    opacity: 0.8;
+}
+
+/* recent */
+.hm-ray-dot {
+    stroke: none;
+}
+
+.hm-ray-dot.hm-ray-cumulative {
+    fill: #85B7EB;
+}
+
+.hm-ray-dot.hm-ray-7d {
+    fill: #BA7517;
+}
+
+.hm-ray-label {
+    font-size: 8.5px;
+    font-weight: 600;
+}
+
+.hm-ray-lbl-cumulative {
+    fill: #85B7EB;
+}
+
+.hm-ray-lbl-7d {
+    fill: #BA7517;
+}
+
+.hm-forecast {
+    display: flex;
+    gap: 12px;
+    margin-top: 4px;
+    font-size: 10.5px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.hm-forecast-label {
+    color: var(--gold);
+    opacity: 0.9;
+}
+
+.hm-forecast-item {
+    color: var(--muted);
+}
+
+.hm-forecast-item b {
+    font-weight: 600;
+}
+
+/* caption window labels, colored to match their ray (HTML context → color, since the
+   .hm-ray-lbl-* rules above set SVG fill) */
+.hm-forecast-item b.hm-ray-lbl-cumulative {
+    color: #85B7EB;
+}
+
+.hm-forecast-item b.hm-ray-lbl-7d {
+    color: #BA7517;
+}
+
+.hm-forecast-note {
+    color: var(--muted);
+    opacity: 0.6;
+    font-style: italic;
 }
 
 /* bottom panel: income solid green; projection the same green, dotted, forward */
