@@ -645,7 +645,10 @@ const fmtApr = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
 const fmtMo = (n: number) => fmtUsd0(n) + '/mo'
 const moDefault = (t: PairType) => fmtMo(catY(t).mo30)
 const moHover = (t: PairType) => `7d ${fmtMo(catY(t).mo7)} · 14d ${fmtMo(catY(t).mo14)} · 30d ${fmtMo(catY(t).mo30)}`
-const fmtCorr = (t: PairType) => { const c = catY(t).correlation; return c == null ? 'soon' : c.toFixed(2) }
+// correlation isn't computed in the standalone history view (its snapshot items carry
+// token symbols, not addresses, and correlation needs live price fetches by address).
+// It shows in the live app; here the slot stays a placeholder.
+const fmtCorr = (t: PairType) => { const c = catY(t).correlation; return c == null ? '—' : (c >= 0 ? '+' : '') + c.toFixed(2) }
 const fmtPct0 = (n: number) => n.toFixed(0) + '%'
 // finished count label (built in script so the template interpolation stays a bare
 // call — avoids the multiline-string-in-{{}} SFC parse hazard)

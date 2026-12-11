@@ -24,6 +24,9 @@ const CG = readEnv('VITE_CG_BASE') ?? '/cg-api'
 const LS_KEY = 'lp-tracker:price-cache:v1'
 
 const mem = new Map<string, number>()
+// daily-series cache for correlation (keyed token+window+day; in-memory, refetched once
+// per UTC day). Declared here with the forward type; DailyPrice is defined below.
+const seriesMem = new Map<string, { ts: number; price: number }[]>()
 // hydrate persisted historical prices
 try {
   const stored = JSON.parse(localStorage.getItem(LS_KEY) ?? '{}') as Record<string, number>
@@ -173,5 +176,53 @@ export async function getHistoricalPrice(
     return price
   } catch {
     return null
+  }
+}
+
+/** One daily close: unix-seconds day-start + USD price. */
+export interface DailyPrice { ts: number; price: number }
+
+/**
+ * getHistoricalPriceSeries — N days of daily USD closes for a token, for correlation.
+ * One market_chart/range call over the window (CoinGecko returns hourly for ≤90d; we
+ * downsample to ONE point per UTC day = the last point of each day). Cached per
+ * token+window-day so repeated correlation computes don't re-fetch. Returns [] on
+ * failure (caller treats as "no data" → correlation null). No symbol-id fallback here
+ * (the range endpoint is the reliable path; a token without it simply won't score).
+ */
+export async function getHistoricalPriceSeries(
+  chain: ChainKey,
+  tokenAddress: string,
+  days: number,
+): Promise<DailyPrice[]> {
+  const platform = CHAINS[chain].coingeckoPlatform
+  const addr = tokenAddress.toLowerCase()
+  const now = Math.floor(Date.now() / 1000)
+  const from = now - days * 86400
+  // cache key bucketed to the current UTC day so a day's series is fetched once
+  const dayBucket = Math.floor(now / 86400)
+  const cacheKey = `histseries:${platform}:${addr}:${days}:${dayBucket}`
+  const cached = seriesMem.get(cacheKey)
+  if (cached) return cached
+
+  try {
+    const data = await cgGet<{ prices: [number, number][] }>(
+      `/coins/${platform}/contract/${addr}/market_chart/range`,
+      { vs_currency: 'usd', from: String(from), to: String(now) },
+    )
+    if (!data.prices?.length) return []
+    // downsample to one point per UTC day — keep the LAST price seen each day (close)
+    const byDay = new Map<number, number>()
+    for (const [ms, price] of data.prices) {
+      const day = Math.floor(ms / 1000 / 86400)
+      byDay.set(day, price) // later points overwrite → last = close
+    }
+    const series: DailyPrice[] = [...byDay.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([day, price]) => ({ ts: day * 86400, price }))
+    seriesMem.set(cacheKey, series)
+    return series
+  } catch {
+    return []
   }
 }

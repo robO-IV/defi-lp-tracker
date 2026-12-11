@@ -9,6 +9,7 @@ import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
 import { useCategoryStore } from './categoryStore'
 import type { PairType } from './categoryStore'
+import { useCorrelationStore } from './correlationStore'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 import { usePositionHistoryStore } from './positionHistoryStore'
 import { buildEnrichedPositions } from '../services/buildEnrichedPositions'
@@ -44,6 +45,8 @@ export interface CategoryPair {
   label: string  // "PHAR/WAVAX"
   usd: number
   pct: number    // % of the category's total value
+  correlation: number | null       // Pearson of the pair's token returns (null while loading)
+  correlationBuilding: boolean      // true when too few days of history yet
 }
 
 /**
@@ -645,6 +648,7 @@ export const usePositionsStore = defineStore('positions', {
     } {
       const cats = useCategoryStore()
       const hist = usePositionHistoryStore()
+      const corr = useCorrelationStore()
       const order: PairType[] = ['safe-yield', 'cashflow', 'correlation']
 
       const claims = useClaimsStore()
@@ -674,8 +678,9 @@ export const usePositionsStore = defineStore('positions', {
       const posCountByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
       const pairKeysByCat = new Map<PairType, Set<string>>(order.map((t) => [t, new Set()]))
       // per-pair value within each category — the sub-breakdown shown in the tile
-      // (pair name + its % share of the category). Keyed by the same distinct-pair key.
-      const pairAggByCat = new Map<PairType, Map<string, { label: string; usd: number }>>(
+      // (pair name + % share + correlation). Keyed by the distinct-pair key; carries the
+      // two token addresses so correlation can be looked up (correlation is per token pair).
+      const pairAggByCat = new Map<PairType, Map<string, { label: string; usd: number; chain: ChainKey; addr0: string; addr1: string }>>(
         order.map((t) => [t, new Map()]),
       )
 
@@ -694,7 +699,10 @@ export const usePositionsStore = defineStore('positions', {
         const pm = pairAggByCat.get(t)!
         const existing = pm.get(pairKey)
         if (existing) existing.usd += v
-        else pm.set(pairKey, { label: `${a}/${b}`, usd: v })
+        else pm.set(pairKey, {
+          label: `${a}/${b}`, usd: v, chain: p.chain,
+          addr0: p.pool.token0.address, addr1: p.pool.token1.address,
+        })
         // PnL + total return (only for positions with a known principal)
         if (p.principalUsd != null && p.principalUsd > 0) {
           const pnl = v - p.principalUsd
@@ -742,11 +750,27 @@ export const usePositionsStore = defineStore('positions', {
       const yieldByCat = Object.fromEntries(order.map((t): [PairType, CategoryYield] => {
         const principal = principalByCat.get(t) ?? 0
         const annual = annualByCat.get(t) ?? 0
-        // per-pair sub-breakdown: name + value + % share of the category, biggest first
+        // per-pair sub-breakdown: name + value + % share + correlation, biggest first.
+        // Correlation is read from the reactive correlation store (null until it loads).
         const catUsd = totalMap.get(t) ?? 0
         const pairs = [...(pairAggByCat.get(t) ?? new Map()).values()]
-          .map((pr) => ({ label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0 }))
+          .map((pr) => {
+            const corrRes = corr.scoreFor(pr.chain, pr.addr0, pr.addr1)
+            return {
+              label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0,
+              correlation: corrRes?.score ?? null,
+              correlationBuilding: corrRes?.building ?? false,
+            }
+          })
           .sort((x, y) => y.usd - x.usd)
+        // category blended correlation = Σ(pair score × pair value-share), over pairs
+        // that have a resolved score. Renormalized to the scored subset so a still-loading
+        // pair doesn't drag the blend toward zero.
+        let blendNum = 0, blendDen = 0
+        for (const pr of pairs) {
+          if (pr.correlation != null) { blendNum += pr.correlation * pr.usd; blendDen += pr.usd }
+        }
+        const blendedCorrelation = blendDen > 0 ? blendNum / blendDen : null
         return [t, {
           aprPct: principal > 0 ? (annual / principal) * 100 : null,
           mo7: mo7ByCat.get(t) ?? 0,
@@ -763,9 +787,9 @@ export const usePositionsStore = defineStore('positions', {
             ? ((pnlByCat.get(t) ?? 0) / (pnlPrincipalByCat.get(t) ?? 1)) * 100 : null,
           totalReturnPct: (pnlPrincipalByCat.get(t) ?? 0) > 0
             ? ((retByCat.get(t) ?? 0) / (pnlPrincipalByCat.get(t) ?? 1)) * 100 : null,
-          // correlation score + delta — RESERVED for Phase 2; null renders as a
-          // "soon" placeholder so the layout slot exists now.
-          correlation: null,
+          // category blended correlation = Σ(pair score × value-share). null while the
+          // pairs' scores load. correlationDelta stays reserved (trend pass).
+          correlation: blendedCorrelation,
           correlationDelta: null,
         }]
       })) as Record<PairType, CategoryYield>
@@ -826,6 +850,26 @@ export const usePositionsStore = defineStore('positions', {
   },
 
   actions: {
+    /**
+     * primeCorrelations — kick off correlation fetches for every distinct token pair in
+     * the portfolio. The categoryWeights getter READS scores reactively; this is what
+     * populates them. Idempotent + dedup-guarded in the correlation store, so it's safe
+     * to call on mount / after a refresh.
+     */
+    primeCorrelations() {
+      const corr = useCorrelationStore()
+      const seen = new Set<string>()
+      const pairs: { chain: ChainKey; a: string; b: string }[] = []
+      for (const p of this.positions) {
+        const a = p.pool.token0.address, b = p.pool.token1.address
+        const [lo, hi] = [a.toLowerCase(), b.toLowerCase()].sort()
+        const key = `${p.chain}:${lo}:${hi}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        pairs.push({ chain: p.chain, a, b })
+      }
+      corr.ensureMany(pairs)
+    },
     async refresh() {
       const wallet = useWalletStore()
       const prices = usePriceStore()
@@ -874,6 +918,9 @@ export const usePositionsStore = defineStore('positions', {
           .sort((a, b) => (b.currentValueUsd ?? 0) - (a.currentValueUsd ?? 0))
         this.lastRefresh = new Date()
         console.info('[refresh] LP done', this.positions)
+        // kick off correlation fetches for the portfolio's token pairs (reactive;
+        // categoryWeights reads the scores as they land)
+        this.primeCorrelations()
 
         // stamp the in-range clock for each position (position memory across
         // refreshes — powers the out-of-range heat decay, claim-independent)

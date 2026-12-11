@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import { useRebalanceStore } from '../stores/rebalanceStore'
@@ -252,12 +252,19 @@ const moHover = (t: PairType) => {
     const y = catYield(t)
     return `7d ${fmtMo(y.mo7)} · 14d ${fmtMo(y.mo14)} · 30d ${fmtMo(y.mo30)}`
 }
-// correlation score + delta (Phase 2 — null → "soon"). Shown in the legend for columns
-// wide enough and in the tiles.
+// correlation score. The category tile shows the blended score (Σ pair score × share);
+// null while the pair fetches are still loading → "…". Per-pair scores show in the
+// breakdown. (correlationDelta/trend is the next pass.)
 const fmtCorr = (t: PairType) => {
     const c = catYield(t).correlation
-    return c == null ? 'soon' : c.toFixed(2)
+    return c == null ? '…' : (c >= 0 ? '+' : '') + c.toFixed(2)
 }
+const fmtPairCorr = (c: number | null, building: boolean) =>
+    building ? 'building' : c == null ? '…' : (c >= 0 ? '+' : '') + c.toFixed(2)
+// prime correlation fetches once positions exist (covers both live refresh and a
+// history-restore that populated the store without a refresh call)
+onMounted(() => { if (positions.positions.length) positions.primeCorrelations() })
+watch(() => positions.positions.length, (n) => { if (n) positions.primeCorrelations() })
 // finished count label (built in script so the template interpolation stays a bare
 // call — avoids the multiline-string-in-{{}} SFC parse hazard)
 const countsLabel = (t: PairType) => {
@@ -390,6 +397,9 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         <div v-if="catYield(b.type).pairs.length" class="cat-tile-pairs">
                             <span v-for="pr in catYield(b.type).pairs" :key="pr.label" class="ct-pair">
                                 <span class="ct-pair-name">{{ pr.label }}</span>
+                                <span class="ct-pair-corr num"
+                                    :title="`correlation of ${pr.label} token returns (30d)`">ρ {{
+                                        fmtPairCorr(pr.correlation, pr.correlationBuilding) }}</span>
                                 <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
                             </span>
                         </div>
@@ -1536,11 +1546,21 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+}
+
+.ct-pair-corr {
+    color: var(--muted);
+    flex-shrink: 0;
+    font-size: 11px;
 }
 
 .ct-pair-pct {
     color: var(--muted);
     flex-shrink: 0;
+    min-width: 32px;
+    text-align: right;
 }
 
 .cat-tile-ret {

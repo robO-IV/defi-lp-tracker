@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import type { PairStrategy, PairTier } from '../stores/positionsStore'
 import type { LPPosition } from '../types/positions'
 import LPPositionCard from './LPPositionCard.vue'
@@ -8,6 +8,7 @@ import Sparkline from './Sparkline.vue'
 import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useCategoryStore } from '../stores/categoryStore'
+import { useCorrelationStore } from '../stores/correlationStore'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 
 const props = defineProps<{ strategy: PairStrategy }>()
@@ -30,6 +31,24 @@ const catNote = computed(() => pairTypeInfo(catType.value).note)
 
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
+
+// pair correlation (Pearson of the two tokens' returns, 30d). One pair → one score.
+// NOTE: declared AFTER allPositions — the immediate watch below reads it during setup,
+// so allPositions must already exist (else a temporal-dead-zone ReferenceError).
+const correlation = useCorrelationStore()
+const corrTokens = computed(() => {
+    const rep = allPositions.value[0]
+    return rep ? { chain: rep.chain, a: rep.pool.token0.address, b: rep.pool.token1.address } : null
+})
+watch(corrTokens, (t) => { if (t) correlation.ensure(t.chain, t.a, t.b) }, { immediate: true })
+const corrResult = computed(() =>
+    corrTokens.value ? correlation.scoreFor(corrTokens.value.chain, corrTokens.value.a, corrTokens.value.b) : null)
+const corrLabel = computed(() => {
+    const r = corrResult.value
+    if (!r) return '…'
+    if (r.building) return 'building'
+    return r.score == null ? '—' : (r.score >= 0 ? '+' : '') + r.score.toFixed(2)
+})
 
 // ── detail collapse: the headline scan row is always visible; the deep metrics /
 // history / projection / variants live behind the caret. The pair card is the
@@ -259,6 +278,8 @@ const avgDays = computed(() => {
                 <div class="pair-head">
                     <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
                     <span class="cat-tag" :class="`cat-${catType}`" :title="catNote">{{ catShort }}</span>
+                    <span class="corr-tag" title="correlation of the pair's token returns (30d)">ρ {{ corrLabel
+                        }}</span>
                     <span class="pos-count num">{{ s.positionCount }} pos</span>
                     <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
                 </div>
@@ -627,6 +648,15 @@ const avgDays = computed(() => {
 .cat-tag.cat-correlation {
     color: #85B7EB;
     border-color: color-mix(in srgb, #85B7EB 45%, var(--line));
+}
+
+.corr-tag {
+    font-size: 11px;
+    padding: 1px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
 }
 
 .variant-count {
