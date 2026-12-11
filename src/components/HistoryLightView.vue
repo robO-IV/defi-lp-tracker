@@ -10,6 +10,8 @@ import { seedCategoriesFromHistory } from '../services/historyToCategories'
 import { type ObserveItem, usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useCategoryStore } from '../stores/categoryStore'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
+import CategoryHistoryModal from './CategoryHistoryModal.vue'
+import type { PositionGroup } from '../stores/positionsStore'
 import type { ChainKey } from '../config/contracts'
 
 /**
@@ -525,6 +527,8 @@ interface HCatYield {
     aprPct: number | null; mo7: number; mo14: number; mo30: number
     positionCount: number; pairCount: number
     pairs: { label: string; usd: number; pct: number }[]
+    pnlUsd: number | null; totalReturnUsd: number | null
+    pnlPct: number | null; totalReturnPct: number | null
     correlation: number | null
 }
 const CAT_ORDER: PairType[] = ['safe-yield', 'cashflow', 'correlation']
@@ -546,6 +550,10 @@ const categoryWeights = computed(() => {
     const pairAgg = new Map<PairType, Map<string, { label: string; usd: number }>>(
         CAT_ORDER.map((t) => [t, new Map()]),
     )
+    // PnL + total return accumulators (only positions with a known principal)
+    const pnlByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const retByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const pnlPrincByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     let totalUsd = 0, inRangeUsd = 0
 
     for (const it of items) {
@@ -564,6 +572,19 @@ const categoryWeights = computed(() => {
 
         const unlocked = posHistory.heatState(it.chain, it.id).unlocked
         if (unlocked && it.inRange) { inMap.set(t, (inMap.get(t) ?? 0) + v); inRangeUsd += v }
+
+        // PnL + total return (positions with a known principal). income = unclaimed fees +
+        // unclaimed emissions + claimed (one-home rule: claims absorbed into a lineage
+        // source are suppressed, matching the per-position cards).
+        if (it.principalUsd != null && it.principalUsd > 0) {
+            const pnl = v - it.principalUsd
+            const absorbed = lineageSourceKeys.value.has(`${it.chain}:${it.id}`)
+            const claimed = absorbed ? 0 : claims.totalFor(it.chain as ChainKey, it.id)
+            const income = (it.unclaimedFeesUsd ?? 0) + (it.unclaimedEmissionsUsd ?? 0) + claimed
+            pnlByCat.set(t, (pnlByCat.get(t) ?? 0) + pnl)
+            retByCat.set(t, (retByCat.get(t) ?? 0) + pnl + income)
+            pnlPrincByCat.set(t, (pnlPrincByCat.get(t) ?? 0) + it.principalUsd)
+        }
 
         const principal = it.principalUsd ?? null
         const rr0 = posHistory.runRateFor(it.chain, it.id, principal, 0)
@@ -589,11 +610,17 @@ const categoryWeights = computed(() => {
         const pairs = [...(pairAgg.get(t) ?? new Map()).values()]
             .map((pr) => ({ label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0 }))
             .sort((x, y) => y.usd - x.usd)
+        const princ = pnlPrincByCat.get(t) ?? 0
         return [t, {
             aprPct: principal > 0 ? (annual / principal) * 100 : null,
             mo7: mo7.get(t) ?? 0, mo14: mo14.get(t) ?? 0, mo30: mo30.get(t) ?? 0,
             positionCount: posCount.get(t) ?? 0, pairCount: (pairAgg.get(t) ?? new Map()).size,
-            pairs, correlation: null,
+            pairs,
+            pnlUsd: princ > 0 ? (pnlByCat.get(t) ?? 0) : null,
+            totalReturnUsd: princ > 0 ? (retByCat.get(t) ?? 0) : null,
+            pnlPct: princ > 0 ? ((pnlByCat.get(t) ?? 0) / princ) * 100 : null,
+            totalReturnPct: princ > 0 ? ((retByCat.get(t) ?? 0) / princ) * 100 : null,
+            correlation: null,
         }]
     })) as Record<PairType, HCatYield>
 
@@ -625,6 +652,45 @@ const fmtPct0 = (n: number) => n.toFixed(0) + '%'
 const countsLabel = (t: PairType) => {
     const y = catY(t)
     return `${y.positionCount} pos · ${y.pairCount} ${y.pairCount === 1 ? 'pair' : 'pairs'}`
+}
+const fmtSigned = (n: number | null) => (n == null ? '—' : (n >= 0 ? '+' : '−') + fmtUsd0(Math.abs(n)))
+const fmtSignedPct = (n: number | null) => (n == null ? '' : (n >= 0 ? '+' : '−') + Math.abs(n).toFixed(1) + '%')
+const retClass = (n: number | null) => (n == null ? '' : n >= 0 ? 'pos' : 'neg')
+
+// category history chart — builds a PositionGroup from the latest day's items in this
+// category, then opens the shared CategoryHistoryModal (same chart as the live app).
+const catChartGroup = ref<PositionGroup | null>(null)
+const CAT_LABEL: Record<PairType, string> = {
+    'safe-yield': 'Safe yield category', cashflow: 'Cashflow category', correlation: 'Correlation category',
+}
+function openCatChart(t: PairType) {
+    const items = (latestDay.value?.items ?? []).filter((it) => {
+        const [s0, s1] = symbolsOf(it)
+        return (it.valueUsd ?? 0) > 0 && categories.categoryFor(it.chain as ChainKey, it.id, s0, s1) === t
+    })
+    if (!items.length) { catChartGroup.value = null; return }
+    let value = 0, principal = 0, income = 0, inUsd = 0, denom = 0
+    for (const it of items) {
+        const v = it.valueUsd ?? 0
+        value += v
+        if (it.principalUsd != null) principal += it.principalUsd
+        const absorbed = lineageSourceKeys.value.has(`${it.chain}:${it.id}`)
+        income += (it.unclaimedFeesUsd ?? 0) + (it.unclaimedEmissionsUsd ?? 0)
+            + (absorbed ? 0 : claims.totalFor(it.chain as ChainKey, it.id))
+        if (it.inRange) inUsd += v
+        denom += v
+    }
+    const totalRet = value - principal + income
+    catChartGroup.value = {
+        label: CAT_LABEL[t],
+        keys: items.map((it) => ({ chain: it.chain as ChainKey, id: it.id })),
+        principalUsd: principal,
+        currentValueUsd: value,
+        totalReturnPct: principal > 0 ? (totalRet / principal) * 100 : null,
+        unclaimedPlusRewardsUsd: items.reduce((sum, it) => sum + (it.unclaimedFeesUsd ?? 0) + (it.unclaimedEmissionsUsd ?? 0), 0),
+        pctInRange: denom > 0 ? (inUsd / denom) * 100 : null,
+        positionCount: items.length,
+    }
 }
 
 // portfolio totals (latest day)
@@ -866,12 +932,27 @@ const syncedLabel = computed(() => {
                                 <div class="ct-head-val">
                                     <span class="cat-tile-val num">{{ fmtUsd0(b.usd) }}</span>
                                     <span class="cat-tile-pct num">{{ fmtPct0(b.pct) }}</span>
+                                    <button class="ct-chart-btn" @click="openCatChart(b.type)"
+                                        :title="`Chart ${CAT_SHORT[b.type]} history + path to breakeven`">chart</button>
                                 </div>
                             </div>
                             <div v-if="catY(b.type).pairs.length" class="cat-tile-pairs">
                                 <span v-for="pr in catY(b.type).pairs" :key="pr.label" class="ct-pair">
                                     <span class="ct-pair-name">{{ pr.label }}</span>
                                     <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
+                                </span>
+                            </div>
+                            <div v-if="catY(b.type).totalReturnUsd != null" class="cat-tile-ret num">
+                                <span class="ct-ret-item">
+                                    <span class="ct-ret-k">Total return</span>
+                                    <span :class="retClass(catY(b.type).totalReturnUsd)">{{
+                                        fmtSigned(catY(b.type).totalReturnUsd) }}
+                                        <i class="ct-ret-pct">{{ fmtSignedPct(catY(b.type).totalReturnPct) }}</i></span>
+                                </span>
+                                <span class="ct-ret-item">
+                                    <span class="ct-ret-k">Capital P&amp;L</span>
+                                    <span :class="retClass(catY(b.type).pnlUsd)">{{ fmtSigned(catY(b.type).pnlUsd)
+                                        }}</span>
                                 </span>
                             </div>
                             <div class="cat-tile-yield num">
@@ -1009,6 +1090,9 @@ const syncedLabel = computed(() => {
                 No live data — open the full app to refresh.
             </p>
         </template>
+
+        <!-- category history chart (breakeven path), opened from a tile's "chart" button -->
+        <CategoryHistoryModal v-if="catChartGroup" :group="catChartGroup" @close="catChartGroup = null" />
     </div>
 </template>
 
@@ -1656,6 +1740,23 @@ const syncedLabel = computed(() => {
     color: var(--muted);
 }
 
+.ct-chart-btn {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.ct-chart-btn:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
 .cat-tile-pairs {
     display: flex;
     flex-direction: column;
@@ -1680,6 +1781,39 @@ const syncedLabel = computed(() => {
 .ct-pair-pct {
     color: var(--muted);
     flex-shrink: 0;
+}
+
+.cat-tile-ret {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+}
+
+.ct-ret-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.ct-ret-k {
+    color: var(--muted);
+}
+
+.ct-ret-pct {
+    font-style: normal;
+    font-size: 11px;
+    margin-left: 4px;
+    opacity: 0.85;
+}
+
+.cat-tile-ret .pos {
+    color: var(--green);
+}
+
+.cat-tile-ret .neg {
+    color: var(--red);
 }
 
 .cat-tile-yield {

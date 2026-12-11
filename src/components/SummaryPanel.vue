@@ -219,7 +219,13 @@ const dexTierOpen = ref(false)
 // full composition (all positions). Categories come from categoryStore (override else
 // auto-classify), so live + history-restore agree.
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
+import CategoryHistoryModal from './CategoryHistoryModal.vue'
+import type { PositionGroup } from '../stores/positionsStore'
 const catOpen = ref(false)
+// category chart modal — opens the category-scoped breakeven chart (same engine as
+// the pair modal, summed across the category's positions)
+const catChartGroup = ref<PositionGroup | null>(null)
+function openCatChart(t: PairType) { catChartGroup.value = positions.categoryGroupFor(t) }
 const cw = computed(() => positions.categoryWeights)
 const CAT_SHORT: Record<PairType, string> = {
     'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
@@ -258,6 +264,10 @@ const countsLabel = (t: PairType) => {
     const y = catYield(t)
     return `${y.positionCount} pos · ${y.pairCount} ${y.pairCount === 1 ? 'pair' : 'pairs'}`
 }
+// signed PnL / return formatters + red/green class
+const fmtSigned = (n: number | null) => (n == null ? '—' : (n >= 0 ? '+' : '−') + fmtUsd0(Math.abs(n)))
+const fmtSignedPct = (n: number | null) => (n == null ? '' : (n >= 0 ? '+' : '−') + Math.abs(n).toFixed(1) + '%')
+const retClass = (n: number | null) => (n == null ? '' : n >= 0 ? 'pos' : 'neg')
 
 // (Removed: truncateAddr / poolExplorerUrl / copyAddr / copiedAddr — dead code left
 // over from the old per-pool tier, which no longer renders. They were unused.)
@@ -372,6 +382,8 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                             <div class="ct-head-val">
                                 <span class="cat-tile-val num">{{ fmtUsd0(b.usd) }}</span>
                                 <span class="cat-tile-pct num">{{ fmtPct0(b.pct) }}</span>
+                                <button class="ct-chart-btn" @click="openCatChart(b.type)"
+                                    :title="`Chart ${CAT_SHORT[b.type]} history + path to breakeven`">chart</button>
                             </div>
                         </div>
                         <!-- the pairs in this category: name + % share, biggest first -->
@@ -379,6 +391,20 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                             <span v-for="pr in catYield(b.type).pairs" :key="pr.label" class="ct-pair">
                                 <span class="ct-pair-name">{{ pr.label }}</span>
                                 <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
+                            </span>
+                        </div>
+                        <!-- PnL + total return (summed per category, % vs principal) -->
+                        <div v-if="catYield(b.type).totalReturnUsd != null" class="cat-tile-ret num">
+                            <span class="ct-ret-item">
+                                <span class="ct-ret-k">Total return</span>
+                                <span :class="retClass(catYield(b.type).totalReturnUsd)">{{
+                                    fmtSigned(catYield(b.type).totalReturnUsd) }}
+                                    <i class="ct-ret-pct">{{ fmtSignedPct(catYield(b.type).totalReturnPct) }}</i></span>
+                            </span>
+                            <span class="ct-ret-item">
+                                <span class="ct-ret-k">Capital P&amp;L</span>
+                                <span :class="retClass(catYield(b.type).pnlUsd)">{{ fmtSigned(catYield(b.type).pnlUsd)
+                                    }}</span>
                             </span>
                         </div>
                         <!-- yield row: aggregated APR + $/mo (30d default, 7/14 on hover) -->
@@ -579,6 +605,9 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 </div>
             </div>
         </div>
+
+        <!-- category history chart (breakeven path), opened from a tile's "chart" button -->
+        <CategoryHistoryModal v-if="catChartGroup" :group="catChartGroup" @close="catChartGroup = null" />
     </section>
 </template>
 
@@ -1470,6 +1499,23 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     color: var(--muted);
 }
 
+.ct-chart-btn {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.ct-chart-btn:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
 /* the pairs making up the category — name + % share, one per row */
 .cat-tile-pairs {
     display: flex;
@@ -1497,11 +1543,45 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     flex-shrink: 0;
 }
 
+.cat-tile-ret {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+}
+
+.ct-ret-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.ct-ret-k {
+    color: var(--muted);
+}
+
+.ct-ret-pct {
+    font-style: normal;
+    font-size: 11px;
+    margin-left: 4px;
+    opacity: 0.85;
+}
+
+.cat-tile-ret .pos {
+    color: var(--green);
+}
+
+.cat-tile-ret .neg {
+    color: var(--red);
+}
+
 .cat-tile-yield {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
     font-size: 13px;
+    margin-top: 2px;
 }
 
 .ct-apr {

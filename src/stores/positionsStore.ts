@@ -31,6 +31,10 @@ export interface CategoryYield {
   positionCount: number            // positions (NFTs) in this category
   pairCount: number                // DISTINCT pairs — the correlation-scoring unit
   pairs: CategoryPair[]            // the pairs making up this category, biggest first
+  pnlUsd: number | null            // Σ capital PnL (value − principal); null if no principal
+  totalReturnUsd: number | null    // Σ total return (PnL + all income)
+  pnlPct: number | null            // PnL ÷ measured principal
+  totalReturnPct: number | null    // total return ÷ measured principal
   correlation: number | null       // reserved — Phase 2 correlation scoring
   correlationDelta: number | null  // reserved — trend vs prior
 }
@@ -40,6 +44,22 @@ export interface CategoryPair {
   label: string  // "PHAR/WAVAX"
   usd: number
   pct: number    // % of the category's total value
+}
+
+/**
+ * A generic group of positions for the history chart — what a category (or any set of
+ * positions) exposes so the chart modal can plot it exactly like a pair. Carries the
+ * member keys (for pairDailyFor aggregation) plus the summed display facts.
+ */
+export interface PositionGroup {
+  label: string
+  keys: { chain: ChainKey; id: string }[]
+  principalUsd: number
+  currentValueUsd: number
+  totalReturnPct: number | null
+  unclaimedPlusRewardsUsd: number
+  pctInRange: number | null
+  positionCount: number
 }
 
 // Types for strategiesByPair (tier-3 "by pair" strategy console).
@@ -627,10 +647,18 @@ export const usePositionsStore = defineStore('positions', {
       const hist = usePositionHistoryStore()
       const order: PairType[] = ['safe-yield', 'cashflow', 'correlation']
 
+      const claims = useClaimsStore()
       const totalMap = new Map<PairType, number>(order.map((t) => [t, 0]))
       const inRangeMap = new Map<PairType, number>(order.map((t) => [t, 0]))
       let totalUsd = 0
       let inRangeUsd = 0
+
+      // PnL + total-return accumulators per category. pnl = Σ(value − principal) (capital
+      // only); totalReturn adds all income (unclaimed fees + unclaimed rewards + claimed).
+      // Both only count positions with a known principal (else the delta is meaningless).
+      const pnlByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const retByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const pnlPrincipalByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
 
       // yield accumulators per category: principal (APR denominator) + projected
       // annual income (APR numerator, since-active rate) + monthly income per window.
@@ -667,6 +695,16 @@ export const usePositionsStore = defineStore('positions', {
         const existing = pm.get(pairKey)
         if (existing) existing.usd += v
         else pm.set(pairKey, { label: `${a}/${b}`, usd: v })
+        // PnL + total return (only for positions with a known principal)
+        if (p.principalUsd != null && p.principalUsd > 0) {
+          const pnl = v - p.principalUsd
+          const income = (p.fees.totalUsd ?? 0)
+            + p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
+            + claims.totalFor(p.chain, p.id)
+          pnlByCat.set(t, (pnlByCat.get(t) ?? 0) + pnl)
+          retByCat.set(t, (retByCat.get(t) ?? 0) + pnl + income)
+          pnlPrincipalByCat.set(t, (pnlPrincipalByCat.get(t) ?? 0) + p.principalUsd)
+        }
         // working-liquidity gate: proven in-range (≥2 in-range days, heatState.unlocked)
         // AND in range right now (status). Earns its weight in the at-a-glance bar.
         const unlocked = hist.heatState(p.chain, p.id).unlocked
@@ -717,6 +755,14 @@ export const usePositionsStore = defineStore('positions', {
           positionCount: posCountByCat.get(t) ?? 0,
           pairCount: (pairKeysByCat.get(t) ?? new Set()).size,
           pairs,
+          // PnL (capital) + total return (incl. income), with % vs the category's
+          // measured principal. null when no position in the category has a principal.
+          pnlUsd: (pnlPrincipalByCat.get(t) ?? 0) > 0 ? (pnlByCat.get(t) ?? 0) : null,
+          totalReturnUsd: (pnlPrincipalByCat.get(t) ?? 0) > 0 ? (retByCat.get(t) ?? 0) : null,
+          pnlPct: (pnlPrincipalByCat.get(t) ?? 0) > 0
+            ? ((pnlByCat.get(t) ?? 0) / (pnlPrincipalByCat.get(t) ?? 1)) * 100 : null,
+          totalReturnPct: (pnlPrincipalByCat.get(t) ?? 0) > 0
+            ? ((retByCat.get(t) ?? 0) / (pnlPrincipalByCat.get(t) ?? 1)) * 100 : null,
           // correlation score + delta — RESERVED for Phase 2; null renders as a
           // "soon" placeholder so the layout slot exists now.
           correlation: null,
@@ -729,6 +775,52 @@ export const usePositionsStore = defineStore('positions', {
         total: toBuckets(totalMap, totalUsd),
         yieldByCat,
         inRangeUsd, totalUsd,
+      }
+    },
+
+    /**
+     * categoryGroupFor — a PositionGroup for one category: its position keys plus the
+     * summed facts the category history chart needs (label, principal, value, total
+     * return %, uncollected, in-range %, count). The chart modal reads ONLY this, so it
+     * works for a category exactly as the pair modal works for a pair. Returns null for
+     * an empty category.
+     */
+    categoryGroupFor(s) {
+      return (type: PairType): PositionGroup | null => {
+        const cats = useCategoryStore()
+        const members = s.positions.filter(
+          (p) => (p.currentValueUsd ?? 0) > 0
+            && cats.categoryFor(p.chain, p.id, p.pool.token0.symbol, p.pool.token1.symbol) === type,
+        )
+        if (members.length === 0) return null
+        const claims = useClaimsStore()
+        const CAT_LABEL: Record<PairType, string> = {
+          'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
+        }
+        let valueUsd = 0, principalUsd = 0, income = 0, inRangeUsd = 0, rangeDenom = 0
+        for (const p of members) {
+          const v = p.currentValueUsd ?? 0
+          valueUsd += v
+          if (p.principalUsd != null) principalUsd += p.principalUsd
+          income += (p.fees.totalUsd ?? 0)
+            + p.rewards.reduce((sum, r) => sum + (r.usd ?? 0), 0)
+            + claims.totalFor(p.chain, p.id)
+          if (p.status === 'in-range') inRangeUsd += v
+          if (p.status === 'in-range' || p.status === 'out-of-range') rangeDenom += v
+        }
+        const totalReturnUsd = valueUsd - principalUsd + income
+        return {
+          label: `${CAT_LABEL[type]} category`,
+          keys: members.map((p) => ({ chain: p.chain, id: p.id })),
+          principalUsd,
+          currentValueUsd: valueUsd,
+          totalReturnPct: principalUsd > 0 ? (totalReturnUsd / principalUsd) * 100 : null,
+          unclaimedPlusRewardsUsd: members.reduce(
+            (sum, p) => sum + (p.fees.totalUsd ?? 0) + p.rewards.reduce((a, r) => a + (r.usd ?? 0), 0), 0,
+          ),
+          pctInRange: rangeDenom > 0 ? (inRangeUsd / rangeDenom) * 100 : null,
+          positionCount: members.length,
+        }
       }
     },
   },
