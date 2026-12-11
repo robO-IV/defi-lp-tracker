@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 import { useClaimsStore } from '../stores/claimsStore'
 import { useRebalanceStore } from '../stores/rebalanceStore'
+import { useCategoryStore } from '../stores/categoryStore'
+import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
 
@@ -164,6 +166,32 @@ const entryDate = computed(() =>
 // centralized in claimsStore) ── #274906 60+60+211 / #228388 $5 / #311573 26
 const claims = useClaimsStore()
 const rebalance = useRebalanceStore()
+const categories = useCategoryStore()
+
+// ── pair-type category ── the effective type (manual override else auto-classify),
+// its short label for the chip, and whether it's a manual override (for styling + a
+// "reset to auto" affordance). Setting it writes the override to the category store
+// (persisted to ledger.json on the next export, like claims/lineage).
+const CAT_SHORT: Record<PairType, string> = {
+  'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
+}
+const catType = computed<PairType>(() =>
+  categories.categoryFor(p.value.chain, p.value.id, p.value.pool.token0.symbol, p.value.pool.token1.symbol),
+)
+const catShort = computed(() => CAT_SHORT[catType.value])
+const catNote = computed(() => pairTypeInfo(catType.value).note)
+const catOverridden = computed(() => categories.isOverridden(p.value.chain, p.value.id))
+const catEditing = ref(false)
+const CAT_OPTIONS: PairType[] = ['safe-yield', 'cashflow', 'correlation']
+function setCategory(e: Event) {
+  const val = (e.target as HTMLSelectElement).value as PairType
+  categories.setOverride(p.value.chain, p.value.id, val, pairLabel.value + ` #${p.value.id}`)
+  catEditing.value = false
+}
+function resetCategory() {
+  categories.clearOverride(p.value.chain, p.value.id)
+  catEditing.value = false
+}
 const newClaimInput = ref<string>('')
 const ledgerOpen = ref(false)
 
@@ -365,6 +393,21 @@ const currentSplit = computed(() => {
           </button>
           <span class="tag" :class="p.dex">{{ dexLabel }}</span>
           <span class="tag fee num">{{ feeLabel }}</span>
+          <!-- pair-type category chip: shows the effective type; click to override.
+               Gold ring when manually set (distinct from auto). -->
+          <button v-if="!catEditing" class="tag cat-chip" :class="[`cat-${catType}`, { overridden: catOverridden }]"
+            @click="catEditing = true"
+            :title="catNote + (catOverridden ? ' · manual override (click to change)' : ' · auto-classified (click to override)')">
+            {{ catShort }}<span v-if="catOverridden" class="cat-chip-dot">•</span>
+          </button>
+          <span v-else class="cat-edit">
+            <select class="cat-select" :value="catType" @change="setCategory">
+              <option v-for="o in CAT_OPTIONS" :key="o" :value="o">{{ CAT_SHORT[o] }}</option>
+            </select>
+            <button v-if="catOverridden" class="cat-reset" @click="resetCategory"
+              title="Reset to auto-classified">auto</button>
+            <button class="cat-reset" @click="catEditing = false" title="Cancel">✕</button>
+          </span>
           <span class="subtle num">#{{ p.id }}</span>
         </div>
         <div class="headline num">
@@ -631,6 +674,67 @@ header {
 .tag.uniswap-v3 {
   color: var(--uni);
   border-color: color-mix(in srgb, var(--uni) 50%, var(--line));
+}
+
+/* pair-type category chip + inline override select */
+.cat-chip {
+  cursor: pointer;
+  background: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.cat-chip.cat-safe-yield {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+}
+
+.cat-chip.cat-cashflow {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.cat-chip.cat-correlation {
+  color: #85B7EB;
+  border-color: color-mix(in srgb, #85B7EB 45%, var(--line));
+}
+
+.cat-chip.overridden {
+  border-width: 1px;
+  border-style: solid;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--gold) 40%, transparent);
+}
+
+.cat-chip-dot {
+  color: var(--gold);
+  font-size: 13px;
+  line-height: 0;
+}
+
+.cat-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cat-select {
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.cat-reset {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  background: none;
+  border: 1px solid var(--line);
+  color: var(--muted);
 }
 
 .status {

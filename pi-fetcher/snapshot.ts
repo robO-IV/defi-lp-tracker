@@ -285,6 +285,7 @@ function toObserveItem(p: LPPosition): ObserveItem {
 interface LedgerFile {
   lineage: Record<string, unknown>
   claims: Record<string, unknown>
+  categories: Record<string, unknown>
   exportedAt: string | null
 }
 function readLedger(): LedgerFile {
@@ -297,13 +298,14 @@ function readLedger(): LedgerFile {
       return {
         lineage: asMap(p?.lineage),
         claims: asMap(p?.claims),
+        categories: asMap(p?.categories), // pair-type overrides (absent in older ledgers → {})
         exportedAt: typeof p?.exportedAt === 'string' ? p.exportedAt : null,
       }
     }
   } catch (e) {
     console.warn(`[snapshot] ledger.json unreadable — omitting ledger: ${(e as Error).message}`)
   }
-  return { lineage: {}, claims: {}, exportedAt: null }
+  return { lineage: {}, claims: {}, categories: {}, exportedAt: null }
 }
 
 async function run() {
@@ -454,10 +456,11 @@ async function run() {
     // history reader; claims added alongside.
     lineage: { events: ledger.lineage, exportedAt: ledger.exportedAt },
     claims: { ledgers: ledger.claims, exportedAt: ledger.exportedAt },
+    categories: { overrides: ledger.categories, exportedAt: ledger.exportedAt },
   }
   writeFileSync(historyFile, JSON.stringify(combined))
   console.info(
-    `[snapshot] history.json spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s), ${rollingLending.length} lending day(s) + ${Object.keys(ledger.lineage).length} lineage event(s), ${Object.keys(ledger.claims).length} claim ledger(s) → ${historyFile}`,
+    `[snapshot] history.json spans ${days.length} LP day(s), ${dlmmDays.length} DLMM day(s), ${rollingLending.length} lending day(s) + ${Object.keys(ledger.lineage).length} lineage event(s), ${Object.keys(ledger.claims).length} claim ledger(s), ${Object.keys(ledger.categories).length} category override(s) → ${historyFile}`,
   )
 }
 

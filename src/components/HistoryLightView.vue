@@ -6,7 +6,10 @@ import { useRebalanceStore } from '../stores/rebalanceStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import { seedLineageFromHistory } from '../services/historyToLineage'
 import { seedClaimsFromHistory } from '../services/historyToClaims'
-import type { ObserveItem } from '../stores/positionHistoryStore'
+import { seedCategoriesFromHistory } from '../services/historyToCategories'
+import { type ObserveItem, usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { useCategoryStore } from '../stores/categoryStore'
+import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import type { ChainKey } from '../config/contracts'
 
 /**
@@ -49,6 +52,7 @@ interface HistoryFile {
     lending?: LendingDay[]; dlmm?: DlmmLightDay[]
     lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
     claims?: { ledgers?: Record<string, unknown>; exportedAt?: string | null }
+    categories?: { overrides?: Record<string, unknown>; exportedAt?: string | null }
 }
 
 // endpoints to try in order (LAN first, then Tailscale). Mirrors the app's sync.
@@ -60,6 +64,8 @@ const DEFAULT_ENDPOINTS = [
 
 const rebalance = useRebalanceStore()
 const claims = useClaimsStore()
+const posHistory = usePositionHistoryStore()
+const categories = useCategoryStore()
 
 // ONE-HOME RULE: positions that are a `source` in any lineage event have already
 // had their claims absorbed into that event's carriedReturnUsd. So their claims
@@ -92,6 +98,7 @@ async function load() {
             // fallback without any browser localStorage (no-op if a local ledger exists).
             seedLineageFromHistory(data.lineage)
             seedClaimsFromHistory(data.claims)
+            seedCategoriesFromHistory(data.categories)
             loading.value = false
             return
         } catch { continue }
@@ -104,6 +111,7 @@ onMounted(load)
 // ── formatters ──
 const fmtUsd = (n: number | null | undefined) =>
     n == null ? '—' : n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: n >= 1000 ? 0 : 2 })
+const fmtUsd0 = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 const fmtPct = (f: number | null) => (f == null ? '—' : (f >= 0 ? '+' : '') + f.toFixed(1) + '%')
 const fmtDay = (iso: string) => {
     const d = new Date(`${iso}T00:00:00Z`)
@@ -508,6 +516,117 @@ const pairView = computed(() => {
     return { pairGroups, singles }
 })
 
+// ── pair-type mix (same model as the live SummaryPanel, computed over the latest
+// history day's items). BAR = working liquidity (unlocked ≥2 in-range days AND in
+// range this day); TILES = total composition with APR + $/mo + pair breakdown. Keeps
+// the history view in step with the live app. ──
+interface HCatBucket { type: PairType; usd: number; pct: number }
+interface HCatYield {
+    aprPct: number | null; mo7: number; mo14: number; mo30: number
+    positionCount: number; pairCount: number
+    pairs: { label: string; usd: number; pct: number }[]
+    correlation: number | null
+}
+const CAT_ORDER: PairType[] = ['safe-yield', 'cashflow', 'correlation']
+function symbolsOf(it: ObserveItem): [string, string] {
+    const parts = (it.pairLabel || '').split('/')
+    return [parts[0]?.trim() ?? '', parts[1]?.trim() ?? '']
+}
+const categoryWeights = computed(() => {
+    const d = latestDay.value
+    const items = d?.items ?? []
+    const totalMap = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const inMap = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const principalByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const annualByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const mo7 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const mo14 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const mo30 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const posCount = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const pairAgg = new Map<PairType, Map<string, { label: string; usd: number }>>(
+        CAT_ORDER.map((t) => [t, new Map()]),
+    )
+    let totalUsd = 0, inRangeUsd = 0
+
+    for (const it of items) {
+        const v = it.valueUsd ?? 0
+        if (v <= 0) continue
+        const [s0, s1] = symbolsOf(it)
+        const t = categories.categoryFor(it.chain as ChainKey, it.id, s0, s1)
+        totalMap.set(t, (totalMap.get(t) ?? 0) + v)
+        totalUsd += v
+        posCount.set(t, (posCount.get(t) ?? 0) + 1)
+        const [a, b] = [s0, s1].sort()
+        const pm = pairAgg.get(t)!
+        const key = `${it.chain}:${a}/${b}`
+        const ex = pm.get(key)
+        if (ex) ex.usd += v; else pm.set(key, { label: `${a}/${b}`, usd: v })
+
+        const unlocked = posHistory.heatState(it.chain, it.id).unlocked
+        if (unlocked && it.inRange) { inMap.set(t, (inMap.get(t) ?? 0) + v); inRangeUsd += v }
+
+        const principal = it.principalUsd ?? null
+        const rr0 = posHistory.runRateFor(it.chain, it.id, principal, 0)
+        if (rr0 && principal != null && principal > 0) {
+            principalByCat.set(t, (principalByCat.get(t) ?? 0) + principal)
+            annualByCat.set(t, (annualByCat.get(t) ?? 0) + rr0.annualUsd)
+        }
+        const rr7 = posHistory.runRateFor(it.chain, it.id, principal, 7)
+        if (rr7) mo7.set(t, (mo7.get(t) ?? 0) + rr7.monthlyUsd)
+        const rr14 = posHistory.runRateFor(it.chain, it.id, principal, 14)
+        if (rr14) mo14.set(t, (mo14.get(t) ?? 0) + rr14.monthlyUsd)
+        const rr30 = posHistory.runRateFor(it.chain, it.id, principal, 30)
+        if (rr30) mo30.set(t, (mo30.get(t) ?? 0) + rr30.monthlyUsd)
+    }
+
+    const toBuckets = (m: Map<PairType, number>, denom: number): HCatBucket[] =>
+        CAT_ORDER.map((t) => ({ type: t, usd: m.get(t) ?? 0, pct: denom > 0 ? ((m.get(t) ?? 0) / denom) * 100 : 0 }))
+
+    const yieldByCat = Object.fromEntries(CAT_ORDER.map((t): [PairType, HCatYield] => {
+        const principal = principalByCat.get(t) ?? 0
+        const annual = annualByCat.get(t) ?? 0
+        const catUsd = totalMap.get(t) ?? 0
+        const pairs = [...(pairAgg.get(t) ?? new Map()).values()]
+            .map((pr) => ({ label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0 }))
+            .sort((x, y) => y.usd - x.usd)
+        return [t, {
+            aprPct: principal > 0 ? (annual / principal) * 100 : null,
+            mo7: mo7.get(t) ?? 0, mo14: mo14.get(t) ?? 0, mo30: mo30.get(t) ?? 0,
+            positionCount: posCount.get(t) ?? 0, pairCount: (pairAgg.get(t) ?? new Map()).size,
+            pairs, correlation: null,
+        }]
+    })) as Record<PairType, HCatYield>
+
+    return {
+        inRange: toBuckets(inMap, inRangeUsd),
+        total: toBuckets(totalMap, totalUsd),
+        yieldByCat, inRangeUsd, totalUsd,
+    }
+})
+const CAT_SHORT: Record<PairType, string> = {
+    'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
+}
+const catOpen = ref(false)
+const barBuckets = computed(() => categoryWeights.value.inRange.filter((b) => b.usd > 0))
+const hasWorking = computed(() => categoryWeights.value.inRangeUsd > 0)
+const hasAnyCats = computed(() => categoryWeights.value.totalUsd > 0)
+const activeTiles = computed(() => categoryWeights.value.total.filter((b) => b.usd > 0))
+const emptyTiles = computed(() => categoryWeights.value.total.filter((b) => b.usd === 0))
+const catY = (t: PairType) => categoryWeights.value.yieldByCat[t]
+const catNote = (t: PairType) => pairTypeInfo(t).note
+const fmtApr = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
+const fmtMo = (n: number) => fmtUsd0(n) + '/mo'
+const moDefault = (t: PairType) => fmtMo(catY(t).mo30)
+const moHover = (t: PairType) => `7d ${fmtMo(catY(t).mo7)} · 14d ${fmtMo(catY(t).mo14)} · 30d ${fmtMo(catY(t).mo30)}`
+const fmtCorr = (t: PairType) => { const c = catY(t).correlation; return c == null ? 'soon' : c.toFixed(2) }
+const fmtPct0 = (n: number) => n.toFixed(0) + '%'
+// finished count label (built in script so the template interpolation stays a bare
+// call — avoids the multiline-string-in-{{}} SFC parse hazard)
+const countsLabel = (t: PairType) => {
+    const y = catY(t)
+    return `${y.positionCount} pos · ${y.pairCount} ${y.pairCount === 1 ? 'pair' : 'pairs'}`
+}
+
 // portfolio totals (latest day)
 const totals = computed(() => {
     const d = latestDay.value
@@ -705,6 +824,71 @@ const syncedLabel = computed(() => {
                 <span v-if="totals.deltas.d30" class="hlv-dlt"
                     :class="{ up: totals.deltas.d30.up, down: totals.deltas.d30.down }">{{ totals.deltas.d30.label
                     }}</span>
+            </div>
+
+            <!-- Pair-type mix (history) — mirrors the live SummaryPanel. BAR = working
+           liquidity (in range ≥2 days + in range this day); TILES = total composition
+           with APR, $/mo and the pair breakdown. -->
+            <div v-if="hasAnyCats" class="cat-weight">
+                <button class="cat-head" @click="catOpen = !catOpen" :aria-expanded="catOpen">
+                    <span class="cat-title">Pair-type mix <i class="cat-sub">working liquidity</i></span>
+                    <span class="cat-caret">{{ catOpen ? '▾' : '▸' }}</span>
+                </button>
+                <span class="cat-bar" role="img" aria-label="pair-type weight of working (in-range) liquidity">
+                    <span v-for="b in barBuckets" :key="b.type" class="cat-seg" :class="`cat-${b.type}`"
+                        :style="{ width: b.pct + '%' }"
+                        :title="`${CAT_SHORT[b.type]} · ${fmtUsd0(b.usd)} · ${fmtPct0(b.pct)} of working liquidity`"></span>
+                    <span v-if="!hasWorking" class="cat-bar-empty">no in-range liquidity yet</span>
+                </span>
+                <div v-if="hasWorking" class="cat-legend">
+                    <span v-for="b in barBuckets" :key="b.type" class="cat-leg-col" :class="{ narrow: b.pct < 10 }"
+                        :style="{ width: b.pct + '%' }"
+                        :title="`${CAT_SHORT[b.type]} · ${fmtPct0(b.pct)} · ${fmtUsd0(b.usd)} · APR ${fmtApr(catY(b.type).aprPct)} · ${moHover(b.type)}`">
+                        <span class="cat-leg-line">
+                            <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                            <span class="cat-leg-label">{{ CAT_SHORT[b.type] }}</span>
+                        </span>
+                        <span class="cat-leg-nums num">{{ fmtPct0(b.pct) }} · {{ fmtUsd0(b.usd) }}</span>
+                        <span class="cat-leg-apr num">{{ fmtApr(catY(b.type).aprPct) }} APR</span>
+                        <span class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
+                    </span>
+                </div>
+                <div v-if="catOpen" class="cat-detail">
+                    <div class="cat-detail-head">Total composition — all positions</div>
+                    <div class="cat-tiles">
+                        <div v-for="b in activeTiles" :key="b.type" class="cat-tile">
+                            <div class="ct-head">
+                                <div class="ct-head-id">
+                                    <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                                    <span class="cat-tile-label">{{ CAT_SHORT[b.type] }}</span>
+                                    <span class="ct-counts num">{{ countsLabel(b.type) }}</span>
+                                </div>
+                                <div class="ct-head-val">
+                                    <span class="cat-tile-val num">{{ fmtUsd0(b.usd) }}</span>
+                                    <span class="cat-tile-pct num">{{ fmtPct0(b.pct) }}</span>
+                                </div>
+                            </div>
+                            <div v-if="catY(b.type).pairs.length" class="cat-tile-pairs">
+                                <span v-for="pr in catY(b.type).pairs" :key="pr.label" class="ct-pair">
+                                    <span class="ct-pair-name">{{ pr.label }}</span>
+                                    <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
+                                </span>
+                            </div>
+                            <div class="cat-tile-yield num">
+                                <span class="ct-apr">{{ fmtApr(catY(b.type).aprPct) }} APR</span>
+                                <span class="ct-mo" :title="moHover(b.type)">{{ moDefault(b.type) }} <i
+                                        class="ct-win">30d</i></span>
+                            </div>
+                            <div class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type) }}</b></div>
+                            <div class="cat-tile-note">{{ catNote(b.type) }}</div>
+                        </div>
+                        <div v-for="b in emptyTiles" :key="b.type" class="cat-tile-empty">
+                            <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                            <span class="cte-label">{{ CAT_SHORT[b.type] }}</span>
+                            <span class="cte-val num">$0</span>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <!-- LP positions — pairs with ≥2 positions collapse into a summary group
@@ -1258,5 +1442,303 @@ const syncedLabel = computed(() => {
     font-size: 10.5px;
     margin-top: 12px;
     line-height: 1.5;
+}
+
+/* ── pair-type mix (history) — same styling as the live SummaryPanel ── */
+.cat-weight {
+    margin: 16px 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+}
+
+.cat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    color: inherit;
+    margin-bottom: 7px;
+}
+
+.cat-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.cat-sub {
+    font-style: normal;
+    color: var(--green);
+    opacity: 0.85;
+    margin-left: 4px;
+}
+
+.cat-bar {
+    position: relative;
+    display: flex;
+    width: 100%;
+    height: 12px;
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--panel-2);
+    gap: 1px;
+}
+
+.cat-seg {
+    height: 100%;
+    min-width: 2px;
+}
+
+.cat-bar-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    color: var(--muted);
+}
+
+.cat-safe-yield {
+    background: var(--green);
+}
+
+.cat-cashflow {
+    background: var(--amber);
+}
+
+.cat-correlation {
+    background: #85B7EB;
+}
+
+.cat-caret {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.cat-legend {
+    display: flex;
+    width: 100%;
+    margin-top: 6px;
+}
+
+.cat-leg-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    padding-right: 10px;
+    box-sizing: border-box;
+    overflow: hidden;
+}
+
+.cat-leg-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.cat-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    flex-shrink: 0;
+}
+
+.cat-leg-label {
+    font-size: 12px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.cat-leg-nums {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.cat-leg-apr {
+    font-size: 11px;
+    color: var(--green);
+    white-space: nowrap;
+}
+
+.cat-leg-corr {
+    font-size: 10.5px;
+    color: var(--muted);
+    opacity: 0.8;
+    white-space: nowrap;
+}
+
+.cat-leg-col.narrow .cat-leg-apr,
+.cat-leg-col.narrow .cat-leg-corr {
+    display: none;
+}
+
+.cat-detail {
+    margin-top: 12px;
+}
+
+.cat-detail-head {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-bottom: 8px;
+}
+
+.cat-tiles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: flex-start;
+}
+
+.cat-tile {
+    flex: 1 1 260px;
+    min-width: 240px;
+    max-width: 420px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: var(--panel-2);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+
+.ct-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+}
+
+.ct-head-id {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+}
+
+.cat-tile-label {
+    font-size: 13px;
+    color: var(--text);
+}
+
+.ct-counts {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.ct-head-val {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.cat-tile-val {
+    font-size: 16px;
+}
+
+.cat-tile-pct {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.cat-tile-pairs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ct-pair {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 11.5px;
+}
+
+.ct-pair-name {
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ct-pair-pct {
+    color: var(--muted);
+    flex-shrink: 0;
+}
+
+.cat-tile-yield {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 13px;
+}
+
+.ct-apr {
+    color: var(--green);
+    font-weight: 600;
+}
+
+.ct-mo {
+    color: var(--text);
+}
+
+.ct-win {
+    font-style: normal;
+    font-size: 10px;
+    color: var(--muted);
+    margin-left: 2px;
+}
+
+.cat-tile-corr {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.cat-tile-corr b {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.cat-tile-note {
+    font-size: 10.5px;
+    color: var(--muted);
+    line-height: 1.35;
+}
+
+.cat-tile-empty {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    align-self: flex-start;
+    background: var(--panel-2);
+    border-radius: 8px;
+    padding: 8px 12px;
+    opacity: 0.55;
+}
+
+.cte-label {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.cte-val {
+    font-size: 12px;
+    color: var(--muted);
 }
 </style>

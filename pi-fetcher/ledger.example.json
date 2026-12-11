@@ -36,5 +36,11 @@
             ]
         }
     },
+    "categories": {
+        "avalanche:648725": {
+            "type": "cashflow",
+            "label": "P33/USDC #648725"
+        }
+    },
     "exportedAt": "2026-12-04T00:00:00.000Z"
 }

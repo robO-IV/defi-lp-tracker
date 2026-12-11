@@ -23,7 +23,7 @@ const ltvBandClass = (v: number | null) =>
                 <span class="db-label">Gross value</span>
                 <span class="db-value">{{ fmtUsd(d.grossValueUsd) }}</span>
                 <span class="db-sub">LP {{ fmtPct(d.lpAllocationPct) }} · Lending {{ fmtPct(d.lendingAllocationPct)
-                    }}</span>
+                }}</span>
             </div>
             <div class="db-metric">
                 <span class="db-label">Total debt</span>
@@ -37,7 +37,7 @@ const ltvBandClass = (v: number | null) =>
                 <span class="db-label">Avg LTV</span>
                 <span class="db-value" :class="ltvBandClass(d.weightedLtvPct)">{{ fmtPct(d.weightedLtvPct) }}</span>
                 <span v-if="d.borrowHeadroomUsd != null && d.borrowHeadroomUsd > 0" class="db-sub hint">
-                    ~{{ fmtUsd(d.borrowHeadroomUsd) }} more borrowable to 45% LTV 
+                    ~{{ fmtUsd(d.borrowHeadroomUsd) }} more borrowable to 45% LTV
                 </span>
             </div>
             <div class="db-metric">
