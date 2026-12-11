@@ -7,11 +7,41 @@ import { useClaimsStore } from './claimsStore'
 import { useLendingStore } from './lendingStore'
 import { type ChainKey } from '../config/contracts'
 import { useManualHoldingsStore } from './manualHoldingsStore'
+import { useCategoryStore } from './categoryStore'
+import type { PairType } from './categoryStore'
 import { fetchDlmmPositions, type DlmmPosition } from '../services/dlmmService'
 import { usePositionHistoryStore } from './positionHistoryStore'
 import { buildEnrichedPositions } from '../services/buildEnrichedPositions'
 
 // ─────────────────────────────────────────────────────────────────────────
+/** One category's value + weight in a categoryWeights breakdown. */
+export interface CategoryBucket {
+  type: PairType
+  usd: number
+  pct: number
+}
+
+/** One category's aggregated yield: principal-weighted APR + $/mo per window, plus
+ *  a reserved correlation score + delta (Phase 2; null until built). */
+export interface CategoryYield {
+  aprPct: number | null
+  mo7: number
+  mo14: number
+  mo30: number
+  positionCount: number            // positions (NFTs) in this category
+  pairCount: number                // DISTINCT pairs — the correlation-scoring unit
+  pairs: CategoryPair[]            // the pairs making up this category, biggest first
+  correlation: number | null       // reserved — Phase 2 correlation scoring
+  correlationDelta: number | null  // reserved — trend vs prior
+}
+
+/** One pair's value + share within a category (the tile sub-breakdown). */
+export interface CategoryPair {
+  label: string  // "PHAR/WAVAX"
+  usd: number
+  pct: number    // % of the category's total value
+}
+
 // Types for strategiesByPair (tier-3 "by pair" strategy console).
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -570,6 +600,135 @@ export const usePositionsStore = defineStore('positions', {
         lpValueUsd, lendingSuppliedUsd, grossValueUsd, totalDebtUsd, netValueUsd,
         lpAllocationPct, lendingAllocationPct, weightedLtvPct, coverageRatio,
         excludedSuppliedUsd, borrowHeadroomUsd, excludedMarkets, manualCashUsd, manualDebtUsd,
+      }
+    },
+
+    /**
+     * categoryWeights — LP value + % weight distribution across the three pair-type
+     * categories (safe-yield / cashflow / correlation), for risk-at-a-glance. Returns
+     * TWO breakdowns, deliberately different (Rob's working-liquidity framing):
+     *   • inRange — value gated to positions that have PROVEN they earn: unlocked =
+     *     caught in range ≥2 days (heatState.unlocked). This drives the AT-A-GLANCE BAR
+     *     so the quick view weights toward working liquidity, not stranded out-of-range
+     *     capital.
+     *   • total — every position's value, for the DROPDOWN TILES (full composition).
+     * The effective category per position is categoryStore.categoryFor (override else
+     * auto-classify), so live + history-restore agree. Zero-value categories are kept
+     * so the bar/tiles always show all three segments in a stable order.
+     */
+    categoryWeights(s): {
+      inRange: CategoryBucket[]
+      total: CategoryBucket[]
+      yieldByCat: Record<PairType, CategoryYield>
+      inRangeUsd: number
+      totalUsd: number
+    } {
+      const cats = useCategoryStore()
+      const hist = usePositionHistoryStore()
+      const order: PairType[] = ['safe-yield', 'cashflow', 'correlation']
+
+      const totalMap = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const inRangeMap = new Map<PairType, number>(order.map((t) => [t, 0]))
+      let totalUsd = 0
+      let inRangeUsd = 0
+
+      // yield accumulators per category: principal (APR denominator) + projected
+      // annual income (APR numerator, since-active rate) + monthly income per window.
+      const principalByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const annualByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const mo7ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const mo14ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const mo30ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      // counts per category: positions (every NFT) and DISTINCT pairs (by sorted-symbol
+      // key). Distinct pairs matter because a correlation score is per PAIR, not per
+      // position — 3 PHAR/WAVAX positions are one correlation subject. This sets up the
+      // Phase-2 sub-weighting (each pair contributes a correlation × its value share).
+      const posCountByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      const pairKeysByCat = new Map<PairType, Set<string>>(order.map((t) => [t, new Set()]))
+      // per-pair value within each category — the sub-breakdown shown in the tile
+      // (pair name + its % share of the category). Keyed by the same distinct-pair key.
+      const pairAggByCat = new Map<PairType, Map<string, { label: string; usd: number }>>(
+        order.map((t) => [t, new Map()]),
+      )
+
+      for (const p of s.positions) {
+        const v = p.currentValueUsd ?? 0
+        if (v <= 0) continue
+        const t = cats.categoryFor(p.chain, p.id, p.pool.token0.symbol, p.pool.token1.symbol)
+        totalMap.set(t, (totalMap.get(t) ?? 0) + v)
+        totalUsd += v
+        posCountByCat.set(t, (posCountByCat.get(t) ?? 0) + 1)
+        // distinct-pair key: chain + sorted symbols (so token order doesn't split a pair)
+        const [a, b] = [p.pool.token0.symbol, p.pool.token1.symbol].sort()
+        const pairKey = `${p.chain}:${a}/${b}`
+        pairKeysByCat.get(t)!.add(pairKey)
+        // accumulate value per pair within the category (for the tile sub-breakdown)
+        const pm = pairAggByCat.get(t)!
+        const existing = pm.get(pairKey)
+        if (existing) existing.usd += v
+        else pm.set(pairKey, { label: `${a}/${b}`, usd: v })
+        // working-liquidity gate: proven in-range (≥2 in-range days, heatState.unlocked)
+        // AND in range right now (status). Earns its weight in the at-a-glance bar.
+        const unlocked = hist.heatState(p.chain, p.id).unlocked
+        if (unlocked && p.status === 'in-range') {
+          inRangeMap.set(t, (inRangeMap.get(t) ?? 0) + v)
+          inRangeUsd += v
+        }
+
+        // yield: use the claim-neutral run-rate engine per window. "Since active"
+        // (window 0) gives the APR + annual income; 7/14/30 give the monthly windows.
+        // runRateFor needs history; a position with <2 snapshots returns null → skipped
+        // (so APR/$mo reflect only positions with enough history to measure).
+        const principal = p.principalUsd ?? null
+        const rr0 = hist.runRateFor(p.chain, p.id, principal, 0)
+        if (rr0 && principal != null && principal > 0) {
+          principalByCat.set(t, (principalByCat.get(t) ?? 0) + principal)
+          annualByCat.set(t, (annualByCat.get(t) ?? 0) + rr0.annualUsd)
+        }
+        const rr7 = hist.runRateFor(p.chain, p.id, principal, 7)
+        if (rr7) mo7ByCat.set(t, (mo7ByCat.get(t) ?? 0) + rr7.monthlyUsd)
+        const rr14 = hist.runRateFor(p.chain, p.id, principal, 14)
+        if (rr14) mo14ByCat.set(t, (mo14ByCat.get(t) ?? 0) + rr14.monthlyUsd)
+        const rr30 = hist.runRateFor(p.chain, p.id, principal, 30)
+        if (rr30) mo30ByCat.set(t, (mo30ByCat.get(t) ?? 0) + rr30.monthlyUsd)
+      }
+
+      const toBuckets = (m: Map<PairType, number>, denom: number): CategoryBucket[] =>
+        order.map((t) => {
+          const usd = m.get(t) ?? 0
+          return { type: t, usd, pct: denom > 0 ? (usd / denom) * 100 : 0 }
+        })
+
+      // APR per category is PRINCIPAL-WEIGHTED (Σ annual income ÷ Σ principal), not a
+      // naive mean — a small hot position can't dominate a large steady one.
+      const yieldByCat = Object.fromEntries(order.map((t): [PairType, CategoryYield] => {
+        const principal = principalByCat.get(t) ?? 0
+        const annual = annualByCat.get(t) ?? 0
+        // per-pair sub-breakdown: name + value + % share of the category, biggest first
+        const catUsd = totalMap.get(t) ?? 0
+        const pairs = [...(pairAggByCat.get(t) ?? new Map()).values()]
+          .map((pr) => ({ label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0 }))
+          .sort((x, y) => y.usd - x.usd)
+        return [t, {
+          aprPct: principal > 0 ? (annual / principal) * 100 : null,
+          mo7: mo7ByCat.get(t) ?? 0,
+          mo14: mo14ByCat.get(t) ?? 0,
+          mo30: mo30ByCat.get(t) ?? 0,
+          positionCount: posCountByCat.get(t) ?? 0,
+          pairCount: (pairKeysByCat.get(t) ?? new Set()).size,
+          pairs,
+          // correlation score + delta — RESERVED for Phase 2; null renders as a
+          // "soon" placeholder so the layout slot exists now.
+          correlation: null,
+          correlationDelta: null,
+        }]
+      })) as Record<PairType, CategoryYield>
+
+      return {
+        inRange: toBuckets(inRangeMap, inRangeUsd),
+        total: toBuckets(totalMap, totalUsd),
+        yieldByCat,
+        inRangeUsd, totalUsd,
       }
     },
   },

@@ -7,10 +7,26 @@ import PairRangeBar from './PairRangeBar.vue'
 import Sparkline from './Sparkline.vue'
 import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { useCategoryStore } from '../stores/categoryStore'
+import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 
 const props = defineProps<{ strategy: PairStrategy }>()
 const s = computed(() => props.strategy)
 const history = usePositionHistoryStore()
+const categories = useCategoryStore()
+
+// pair-type category for the whole strategy — one token pair, so one category. Use a
+// representative member position (they share the pair); its effective type (override
+// else auto-classify) labels the pair summary, consistent with the position chips.
+const CAT_SHORT: Record<PairType, string> = {
+    'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
+}
+const catType = computed<PairType>(() => {
+    const repId = s.value.tiers?.[0]?.positions?.[0]?.id ?? ''
+    return categories.categoryFor(s.value.chain, repId, s.value.token0Symbol, s.value.token1Symbol)
+})
+const catShort = computed(() => CAT_SHORT[catType.value])
+const catNote = computed(() => pairTypeInfo(catType.value).note)
 
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
@@ -242,6 +258,7 @@ const avgDays = computed(() => {
             <div class="pair-scan-left">
                 <div class="pair-head">
                     <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
+                    <span class="cat-tag" :class="`cat-${catType}`" :title="catNote">{{ catShort }}</span>
                     <span class="pos-count num">{{ s.positionCount }} pos</span>
                     <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
                 </div>
@@ -586,6 +603,30 @@ const avgDays = computed(() => {
 .pos-count {
     font-size: 11px;
     color: var(--muted);
+}
+
+/* pair-type category tag on the pair summary — mirrors the per-position chip */
+.cat-tag {
+    font-size: 11px;
+    padding: 1px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+}
+
+.cat-tag.cat-safe-yield {
+    color: var(--green);
+    border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+}
+
+.cat-tag.cat-cashflow {
+    color: var(--amber);
+    border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.cat-tag.cat-correlation {
+    color: #85B7EB;
+    border-color: color-mix(in srgb, #85B7EB 45%, var(--line));
 }
 
 .variant-count {

@@ -3,10 +3,12 @@ import { computed, ref } from 'vue'
 import { usePositionsStore } from '../stores/positionsStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import { useRebalanceStore } from '../stores/rebalanceStore'
+import { useCategoryStore } from '../stores/categoryStore'
 import PairStrategyCard from './PairStrategyCard.vue'
 
 const claims = useClaimsStore()
 const rebalance = useRebalanceStore()
+const categories = useCategoryStore()
 const orphansOpen = ref(false)
 const pendingOpen = ref(true) // pending rebalances need attention — start open
 
@@ -112,18 +114,21 @@ const lineageRollup = computed(() => {
 // user commits it. The dated stamp confirms capture and flags un-exported drift in
 // EITHER section. Mutating lineage OR claims flips the stamp to "unsaved". ──
 const hasAnyLedger = computed(
-    () => rebalance.allEvents.length > 0 || Object.keys(claims.claims).length > 0,
+    () => rebalance.allEvents.length > 0 || Object.keys(claims.claims).length > 0
+        || Object.keys(categories.overrides).length > 0,
 )
 const hasUnexported = computed(
-    () => rebalance.hasUnexportedChanges || claims.hasUnexportedChanges,
+    () => rebalance.hasUnexportedChanges || claims.hasUnexportedChanges
+        || categories.hasUnexportedChanges,
 )
 
-// the most recent export stamp across both stores (they're stamped together, but
-// be defensive and take the later of the two).
+// the most recent export stamp across all three stores (stamped together, but take
+// the latest defensively).
 const lastExportedAt = computed(() => {
     const a = rebalance.exportedAt ? new Date(rebalance.exportedAt).getTime() : 0
     const b = claims.exportedAt ? new Date(claims.exportedAt).getTime() : 0
-    const t = Math.max(a, b)
+    const c = categories.exportedAt ? new Date(categories.exportedAt).getTime() : 0
+    const t = Math.max(a, b, c)
     return t > 0 ? new Date(t) : null
 })
 
@@ -142,10 +147,12 @@ function exportLedger() {
     const payload = {
         lineage: rebalance.events,
         claims: claims.claims,
+        categories: categories.overrides,
         exportedAt: now,
     }
     rebalance.markExported(now)
     claims.markExported(now)
+    categories.markExported(now)
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -205,6 +212,52 @@ const t = computed(() => positions.grandTotals)
 // dex rollup is demoted to an on-demand breakdown behind its toggle. The pair tier
 // is always open (no toggle), so no collapse state is needed for it anymore.
 const dexTierOpen = ref(false)
+
+// ── pair-type mix (LP-level risk weighting) ── the at-a-glance BAR is built from
+// WORKING liquidity only (positions caught in range ≥2 days AND in range now), so the
+// quick view steers toward capital that's actually earning. The expand TILES show the
+// full composition (all positions). Categories come from categoryStore (override else
+// auto-classify), so live + history-restore agree.
+import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
+const catOpen = ref(false)
+const cw = computed(() => positions.categoryWeights)
+const CAT_SHORT: Record<PairType, string> = {
+    'safe-yield': 'Safe yield', cashflow: 'Cashflow', correlation: 'Correlation',
+}
+const catNote = (t: PairType) => pairTypeInfo(t).note
+const fmtUsd0 = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+const fmtPct0 = (n: number) => n.toFixed(0) + '%'
+// bar segments = in-range (working) buckets with value; tiles = full composition
+const barBuckets = computed(() => cw.value.inRange.filter((b) => b.usd > 0))
+const hasWorking = computed(() => cw.value.inRangeUsd > 0)
+const hasAnyCats = computed(() => cw.value.totalUsd > 0)
+// split tiles: active (has value) get the full tile, empty collapse to a narrow strip
+const activeTiles = computed(() => cw.value.total.filter((b) => b.usd > 0))
+const emptyTiles = computed(() => cw.value.total.filter((b) => b.usd === 0))
+
+// per-category aggregated yield (principal-weighted APR + $/mo per window + reserved
+// correlation). Keyed by PairType.
+const catYield = (t: PairType) => cw.value.yieldByCat[t]
+const fmtApr = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
+const fmtMo = (n: number) => fmtUsd0(n) + '/mo'
+// $/mo 30d default + a hover title carrying 7d / 14d for the trend
+const moDefault = (t: PairType) => fmtMo(catYield(t).mo30)
+const moHover = (t: PairType) => {
+    const y = catYield(t)
+    return `7d ${fmtMo(y.mo7)} · 14d ${fmtMo(y.mo14)} · 30d ${fmtMo(y.mo30)}`
+}
+// correlation score + delta (Phase 2 — null → "soon"). Shown in the legend for columns
+// wide enough and in the tiles.
+const fmtCorr = (t: PairType) => {
+    const c = catYield(t).correlation
+    return c == null ? 'soon' : c.toFixed(2)
+}
+// finished count label (built in script so the template interpolation stays a bare
+// call — avoids the multiline-string-in-{{}} SFC parse hazard)
+const countsLabel = (t: PairType) => {
+    const y = catYield(t)
+    return `${y.positionCount} pos · ${y.pairCount} ${y.pairCount === 1 ? 'pair' : 'pairs'}`
+}
 
 // (Removed: truncateAddr / poolExplorerUrl / copyAddr / copiedAddr — dead code left
 // over from the old per-pool tier, which no longer renders. They were unused.)
@@ -266,6 +319,89 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                 <span class="note num">{{ fmtUsd(t.inRangeUsd) }} in · {{ fmtUsd(t.outRangeUsd) }} out</span>
             </div>
         </div><!-- /tier1 -->
+
+        <!-- Pair-type mix — LP risk weighting. BAR = working liquidity (in range ≥2
+             days + in range now), so the glance favors capital that's earning. TILES
+             (expand) = full composition across every position. -->
+        <div v-if="hasAnyCats" class="cat-weight">
+            <!-- title row: label + expand toggle. The BAR is on its own full-width row
+                 below so the proportional legend columns under it line up exactly. -->
+            <button class="cat-head" @click="catOpen = !catOpen" :aria-expanded="catOpen">
+                <span class="cat-title">Pair-type mix <i class="cat-sub">working liquidity</i></span>
+                <span class="cat-caret">{{ catOpen ? '▾' : '▸' }}</span>
+            </button>
+
+            <span class="cat-bar" role="img" aria-label="pair-type weight of working (in-range) liquidity">
+                <span v-for="b in barBuckets" :key="b.type" class="cat-seg" :class="`cat-${b.type}`"
+                    :style="{ width: b.pct + '%' }"
+                    :title="`${CAT_SHORT[b.type]} · ${fmtUsd0(b.usd)} · ${fmtPct0(b.pct)} of working liquidity`"></span>
+                <span v-if="!hasWorking" class="cat-bar-empty">no in-range liquidity yet</span>
+            </span>
+
+            <!-- proportional legend — each column is as WIDE as its bar segment
+                 (width: b.pct%) and sits directly under it, so the labels read as
+                 columns aligned to the bar above. -->
+            <div v-if="hasWorking" class="cat-legend">
+                <span v-for="b in barBuckets" :key="b.type" class="cat-leg-col" :class="{ narrow: b.pct < 10 }"
+                    :style="{ width: b.pct + '%' }"
+                    :title="`${CAT_SHORT[b.type]} · ${fmtPct0(b.pct)} · ${fmtUsd0(b.usd)} · APR ${fmtApr(catYield(b.type).aprPct)} · ${moHover(b.type)}`">
+                    <span class="cat-leg-line">
+                        <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                        <span class="cat-leg-label">{{ CAT_SHORT[b.type] }}</span>
+                    </span>
+                    <span class="cat-leg-nums num">{{ fmtPct0(b.pct) }} · {{ fmtUsd0(b.usd) }}</span>
+                    <!-- APR + correlation: hidden on very narrow (<10%) columns, which
+                         show only the dot + share above (full detail in the hover). -->
+                    <span class="cat-leg-apr num">{{ fmtApr(catYield(b.type).aprPct) }} APR</span>
+                    <span class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
+                </span>
+            </div>
+
+            <div v-if="catOpen" class="cat-detail">
+                <div class="cat-detail-head">Total composition — all positions</div>
+                <div class="cat-tiles">
+                    <!-- active categories: full tile -->
+                    <div v-for="b in activeTiles" :key="b.type" class="cat-tile">
+                        <!-- header row: dot · label · counts (left) | $value · % (right) -->
+                        <div class="ct-head">
+                            <div class="ct-head-id">
+                                <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                                <span class="cat-tile-label">{{ CAT_SHORT[b.type] }}</span>
+                                <span class="ct-counts num">{{ countsLabel(b.type) }}</span>
+                            </div>
+                            <div class="ct-head-val">
+                                <span class="cat-tile-val num">{{ fmtUsd0(b.usd) }}</span>
+                                <span class="cat-tile-pct num">{{ fmtPct0(b.pct) }}</span>
+                            </div>
+                        </div>
+                        <!-- the pairs in this category: name + % share, biggest first -->
+                        <div v-if="catYield(b.type).pairs.length" class="cat-tile-pairs">
+                            <span v-for="pr in catYield(b.type).pairs" :key="pr.label" class="ct-pair">
+                                <span class="ct-pair-name">{{ pr.label }}</span>
+                                <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
+                            </span>
+                        </div>
+                        <!-- yield row: aggregated APR + $/mo (30d default, 7/14 on hover) -->
+                        <div class="cat-tile-yield num">
+                            <span class="ct-apr">{{ fmtApr(catYield(b.type).aprPct) }} APR</span>
+                            <span class="ct-mo" :title="moHover(b.type)">{{ moDefault(b.type) }} <i
+                                    class="ct-win">30d</i></span>
+                        </div>
+                        <!-- correlation slot — reserved for Phase 2 (score + trend line) -->
+                        <div class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type) }}</b></div>
+                        <div class="cat-tile-note">{{ catNote(b.type) }}</div>
+                    </div>
+
+                    <!-- empty categories: collapsed to a narrow label + $0 strip -->
+                    <div v-for="b in emptyTiles" :key="b.type" class="cat-tile-empty">
+                        <span class="cat-dot" :class="`cat-${b.type}`"></span>
+                        <span class="cte-label">{{ CAT_SHORT[b.type] }}</span>
+                        <span class="cte-val num">$0</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- Tier 2: by dex (chain noted) -->
         <div class="tier3-wrap">
             <button class="tier3-toggle" @click="dexTierOpen = !dexTierOpen">
@@ -1106,5 +1242,319 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
 
 .orphan-del:hover {
     color: var(--red);
+}
+
+/* ── pair-type mix (LP risk weighting) ── */
+.cat-weight {
+    margin-top: 14px;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+}
+
+/* title row: label on the left, caret on the right. Full width so the bar below spans
+   the same width and the proportional legend lines up. */
+.cat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    color: inherit;
+    margin-bottom: 7px;
+}
+
+.cat-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.cat-sub {
+    font-style: normal;
+    color: var(--green);
+    opacity: 0.85;
+    margin-left: 4px;
+}
+
+/* full-width bar on its own row */
+.cat-bar {
+    position: relative;
+    display: flex;
+    width: 100%;
+    height: 12px;
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--panel-2);
+    gap: 1px;
+}
+
+.cat-seg {
+    height: 100%;
+    min-width: 2px;
+    transition: width 0.3s ease;
+}
+
+.cat-bar-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    color: var(--muted);
+}
+
+/* category colors: safe-yield = green (low risk), cashflow = amber (IL risk),
+   correlation = blue (drift / market exposure) */
+.cat-safe-yield {
+    background: var(--green);
+}
+
+.cat-cashflow {
+    background: var(--amber);
+}
+
+.cat-correlation {
+    background: #85B7EB;
+}
+
+.cat-caret {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+/* proportional legend: each column is width:pct% (set inline) to match its bar segment
+   above, so the text reads as 1–3 columns each sitting under its own bar space. */
+.cat-legend {
+    display: flex;
+    width: 100%;
+    margin-top: 6px;
+}
+
+.cat-leg-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    padding-right: 10px;
+    box-sizing: border-box;
+    overflow: hidden;
+}
+
+.cat-leg-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.cat-leg-label {
+    font-size: 12px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.cat-leg-nums {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.cat-leg-apr {
+    font-size: 11px;
+    color: var(--green);
+    white-space: nowrap;
+}
+
+.cat-leg-corr {
+    font-size: 10.5px;
+    color: var(--muted);
+    opacity: 0.8;
+    white-space: nowrap;
+}
+
+/* narrow (<10% share) columns: keep only the dot+label line and the share; the APR +
+   correlation lines are hidden (full detail still in the hover title) so a thin column
+   doesn't overflow or wrap awkwardly. */
+.cat-leg-col.narrow .cat-leg-apr,
+.cat-leg-col.narrow .cat-leg-corr {
+    display: none;
+}
+
+.cat-detail {
+    margin-top: 12px;
+}
+
+.cat-detail-head {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-bottom: 8px;
+}
+
+/* active tiles size to content and wrap; empty strips are narrow (not a full column) */
+.cat-tiles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: flex-start;
+}
+
+.cat-tile {
+    flex: 1 1 260px;
+    min-width: 240px;
+    max-width: 420px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: var(--panel-2);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+
+.cat-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    flex-shrink: 0;
+}
+
+/* compact header: identity (dot · label · counts) left, $value · % right — one row,
+   no empty cells */
+.ct-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+}
+
+.ct-head-id {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+}
+
+.cat-tile-label {
+    font-size: 13px;
+    color: var(--text);
+}
+
+.ct-counts {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.ct-head-val {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.cat-tile-val {
+    font-size: 16px;
+}
+
+.cat-tile-pct {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+/* the pairs making up the category — name + % share, one per row */
+.cat-tile-pairs {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ct-pair {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 11.5px;
+}
+
+.ct-pair-name {
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ct-pair-pct {
+    color: var(--muted);
+    flex-shrink: 0;
+}
+
+.cat-tile-yield {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 13px;
+}
+
+.ct-apr {
+    color: var(--green);
+    font-weight: 600;
+}
+
+.ct-mo {
+    color: var(--text);
+}
+
+.ct-win {
+    font-style: normal;
+    font-size: 10px;
+    color: var(--muted);
+    margin-left: 2px;
+}
+
+.cat-tile-corr {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.cat-tile-corr b {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.cat-tile-note {
+    font-size: 10.5px;
+    color: var(--muted);
+    line-height: 1.35;
+}
+
+/* empty category: a narrow collapsed strip, not a full tile */
+.cat-tile-empty {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    align-self: flex-start;
+    background: var(--panel-2);
+    border-radius: 8px;
+    padding: 8px 12px;
+    opacity: 0.55;
+}
+
+.cte-label {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.cte-val {
+    font-size: 12px;
+    color: var(--muted);
 }
 </style>

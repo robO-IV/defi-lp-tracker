@@ -16,6 +16,7 @@ type AnyMap = Record<string, unknown>
 interface LedgerShape {
     lineage?: AnyMap
     claims?: AnyMap
+    categories?: AnyMap
     exportedAt?: string | null
 }
 
@@ -31,6 +32,12 @@ export function fileLineage(): AnyMap {
 /** Committed claims ledgers (ledger.json.claims). */
 export function fileClaims(): AnyMap {
     return asMap((ledgerJson as LedgerShape).claims)
+}
+
+/** Committed pair-type category overrides (ledger.json.categories). Map of
+ *  `chain:tokenId` → PairType. Absent in older ledgers → empty (auto-classify wins). */
+export function fileCategories(): AnyMap {
+    return asMap((ledgerJson as LedgerShape).categories)
 }
 
 /** Committed export stamp (ledger.json.exportedAt). */

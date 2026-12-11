@@ -7,6 +7,7 @@ import { historyToLending, type LendingSnapshotItem } from '../services/historyT
 import { historyDayToDlmm, type DlmmSnapshotItem } from '../services/historyToDlmm'
 import { seedLineageFromHistory } from '../services/historyToLineage'
 import { seedClaimsFromHistory } from '../services/historyToClaims'
+import { seedCategoriesFromHistory } from '../services/historyToCategories'
 
 /**
  * useHistoryRestore — load the Pi's history.json and RESTORE the full app UI
@@ -57,6 +58,7 @@ interface HistoryFile {
     dlmm?: DlmmDay[]
     lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
     claims?: { ledgers?: Record<string, unknown>; exportedAt?: string | null }
+    categories?: { overrides?: Record<string, unknown>; exportedAt?: string | null }
 }
 
 export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
@@ -118,6 +120,7 @@ export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
             // so restored positions show recovery bars from the committed ledger.
             seedLineageFromHistory(data.lineage)
             seedClaimsFromHistory(data.claims)
+            seedCategoriesFromHistory(data.categories)
 
             // restore lending from the latest lending day (USD as-of-sync; underlying
             // token amounts exact). Only if the block exists and is non-empty.
