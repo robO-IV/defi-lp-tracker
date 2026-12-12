@@ -129,6 +129,14 @@ const chart = computed(() => {
     const values = d.map((x) => x.valueUsd)
     // cumulative income summed across the pair (unclaimed fees + emissions + claims)
     const income = d.map((x) => cumulativeIncomeAt(x.ts, x.unclaimedFeesUsd + x.unclaimedEmissionsUsd))
+    // PER-DAY ACCRUAL (stacked bars under the cumulative line), summed across the pair.
+    // Each segment is max(0, Δunclaimed) for its source — a harvest reads as no new
+    // accrual (claims cross into realized value, never a cliff). Height encodes the
+    // day's earnings; width is one constant day-slot.
+    const feeAccrual = d.map((x, i) =>
+        i === 0 ? Math.max(0, x.unclaimedFeesUsd) : Math.max(0, x.unclaimedFeesUsd - d[i - 1].unclaimedFeesUsd))
+    const emAccrual = d.map((x, i) =>
+        i === 0 ? Math.max(0, x.unclaimedEmissionsUsd) : Math.max(0, x.unclaimedEmissionsUsd - d[i - 1].unclaimedEmissionsUsd))
     const totalRet = d.map((x, i) => x.valueUsd + income[i])
     // pair breakeven = summed principal across the pair's positions
     const principal = s.value.principalUsd > 0 ? s.value.principalUsd : null
@@ -147,21 +155,50 @@ const chart = computed(() => {
         const incRproj = rangeFor([...income, projEnd])
         projLine = polyline([{ i: n - 1, v: lastIncome }, { i: (n - 1) + projDays, v: projEnd }], n, incRproj, BOT_T, BOT_H, projDays)
         projEndLabel = fmtUsd(projEnd)
-        return buildReturn(d, n, values, income, totalRet, topR, incRproj, principal, projDays, projLine, projEndLabel, rr)
+        return buildReturn(d, n, values, income, totalRet, feeAccrual, emAccrual, topR, incRproj, principal, projDays, projLine, projEndLabel, rr)
     }
     const incR = rangeFor(income)
-    return buildReturn(d, n, values, income, totalRet, topR, incR, principal, 0, '', '', null)
+    return buildReturn(d, n, values, income, totalRet, feeAccrual, emAccrual, topR, incR, principal, 0, '', '', null)
 })
 
 function buildReturn(
     d: typeof series.value, n: number,
     values: number[], income: number[], totalRet: number[],
+    feeAccrual: number[], emAccrual: number[],
     topR: { min: number; max: number }, incR: { min: number; max: number },
     principal: number | null, projDays: number, projLine: string, projEndLabel: string,
     rr: { annualUsd: number; monthlyUsd: number } | null,
 ) {
     const breakevenY = principal != null ? yInPanel(principal, topR, TOP_T, TOP_H) : null
+
+    // ── per-day accrual bars (fees + emissions stacked), own scale ──────────────
+    // Bars = daily inflow (flow); the income line = cumulative earned (stock). Shared
+    // x-axis, separate y: bars anchored at the panel floor, scaled to a robust peak so
+    // one spike doesn't flatten the rest.
+    const dayTotals = feeAccrual.map((f, i) => f + emAccrual[i])
+    const sorted = [...dayTotals].filter((v) => v > 0).sort((a, b) => a - b)
+    let barPeak = 0
+    if (sorted.length) {
+        const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))]
+        const second = sorted.length >= 2 ? sorted[sorted.length - 2] : sorted[sorted.length - 1]
+        barPeak = Math.max(p95, second, sorted[0])
+    }
+    const BOT_BOTTOM = BOT_T + BOT_H
+    const slot = n > 1 ? (xAt(1, n, projDays) - xAt(0, n, projDays)) : plotW
+    const barW = Math.max(1.5, Math.min(slot * 0.7, 10))
+    const barH = (usd: number) => (barPeak > 0 ? Math.min(BOT_H, (usd / barPeak) * BOT_H) : 0)
+    const incomeBars = d.map((x, i) => {
+        const fee = feeAccrual[i], em = emAccrual[i]
+        const feeH = barH(fee), emH = barH(em)
+        const totalH = Math.min(BOT_H, feeH + emH)
+        const fH = Math.min(feeH, totalH)
+        const eH = totalH - fH
+        const cx = xAt(i, n, projDays)
+        return { x: cx - barW / 2, w: barW, feeY: BOT_BOTTOM - fH, feeH: fH, emY: BOT_BOTTOM - fH - eH, emH: eH }
+    })
+
     return {
+        incomeBars,
         valueLine: polyline(values.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
         returnLine: polyline(totalRet.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
         breakevenY,
@@ -199,9 +236,20 @@ function buildReturn(
             valueLabel: fmtUsd(values[i]),
             returnLabel: fmtUsd(totalRet[i]),
             incomeLabel: fmtUsd(income[i]),
+            earnedLabel: earnedDayLabel(feeAccrual[i], emAccrual[i]),
         })),
         first: d[0], last: d[d.length - 1],
     }
+}
+
+// day-accrual label for the crosshair: split when both engines earned, "—" on a flat
+// or harvest day. Built here (not in the template) to avoid the SFC interpolation hazard.
+function earnedDayLabel(fee: number, em: number): string {
+    const f = fee > 0, e = em > 0
+    if (f && e) return `${fmtUsd(fee)} fee · ${fmtUsd(em)} rwd`
+    if (f) return `${fmtUsd(fee)} fee`
+    if (e) return `${fmtUsd(em)} rwd`
+    return '—'
 }
 
 // ── correlation OVERLAY ── toggled line on the top panel, on a secondary −1..1 right
@@ -402,6 +450,15 @@ const facts = computed(() => {
                         chart.botMaxLabel }}</text>
                     <text :x="chart.plotLeft - 6" :y="chart.botBottom" text-anchor="end" class="hm-axis-y">{{
                         chart.botMinLabel }}</text>
+                    <!-- per-day earnings volume: stacked bars (fees base, emissions on top),
+               drawn under the cumulative line. A flat/harvest day draws no bar. -->
+                    <g class="hm-bars">
+                        <template v-for="(b, i) in chart.incomeBars" :key="i">
+                            <rect v-if="b.feeH > 0" :x="b.x" :y="b.feeY" :width="b.w" :height="b.feeH"
+                                class="hm-bar-fee" />
+                            <rect v-if="b.emH > 0" :x="b.x" :y="b.emY" :width="b.w" :height="b.emH" class="hm-bar-em" />
+                        </template>
+                    </g>
                     <polyline v-if="chart.hasProj" :points="chart.projLine" class="hm-line-proj" />
                     <polyline :points="chart.incomeLine" class="hm-line-fee" />
 
@@ -431,6 +488,8 @@ const facts = computed(() => {
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
                                         class="hm-tip-v">{{
                                         hovered.incomeLabel }}</span></div>
+                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-earned">Earned</span><span
+                                        class="hm-tip-v hm-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
                                 <div v-if="corrHover" class="hm-tip-row"><span
                                         class="hm-tip-k hm-tip-k-corr">Corr</span><span class="hm-tip-v"
                                         :class="corrHover.cls">{{ corrHover.label }}</span></div>
@@ -670,6 +729,18 @@ const facts = computed(() => {
     opacity: 0.6;
 }
 
+/* per-day earnings bars: fees green (ties to income line), emissions amber (distinct),
+   both muted so the cumulative line stays the headline. */
+.hm-bar-fee {
+    fill: var(--green);
+    opacity: 0.32;
+}
+
+.hm-bar-em {
+    fill: #D9A441;
+    opacity: 0.34;
+}
+
 .hm-panel-label {
     font-size: 9.5px;
     fill: var(--muted);
@@ -764,6 +835,14 @@ const facts = computed(() => {
 
 .hm-tip-k-income {
     color: var(--green);
+}
+
+.hm-tip-k-earned {
+    color: #D9A441;
+}
+
+.hm-tip-earned-v {
+    font-size: 10.5px;
 }
 
 .hm-tip-k-corr {
