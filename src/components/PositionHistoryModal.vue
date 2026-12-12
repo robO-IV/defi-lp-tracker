@@ -7,6 +7,7 @@ import { useRebalanceStore } from '../stores/rebalanceStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
+import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
 
 /**
  * PositionHistoryModal — the sparkline's "expand". A focused overlay for ONE
@@ -447,6 +448,22 @@ const forecastCaption = computed(() => {
 // axis (auto-scaled), toggled. Same as the pair modal; a position uses its own pair's
 // two tokens. Gated by the showCorrelation prop (hidden when this position is shown as
 // part of a multi-position pair, where correlation belongs at the pair level).
+// ── expanded (zoom-out) view ── default stays the tuned lifetime chart; expand opts
+// into the wider today-centered market window (90d back / 45d forward, scrollable).
+const expanded = ref(false)
+const expandLabel = computed(() => (expanded.value ? 'Lifetime view' : 'Expand ↔'))
+const expandedSeries = computed<ExpandedPoint[]>(() =>
+    series.value.map((x) => ({
+        ts: x.ts, valueUsd: x.valueUsd,
+        unclaimedFeesUsd: x.unclaimedFeesUsd, unclaimedEmissionsUsd: x.unclaimedEmissionsUsd ?? 0,
+        inRange: x.inRange,
+    })))
+const expandedPrincipal = computed(() => series.value.length ? (series.value[series.value.length - 1].principalUsd ?? null) : null)
+const expandedRunRate = computed(() => {
+    const rr = history.runRateFor(p.value.chain, p.value.id, expandedPrincipal.value, 0)
+    return rr && rr.annualUsd > 0 ? { annualUsd: rr.annualUsd, monthlyUsd: rr.monthlyUsd } : null
+})
+
 const correlation = useCorrelationStore()
 const corrOn = ref(true) // default-on; still toggleable off for the simplest view
 const corrWindow = ref<TrendWindow>(30)
@@ -673,10 +690,19 @@ const lineage = computed(() => {
                     <strong>{{ pairLabel }}</strong>
                     <span class="subtle num"> #{{ p.id }}</span>
                 </div>
-                <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
+                <div class="hm-head-actions">
+                    <button class="hm-expand" :class="{ on: expanded }" @click="expanded = !expanded">{{ expandLabel
+                        }}</button>
+                    <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
+                </div>
             </header>
 
-            <template v-if="chart && facts">
+            <!-- expanded zoom-out view: wider today-centered market window (scrollable) -->
+            <ExpandedChart v-if="expanded && expandedSeries.length" :series="expandedSeries"
+                :principal="expandedPrincipal" :tokens="corrAddrs" :claim-ts-usd="claimEntries"
+                :run-rate="expandedRunRate" :show-correlation="showCorrelation" />
+
+            <template v-else-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
                     :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`"
                     @mousemove="onChartMove" @mouseleave="onChartLeave">
@@ -943,6 +969,33 @@ const lineage = computed(() => {
 
 .hm-head strong {
     font-size: 15px;
+}
+
+.hm-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.hm-expand {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+    padding: 2px 10px;
+    line-height: 1.4;
+}
+
+.hm-expand:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
+.hm-expand.on {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
 }
 
 .hm-close {

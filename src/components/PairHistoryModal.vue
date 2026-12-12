@@ -5,6 +5,7 @@ import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
+import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
 
 /**
  * PairHistoryModal — the pair sparkline's "expand". The pair analogue of
@@ -50,6 +51,19 @@ const claimEntries = computed(() => {
     }
     return out
 })
+
+// ── expanded (zoom-out) view ── default stays the tuned lifetime chart; expand opts
+// into the wider today-centered market window (90d back / 45d forward, scrollable).
+const expanded = ref(false)
+const expandLabel = computed(() => (expanded.value ? 'Lifetime view' : 'Expand ↔'))
+const expandedSeries = computed<ExpandedPoint[]>(() =>
+    series.value.map((x) => ({
+        ts: x.ts, valueUsd: x.valueUsd,
+        unclaimedFeesUsd: x.unclaimedFeesUsd, unclaimedEmissionsUsd: x.unclaimedEmissionsUsd,
+        inRange: x.inRange,
+    })))
+const expandedPrincipal = computed(() => (s.value.principalUsd > 0 ? s.value.principalUsd : null))
+const expandedRunRate = computed(() => pairRunRate())
 function cumulativeIncomeAt(snapTs: number, unclaimedTotal: number): number {
     let claimedByThen = 0
     for (const c of claimEntries.value) if (c.tsSec <= snapTs) claimedByThen += c.usd
@@ -402,10 +416,19 @@ const facts = computed(() => {
                     <strong>{{ pairLabel }}</strong>
                     <span class="subtle"> · {{ facts?.positionsLabel }}</span>
                 </div>
-                <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
+                <div class="hm-head-actions">
+                    <button v-if="corrAddrs" class="hm-expand" :class="{ on: expanded }"
+                        @click="expanded = !expanded">{{ expandLabel }}</button>
+                    <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
+                </div>
             </header>
 
-            <template v-if="chart && facts">
+            <!-- expanded zoom-out view: wider today-centered market window (scrollable) -->
+            <ExpandedChart v-if="expanded && corrAddrs && expandedSeries.length" :series="expandedSeries"
+                :principal="expandedPrincipal" :tokens="corrAddrs" :claim-ts-usd="claimEntries"
+                :run-rate="expandedRunRate" />
+
+            <template v-else-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
                     :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`"
                     @mousemove="onChartMove" @mouseleave="onChartLeave">
@@ -598,6 +621,33 @@ const facts = computed(() => {
 
 .hm-head strong {
     font-size: 15px;
+}
+
+.hm-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.hm-expand {
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+    padding: 2px 10px;
+    line-height: 1.4;
+}
+
+.hm-expand:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
+.hm-expand.on {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--gold) 40%, var(--line));
 }
 
 .hm-close {
