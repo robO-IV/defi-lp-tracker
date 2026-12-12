@@ -9,6 +9,7 @@ import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useCategoryStore } from '../stores/categoryStore'
 import { useCorrelationStore } from '../stores/correlationStore'
+import CorrelationSparkline from './CorrelationSparkline.vue'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 
 const props = defineProps<{ strategy: PairStrategy }>()
@@ -28,6 +29,8 @@ const catType = computed<PairType>(() => {
 })
 const catShort = computed(() => CAT_SHORT[catType.value])
 const catNote = computed(() => pairTypeInfo(catType.value).note)
+// correlation is noise for cashflow (stable/volatile ≈ 0 by nature) — hide it there
+const showCorr = computed(() => catType.value !== 'cashflow')
 
 // all positions in the pair, flattened across variants (for the range bar)
 const allPositions = computed(() => s.value.tiers.flatMap((t) => t.positions))
@@ -47,7 +50,18 @@ const corrLabel = computed(() => {
     const r = corrResult.value
     if (!r) return '…'
     if (r.building) return 'building'
-    return r.score == null ? '—' : (r.score >= 0 ? '+' : '') + r.score.toFixed(2)
+    // suppress a 0.00 display — a rounded-to-zero score is noise, not a real reading
+    if (r.score == null || Math.abs(r.score) < 0.005) return '—'
+    return (r.score >= 0 ? '+' : '') + r.score.toFixed(2)
+})
+// correlation TREND sparkline (rolling 30d). Fetch the series + the position-open ts
+// (earliest createdAt across the pair's positions) for the holding marker.
+watch(corrTokens, (t) => { if (t) correlation.ensureTrend(t.chain, t.a, t.b, 30) }, { immediate: true })
+const corrTrend = computed(() =>
+    corrTokens.value ? correlation.trendFor(corrTokens.value.chain, corrTokens.value.a, corrTokens.value.b, 30) : null)
+const positionOpenTs = computed(() => {
+    const ts = allPositions.value.map((p) => p.createdAtTimestamp ?? 0).filter((x) => x > 0)
+    return ts.length ? Math.min(...ts) : null
 })
 
 // ── detail collapse: the headline scan row is always visible; the deep metrics /
@@ -278,8 +292,13 @@ const avgDays = computed(() => {
                 <div class="pair-head">
                     <strong class="pair-name">{{ s.token0Symbol }} / {{ s.token1Symbol }}</strong>
                     <span class="cat-tag" :class="`cat-${catType}`" :title="catNote">{{ catShort }}</span>
-                    <span class="corr-tag" title="correlation of the pair's token returns (30d)">ρ {{ corrLabel
-                        }}</span>
+                    <template v-if="showCorr">
+                        <span class="corr-tag" title="correlation of the pair's token returns (30d)">ρ {{ corrLabel
+                            }}</span>
+                        <CorrelationSparkline v-if="corrTrend && corrTrend.length" :series="corrTrend"
+                            :open-ts="positionOpenTs" :width="130" :height="34"
+                            aria-label="correlation trend (rolling 30d)" class="corr-spark" />
+                    </template>
                     <span class="pos-count num">{{ s.positionCount }} pos</span>
                     <span v-if="s.tierCount > 1" class="variant-count">{{ s.tierCount }} variants</span>
                 </div>
@@ -476,7 +495,8 @@ const avgDays = computed(() => {
         <!-- open position detail cards — stacked BELOW the whole ladder, so the
          range SVG is never interrupted and several can be compared at once -->
         <div v-if="openPositions.length" class="open-cards">
-            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true" />
+            <LPPositionCard v-for="p in openPositions" :key="p.id" :position="p" :default-expanded="true"
+                :in-multi-position-pair="true" />
         </div>
 
         <!-- pair history overlay (opened by the sparkline; pair-aggregated split
@@ -657,6 +677,11 @@ const avgDays = computed(() => {
     border: 1px solid var(--line);
     color: var(--muted);
     font-variant-numeric: tabular-nums;
+}
+
+.corr-spark {
+    vertical-align: middle;
+    margin-left: 2px;
 }
 
 .variant-count {

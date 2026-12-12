@@ -131,7 +131,10 @@ const props = withDefaults(defineProps<{
   // this position from the PairRangeBar. Single-position pairs render the card
   // directly and start COLLAPSED (scannable). Caret toggles either way.
   defaultExpanded?: boolean
-}>(), { defaultExpanded: false })
+  // true when this card is a member of a MULTI-position pair — correlation belongs at
+  // the pair level there, so the position modal's correlation overlay is suppressed.
+  inMultiPositionPair?: boolean
+}>(), { defaultExpanded: false, inMultiPositionPair: false })
 const p = computed(() => props.position)
 
 // collapse state: headline + range + status are the scan row; the body (earn-row
@@ -628,7 +631,8 @@ const currentSplit = computed(() => {
          to <body> because this card sets container-type:inline-size, which would
          otherwise trap the modal's position:fixed backdrop inside the card. -->
     <Teleport to="body">
-      <PositionHistoryModal v-if="showHistory" :position="p" @close="showHistory = false" />
+      <PositionHistoryModal v-if="showHistory" :position="p" :show-correlation="!inMultiPositionPair"
+        @close="showHistory = false" />
     </Teleport>
   </article>
 </template>

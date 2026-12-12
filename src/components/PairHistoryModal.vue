@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { PairStrategy } from '../stores/positionsStore'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
+import { useCorrelationStore } from '../stores/correlationStore'
+import type { TrendWindow } from '../services/correlationService'
 
 /**
  * PairHistoryModal — the pair sparkline's "expand". The pair analogue of
@@ -64,7 +66,10 @@ const fmtPct = (f: number | null) => (f == null ? '—' : (f >= 0 ? '+' : '') + 
 // single-position modal so they read as one language). Softened zoom: a padding
 // floor + a minimum visible dollar range keep small moves reading as small. ──
 const W = 640
-const PAD_L = 52, PAD_R = 10
+// PAD_R reserves the gutter for the correlation overlay's −1..1 right-axis labels
+// (drawn at plotRight+4, anchored start). The overlay is default-on, so the gutter is
+// always reserved and the labels never clip off the right edge.
+const PAD_L = 52, PAD_R = 34
 const plotW = W - PAD_L - PAD_R
 const TOP_T = 14, TOP_H = 150
 const BOT_T = TOP_T + TOP_H + 30, BOT_H = 70
@@ -170,6 +175,7 @@ function buildReturn(
         botTop: BOT_T, botBottom: BOT_T + BOT_H,
         incomePeakLabel: fmtUsd(Math.max(...income)),
         plotLeft: PAD_L, plotRight: W - PAD_R,
+        projDays, // exposed for the correlation overlay x-alignment
         // in-range dots ride the value line; dot size scales with how many positions
         // were in range that day (a fuller day reads as a bigger mark).
         dots: d.map((x, i) => ({
@@ -184,6 +190,7 @@ function buildReturn(
         // count, which the pair chart tracks per day) so the tooltip does no arithmetic.
         hoverPts: d.map((x, i) => ({
             x: xAt(i, n, projDays),
+            ts: x.ts,
             dateLabel: fmtDay(x.ts),
             rangeLabel: `${x.inRangeCount}/${x.positions} in range`,
             valueY: yInPanel(values[i], topR, TOP_T, TOP_H),
@@ -197,6 +204,73 @@ function buildReturn(
     }
 }
 
+// ── correlation OVERLAY ── toggled line on the top panel, on a secondary −1..1 right
+// axis (auto-scaled to its data). Shows the pair's rolling correlation against the
+// value/return story. x is aligned to the chart by timestamp; the right axis is scaled
+// to the correlation data's own min/max (stable-sensitivity rule).
+const correlation = useCorrelationStore()
+const corrOn = ref(true) // default-on; still toggleable off for the simplest view
+const corrWindow = ref<TrendWindow>(30)
+const corrAddrs = computed(() => {
+    const p = allPositions.value[0]
+    return p ? { chain: p.chain, a: p.pool.token0.address, b: p.pool.token1.address } : null
+})
+// fetch the chosen window's trend when the overlay is on
+watch([corrOn, corrWindow, corrAddrs], ([on, win, addrs]) => {
+    if (on && addrs) correlation.ensureTrend(addrs.chain, addrs.a, addrs.b, win)
+}, { immediate: true })
+const corrSeries = computed(() =>
+    corrAddrs.value ? correlation.trendFor(corrAddrs.value.chain, corrAddrs.value.a, corrAddrs.value.b, corrWindow.value) : null)
+
+// right-axis range (auto-scaled, clamped −1..1, small margin)
+const corrRange = computed(() => {
+    const s = corrSeries.value
+    if (!s || !s.length) return { min: -1, max: 1 }
+    let lo = Math.min(...s.map((p) => p.corr)), hi = Math.max(...s.map((p) => p.corr))
+    if (hi - lo < 0.04) { lo -= 0.05; hi += 0.05 }
+    const pad = (hi - lo) * 0.1
+    return { min: Math.max(-1, lo - pad), max: Math.min(1, hi + pad) }
+})
+// map a correlation value to top-panel y, and a ts to the chart's x (by matching the
+// chart series' timestamps → fractional index → xAt)
+function corrY(v: number): number {
+    const r = corrRange.value
+    return TOP_T + TOP_H - (r.max > r.min ? ((v - r.min) / (r.max - r.min)) * TOP_H : TOP_H / 2)
+}
+const corrLine = computed(() => {
+    const c = chart.value, cs = corrSeries.value
+    if (!c || !cs || !cs.length) return ''
+    const sData = series.value
+    if (sData.length < 2) return ''
+    const t0 = sData[0].ts, t1 = sData[sData.length - 1].ts
+    const span = t1 - t0
+    const n = sData.length
+    const projDays = c.projDays
+    const pts: string[] = []
+    for (const pt of cs) {
+        if (span <= 0) continue
+        const frac = (pt.ts - t0) / span           // 0..1 across the real-history days
+        if (frac < 0 || frac > 1) continue          // only within the charted history window
+        const fi = frac * (n - 1)                   // fractional index into the chart series
+        const x = xAt(fi, n, projDays)
+        pts.push(`${x.toFixed(1)},${corrY(pt.corr).toFixed(1)}`)
+    }
+    return pts.join(' ')
+})
+// right-axis tick labels (min / mid / max of the scaled range)
+const corrAxis = computed(() => {
+    const r = corrRange.value
+    const mid = (r.min + r.max) / 2
+    const fmt = (v: number) => (v >= 0 ? '+' : '') + v.toFixed(2)
+    return [
+        { y: corrY(r.max), label: fmt(r.max) },
+        { y: corrY(mid), label: fmt(mid) },
+        { y: corrY(r.min), label: fmt(r.min) },
+    ]
+})
+const corrWindowLabel = (w: TrendWindow) => (w === 'cumulative' ? 'Cumul' : `${w}d`)
+const corrToggleLabel = computed(() => (corrOn.value ? '✓ Correlation overlay' : 'Correlation overlay'))
+
 // ── crosshair hover ── styled guide + per-line dots + themed tooltip (NOT a native
 // SVG <title>), identical in behaviour to the single-position modal. Maps mouse x
 // to the nearest REAL history day; the guide spans both panels.
@@ -205,6 +279,28 @@ const hovered = computed(() => {
     const c = chart.value
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
+})
+// correlation reading for the hovered day, grouped into the crosshair with the
+// pair's value/return/income. Four honest states (number / building / pending /
+// couldn't fetch / —), never conflated. Null when toggled off → row omitted.
+const corrHover = computed<{ label: string; cls: string } | null>(() => {
+    if (!corrOn.value) return null
+    const h = hovered.value, a = corrAddrs.value
+    if (!h || !a) return null
+    const st = correlation.trendStateFor(a.chain, a.a, a.b, corrWindow.value)
+    if (st === 'pending') return { label: 'pending', cls: 'hm-tip-corr-muted' }
+    if (st === 'error') return { label: "couldn't fetch", cls: 'hm-tip-corr-muted' }
+    const cs = corrSeries.value
+    if (!cs || !cs.length) return { label: '—', cls: 'hm-tip-corr-muted' }
+    if (h.ts < cs[0].ts) return { label: 'building', cls: 'hm-tip-corr-muted' }
+    let best = cs[0], bestD = Math.abs(cs[0].ts - h.ts)
+    for (const pt of cs) {
+        const d = Math.abs(pt.ts - h.ts)
+        if (d < bestD) { bestD = d; best = pt }
+    }
+    if (best.corr == null || Number.isNaN(best.corr)) return { label: '—', cls: 'hm-tip-corr-muted' }
+    const v = best.corr
+    return { label: (v >= 0 ? '+' : '') + v.toFixed(2), cls: 'hm-tip-corr-val' }
 })
 const TIP_W = 132
 const tipX = computed(() => {
@@ -285,6 +381,15 @@ const facts = computed(() => {
                     <circle v-for="(dot, i) in chart.dots" :key="i" :cx="dot.x" :cy="dot.y" :r="dot.r"
                         :class="dot.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="dot.label" />
 
+                    <!-- correlation overlay + secondary right axis (−1..1, auto-scaled) -->
+                    <template v-if="corrOn && corrLine">
+                        <line :x1="chart.plotRight" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMinY"
+                            class="hm-corr-axis" />
+                        <text v-for="(a, ai) in corrAxis" :key="ai" :x="chart.plotRight + 4" :y="a.y + 3"
+                            text-anchor="start" class="hm-corr-axislabel">{{ a.label }}</text>
+                        <polyline :points="corrLine" class="hm-line-corr" />
+                    </template>
+
                     <!-- ── SECONDARY panel: cumulative income + run-rate projection ── -->
                     <text :x="chart.plotLeft" :y="chart.botTop - 8" text-anchor="start" class="hm-panel-label">Income
                         earned (fees +
@@ -326,6 +431,9 @@ const facts = computed(() => {
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
                                         class="hm-tip-v">{{
                                         hovered.incomeLabel }}</span></div>
+                                <div v-if="corrHover" class="hm-tip-row"><span
+                                        class="hm-tip-k hm-tip-k-corr">Corr</span><span class="hm-tip-v"
+                                        :class="corrHover.cls">{{ corrHover.label }}</span></div>
                                 <div class="hm-tip-range">{{ hovered.rangeLabel }}</div>
                             </div>
                         </foreignObject>
@@ -338,6 +446,18 @@ const facts = computed(() => {
                     <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
+                    <span v-if="corrOn" class="hm-key hm-key-corr">Correlation</span>
+                </div>
+
+                <!-- correlation overlay toggle + window selector -->
+                <div class="hm-corr-ctrl">
+                    <button class="hm-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">
+                        {{ corrToggleLabel }}
+                    </button>
+                    <span v-if="corrOn" class="hm-corr-wins">
+                        <button v-for="w in ([14, 30] as const)" :key="String(w)" class="hm-corr-win"
+                            :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
+                    </span>
                 </div>
 
                 <div class="hm-facts">
@@ -448,6 +568,72 @@ const facts = computed(() => {
     fill: none;
     stroke: var(--gold);
     stroke-width: 2;
+}
+
+/* correlation overlay: distinct blue, on its own right axis */
+.hm-line-corr {
+    fill: none;
+    stroke: #85B7EB;
+    stroke-width: 1.6;
+}
+
+.hm-corr-axis {
+    stroke: #85B7EB;
+    stroke-width: 1;
+    opacity: 0.35;
+}
+
+.hm-corr-axislabel {
+    font-size: 8.5px;
+    fill: #85B7EB;
+    opacity: 0.9;
+}
+
+.hm-key-corr::before {
+    background: #85B7EB;
+}
+
+.hm-corr-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+
+.hm-corr-toggle {
+    font-size: 11px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+}
+
+.hm-corr-toggle.on {
+    color: #85B7EB;
+    border-color: color-mix(in srgb, #85B7EB 50%, var(--line));
+}
+
+.hm-corr-wins {
+    display: inline-flex;
+    gap: 4px;
+}
+
+.hm-corr-win {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+}
+
+.hm-corr-win.on {
+    color: var(--text);
+    border-color: var(--muted);
 }
 
 .hm-line-value {
@@ -578,6 +764,20 @@ const facts = computed(() => {
 
 .hm-tip-k-income {
     color: var(--green);
+}
+
+.hm-tip-k-corr {
+    color: #85B7EB;
+}
+
+.hm-tip-corr-val {
+    color: #85B7EB;
+}
+
+.hm-tip-corr-muted {
+    color: var(--muted);
+    font-weight: 500;
+    font-variant-numeric: normal;
 }
 
 .hm-tip-v {

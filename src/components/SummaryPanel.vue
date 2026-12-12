@@ -220,7 +220,9 @@ const dexTierOpen = ref(false)
 // auto-classify), so live + history-restore agree.
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import CategoryHistoryModal from './CategoryHistoryModal.vue'
-import type { PositionGroup } from '../stores/positionsStore'
+import CorrelationSparkline from './CorrelationSparkline.vue'
+import { useCorrelationStore } from '../stores/correlationStore'
+import type { PositionGroup, CategoryPair } from '../stores/positionsStore'
 const catOpen = ref(false)
 // category chart modal — opens the category-scoped breakeven chart (same engine as
 // the pair modal, summed across the category's positions)
@@ -255,12 +257,22 @@ const moHover = (t: PairType) => {
 // correlation score. The category tile shows the blended score (Σ pair score × share);
 // null while the pair fetches are still loading → "…". Per-pair scores show in the
 // breakdown. (correlationDelta/trend is the next pass.)
+// a score that rounds to 0.00 is noise (one leg flat, or coincidental near-zero), so
+// suppress it to a dash rather than surfacing a meaningless "0.00".
+const corrText = (c: number | null) =>
+    c == null || Math.abs(c) < 0.005 ? '—' : (c >= 0 ? '+' : '') + c.toFixed(2)
 const fmtCorr = (t: PairType) => {
     const c = catYield(t).correlation
-    return c == null ? '…' : (c >= 0 ? '+' : '') + c.toFixed(2)
+    return c == null ? '…' : corrText(c)
 }
 const fmtPairCorr = (c: number | null, building: boolean) =>
-    building ? 'building' : c == null ? '…' : (c >= 0 ? '+' : '') + c.toFixed(2)
+    building ? 'building' : c == null ? '…' : corrText(c)
+// per-pair rolling trend series for the category tile sparklines
+const correlation = useCorrelationStore()
+const pairTrend = (pr: CategoryPair) => correlation.trendFor(pr.chain, pr.addr0, pr.addr1, 30)
+// correlation is a vol/vol & stable/stable concern; for CASHFLOW (stable/volatile) it's
+// near-0 by nature — noise — so we suppress the whole correlation surface there.
+const showCorr = (t: PairType) => t !== 'cashflow'
 // prime correlation fetches once positions exist (covers both live refresh and a
 // history-restore that populated the store without a refresh call)
 onMounted(() => { if (positions.positions.length) positions.primeCorrelations() })
@@ -370,7 +382,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                     <!-- APR + correlation: hidden on very narrow (<10%) columns, which
                          show only the dot + share above (full detail in the hover). -->
                     <span class="cat-leg-apr num">{{ fmtApr(catYield(b.type).aprPct) }} APR</span>
-                    <span class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
+                    <span v-if="showCorr(b.type)" class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
                 </span>
             </div>
 
@@ -397,9 +409,13 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         <div v-if="catYield(b.type).pairs.length" class="cat-tile-pairs">
                             <span v-for="pr in catYield(b.type).pairs" :key="pr.label" class="ct-pair">
                                 <span class="ct-pair-name">{{ pr.label }}</span>
-                                <span class="ct-pair-corr num"
+                                <CorrelationSparkline v-if="showCorr(b.type) && pairTrend(pr) && pairTrend(pr)!.length"
+                                    :series="pairTrend(pr)!" :open-ts="pr.openTs" :width="150" :height="30"
+                                    :aria-label="`${pr.label} correlation trend`" class="ct-pair-spark" />
+                                <span v-if="showCorr(b.type)" class="ct-pair-corr num"
                                     :title="`correlation of ${pr.label} token returns (30d)`">ρ {{
-                                        fmtPairCorr(pr.correlation, pr.correlationBuilding) }}</span>
+                                        fmtPairCorr(pr.correlation,
+                                    pr.correlationBuilding) }}</span>
                                 <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
                             </span>
                         </div>
@@ -424,7 +440,8 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                                     class="ct-win">30d</i></span>
                         </div>
                         <!-- correlation slot — reserved for Phase 2 (score + trend line) -->
-                        <div class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type) }}</b></div>
+                        <div v-if="showCorr(b.type)" class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type)
+                                }}</b></div>
                         <div class="cat-tile-note">{{ catNote(b.type) }}</div>
                     </div>
 
@@ -1546,8 +1563,19 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex-shrink: 0;
+    min-width: 0;
+}
+
+/* sparkline takes the row's slack so it uses the available width */
+.ct-pair-spark {
     flex: 1;
     min-width: 0;
+    margin: 0 8px;
+}
+
+.ct-pair-spark :deep(svg) {
+    width: 100%;
 }
 
 .ct-pair-corr {

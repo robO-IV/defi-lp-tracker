@@ -102,3 +102,74 @@ export function correlationFor(
 export function selfCorrelation(windowDays = 30): CorrelationResult {
     return { score: 1, days: windowDays, building: false, window: windowDays }
 }
+
+// ── rolling correlation TREND ──────────────────────────────────────────────────────
+
+export type TrendWindow = 14 | 30 | 'cumulative'
+export interface TrendPoint { ts: number; corr: number }
+
+const LOOKBACK_DAYS = 90 // full market history pulled for the trend
+
+const trendCache = new Map<string, Promise<TrendPoint[]>>()
+
+/**
+ * rollingCorrelationSeries — correlation OVER TIME: at each day we compute the Pearson
+ * of the trailing `window` daily returns (or ALL returns up to that day, for
+ * 'cumulative' = expanding). Plotted, this shows the relationship strengthening or
+ * weakening — the thing neither defibuddy nor defillama charts. Built from the full
+ * ~90d price lookback so there's always a line even for a young position (the UI marks
+ * where the position opened separately). Points before enough data (< MIN_CORR_DAYS of
+ * trailing returns) are skipped. Cached per pair+window+day.
+ */
+export function rollingCorrelationSeries(
+    chain: ChainKey,
+    addrA: string,
+    addrB: string,
+    window: TrendWindow = 30,
+): Promise<TrendPoint[]> {
+    const [lo, hi] = [addrA.toLowerCase(), addrB.toLowerCase()].sort()
+    const dayBucket = Math.floor(Date.now() / 1000 / 86400)
+    const key = `${chain}:${lo}:${hi}:${window}:${dayBucket}`
+    const existing = trendCache.get(key)
+    if (existing) return existing
+
+    const p = (async (): Promise<TrendPoint[]> => {
+        const [sa, sb] = await Promise.all([
+            getHistoricalPriceSeries(chain, lo, LOOKBACK_DAYS),
+            getHistoricalPriceSeries(chain, hi, LOOKBACK_DAYS),
+        ])
+        if (sa.length < 2 || sb.length < 2) return []
+        const ra = logReturns(sa)
+        const rb = logReturns(sb)
+        // aligned return points (sorted by time), with both tokens' returns. NOTE: the
+        // logReturns map is keyed by the point's ts in UNIX SECONDS (not a day index), so
+        // tsS[i] is already seconds — it is NOT multiplied again (that was the "Invalid
+        // Date" bug: seconds × 86400 overflowed into a nonsense timestamp).
+        const tsList: number[] = []
+        const xa: number[] = []
+        const xb: number[] = []
+        for (const [ts, va] of ra) {
+            const vb = rb.get(ts)
+            if (vb !== undefined) { tsList.push(ts); xa.push(va); xb.push(vb) }
+        }
+        const idx = tsList.map((_, i) => i).sort((i, j) => tsList[i] - tsList[j])
+        const tsS = idx.map((i) => tsList[i])
+        const aS = idx.map((i) => xa[i])
+        const bS = idx.map((i) => xb[i])
+
+        const out: TrendPoint[] = []
+        const win = window === 'cumulative' ? Infinity : window
+        for (let i = 0; i < tsS.length; i++) {
+            // window end = point i; start = i − win + 1 (or 0 for cumulative/expanding)
+            const start = win === Infinity ? 0 : Math.max(0, i - win + 1)
+            const n = i - start + 1
+            if (n < MIN_CORR_DAYS) continue
+            const r = pearson(aS.slice(start, i + 1), bS.slice(start, i + 1))
+            if (r != null) out.push({ ts: tsS[i], corr: r }) // tsS[i] already seconds
+        }
+        return out
+    })()
+
+    trendCache.set(key, p)
+    return p
+}

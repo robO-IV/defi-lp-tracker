@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { LPPosition } from '../types/positions'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
 import { useRebalanceStore } from '../stores/rebalanceStore'
+import { useCorrelationStore } from '../stores/correlationStore'
+import type { TrendWindow } from '../services/correlationService'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
 
 /**
@@ -17,7 +19,9 @@ import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
  * series is UTC-bucketed to match the Pi), so labels agree with the buckets.
  * Dependency-free inline SVG (house style), aria-label not SVG <title>.
  */
-const props = defineProps<{ position: LPPosition }>()
+const props = withDefaults(defineProps<{ position: LPPosition; showCorrelation?: boolean }>(), {
+    showCorrelation: true,
+})
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const history = usePositionHistoryStore()
@@ -67,7 +71,11 @@ const fmtPct = (f: number | null) => (f == null ? '—' : (f >= 0 ? '+' : '') + 
 // SOFTENED: a padding floor + a minimum visible dollar range keep a few-dollar
 // wiggle on a ~$1,200 position reading as small, not stretched into a cliff.
 const W = 640
-const PAD_L = 52, PAD_R = 10
+// PAD_R leaves room for the correlation overlay's secondary right axis (−1..1
+// labels drawn at plotRight+4, text-anchor start). The overlay is default-on, so
+// the gutter is always reserved — this keeps the axis labels from clipping off the
+// right edge regardless of toggle state.
+const PAD_L = 52, PAD_R = 34
 const plotW = W - PAD_L - PAD_R
 // top panel
 const TOP_T = 14, TOP_H = 150
@@ -214,6 +222,7 @@ function buildReturn(
         // pre-formatted labels so the crosshair tooltip does no arithmetic.
         hoverPts: s.map((x, i) => ({
             x: xAt(i, n, projDays),
+            ts: x.ts,
             dateLabel: fmtDay(x.ts),
             srcLabel: x.source === 'pi' ? 'daily' : 'manual',
             inRange: x.inRange,
@@ -370,6 +379,59 @@ const forecastCaption = computed(() => {
     return { toTarget: rp.targetLabelText, items }
 })
 
+// ── correlation OVERLAY ── the pair's rolling correlation on a secondary −1..1 right
+// axis (auto-scaled), toggled. Same as the pair modal; a position uses its own pair's
+// two tokens. Gated by the showCorrelation prop (hidden when this position is shown as
+// part of a multi-position pair, where correlation belongs at the pair level).
+const correlation = useCorrelationStore()
+const corrOn = ref(true) // default-on; still toggleable off for the simplest view
+const corrWindow = ref<TrendWindow>(30)
+const corrAddrs = computed(() => ({
+    chain: p.value.chain, a: p.value.pool.token0.address, b: p.value.pool.token1.address,
+}))
+watch([corrOn, corrWindow, corrAddrs], ([on, win, addrs]) => {
+    if (on) correlation.ensureTrend(addrs.chain, addrs.a, addrs.b, win)
+}, { immediate: true })
+const corrSeries = computed(() =>
+    correlation.trendFor(corrAddrs.value.chain, corrAddrs.value.a, corrAddrs.value.b, corrWindow.value))
+const corrRange = computed(() => {
+    const cs = corrSeries.value
+    if (!cs || !cs.length) return { min: -1, max: 1 }
+    let lo = Math.min(...cs.map((pt) => pt.corr)), hi = Math.max(...cs.map((pt) => pt.corr))
+    if (hi - lo < 0.04) { lo -= 0.05; hi += 0.05 }
+    const pad = (hi - lo) * 0.1
+    return { min: Math.max(-1, lo - pad), max: Math.min(1, hi + pad) }
+})
+function corrY(v: number): number {
+    const r = corrRange.value
+    return TOP_T + TOP_H - (r.max > r.min ? ((v - r.min) / (r.max - r.min)) * TOP_H : TOP_H / 2)
+}
+const corrLine = computed(() => {
+    const c = chart.value, cs = corrSeries.value, sData = series.value
+    if (!c || !cs || !cs.length || sData.length < 2) return ''
+    const t0 = sData[0].ts, t1 = sData[sData.length - 1].ts, span = t1 - t0
+    if (span <= 0) return ''
+    const n = sData.length
+    const pts: string[] = []
+    for (const pt of cs) {
+        const frac = (pt.ts - t0) / span
+        if (frac < 0 || frac > 1) continue
+        pts.push(`${xAt(frac * (n - 1), n, c.projDays).toFixed(1)},${corrY(pt.corr).toFixed(1)}`)
+    }
+    return pts.join(' ')
+})
+const corrAxis = computed(() => {
+    const r = corrRange.value, mid = (r.min + r.max) / 2
+    const fmt = (v: number) => (v >= 0 ? '+' : '') + v.toFixed(2)
+    return [
+        { y: corrY(r.max), label: fmt(r.max) },
+        { y: corrY(mid), label: fmt(mid) },
+        { y: corrY(r.min), label: fmt(r.min) },
+    ]
+})
+const corrWindowLabel = (w: TrendWindow) => (w === 'cumulative' ? 'Cumul' : `${w}d`)
+const corrToggleLabel = computed(() => (corrOn.value ? '✓ Correlation overlay' : 'Correlation overlay'))
+
 // ── crosshair hover ── a styled guide + per-line dots + a themed tooltip (NOT a
 // native SVG <title>). On pointer move we map the mouse x (in viewBox units) to
 // the nearest REAL history day, then read that day's pre-computed hoverPt. The
@@ -379,6 +441,37 @@ const hovered = computed(() => {
     const c = chart.value
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
+})
+// correlation reading for the hovered day, grouped INTO the crosshair with the
+// position's own value/return/income. Four honest states, never conflated:
+//   • a number      — the rolling correlation at (nearest to) this day
+//   • "building"     — pair resolved but no rolling point yet for this day (<10
+//                      aligned return-days up to here; only on data-starved tokens)
+//   • "pending"      — the trend fetch is still in flight
+//   • "couldn't fetch" — the price fetch threw (a real failure, not a gate)
+//   • "—"            — resolved but no value (flat/undefined series)
+// Returns null when the overlay is toggled off → the row is omitted entirely.
+const corrHover = computed<{ label: string; cls: string } | null>(() => {
+    if (!(props.showCorrelation && corrOn.value)) return null
+    const h = hovered.value
+    if (!h) return null
+    const a = corrAddrs.value
+    const st = correlation.trendStateFor(a.chain, a.a, a.b, corrWindow.value)
+    if (st === 'pending') return { label: 'pending', cls: 'hm-tip-corr-muted' }
+    if (st === 'error') return { label: "couldn't fetch", cls: 'hm-tip-corr-muted' }
+    const cs = corrSeries.value
+    if (!cs || !cs.length) return { label: '—', cls: 'hm-tip-corr-muted' }
+    // this day sits before the rolling series begins → not enough history yet here
+    if (h.ts < cs[0].ts) return { label: 'building', cls: 'hm-tip-corr-muted' }
+    // nearest trend point to the hovered day
+    let best = cs[0], bestD = Math.abs(cs[0].ts - h.ts)
+    for (const pt of cs) {
+        const d = Math.abs(pt.ts - h.ts)
+        if (d < bestD) { bestD = d; best = pt }
+    }
+    if (best.corr == null || Number.isNaN(best.corr)) return { label: '—', cls: 'hm-tip-corr-muted' }
+    const v = best.corr
+    return { label: (v >= 0 ? '+' : '') + v.toFixed(2), cls: 'hm-tip-corr-val' }
 })
 // tooltip x sits beside the guide but flips to the left near the right edge so it
 // never spills past the plot. Width is a fixed estimate (the box is min-width-ish).
@@ -567,6 +660,15 @@ const lineage = computed(() => {
                     <circle v-for="(d, i) in chart.dots" :key="i" :cx="d.x" :cy="d.y" :r="d.pi ? 3 : 2.4"
                         :class="d.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="d.label" />
 
+                    <!-- correlation overlay + secondary right axis (−1..1, auto-scaled) -->
+                    <template v-if="showCorrelation && corrOn && corrLine">
+                        <line :x1="chart.plotRight" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMinY"
+                            class="hm-corr-axis" />
+                        <text v-for="(a, ai) in corrAxis" :key="ai" :x="chart.plotRight + 4" :y="a.y + 3"
+                            text-anchor="start" class="hm-corr-axislabel">{{ a.label }}</text>
+                        <polyline :points="corrLine" class="hm-line-corr" />
+                    </template>
+
                     <!-- ── SECONDARY panel: cumulative income + run-rate projection ── -->
                     <text :x="chart.plotLeft" :y="chart.botTop - 8" text-anchor="start" class="hm-panel-label">Income
                         earned (fees +
@@ -610,6 +712,9 @@ const lineage = computed(() => {
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
                                         class="hm-tip-v">{{
                                         hovered.incomeLabel }}</span></div>
+                                <div v-if="corrHover" class="hm-tip-row"><span
+                                        class="hm-tip-k hm-tip-k-corr">Corr</span><span class="hm-tip-v"
+                                        :class="corrHover.cls">{{ corrHover.label }}</span></div>
                             </div>
                         </foreignObject>
                     </g>
@@ -621,7 +726,18 @@ const lineage = computed(() => {
                     <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
+                    <span v-if="showCorrelation && corrOn" class="hm-key hm-key-corr">Correlation</span>
                     <span class="hm-basis">{{ facts.sourceLabel }}</span>
+                </div>
+
+                <!-- correlation overlay toggle + window selector -->
+                <div v-if="showCorrelation" class="hm-corr-ctrl">
+                    <button class="hm-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">{{ corrToggleLabel
+                        }}</button>
+                    <span v-if="corrOn" class="hm-corr-wins">
+                        <button v-for="w in ([14, 30] as const)" :key="String(w)" class="hm-corr-win"
+                            :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
+                    </span>
                 </div>
 
                 <!-- forecast caption: projected date each window reaches the target, at its
@@ -782,6 +898,71 @@ const lineage = computed(() => {
     fill: none;
     stroke: var(--gold);
     stroke-width: 2;
+}
+
+.hm-line-corr {
+    fill: none;
+    stroke: #85B7EB;
+    stroke-width: 1.6;
+}
+
+.hm-corr-axis {
+    stroke: #85B7EB;
+    stroke-width: 1;
+    opacity: 0.35;
+}
+
+.hm-corr-axislabel {
+    font-size: 8.5px;
+    fill: #85B7EB;
+    opacity: 0.9;
+}
+
+.hm-key-corr::before {
+    background: #85B7EB;
+}
+
+.hm-corr-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+
+.hm-corr-toggle {
+    font-size: 11px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+}
+
+.hm-corr-toggle.on {
+    color: #85B7EB;
+    border-color: color-mix(in srgb, #85B7EB 50%, var(--line));
+}
+
+.hm-corr-wins {
+    display: inline-flex;
+    gap: 4px;
+}
+
+.hm-corr-win {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    background: none;
+    border: 1px solid var(--line);
+    color: var(--muted);
+}
+
+.hm-corr-win.on {
+    color: var(--text);
+    border-color: var(--muted);
 }
 
 .hm-line-value {
@@ -1021,10 +1202,24 @@ const lineage = computed(() => {
     color: var(--green);
 }
 
+.hm-tip-k-corr {
+    color: #85B7EB;
+}
+
 .hm-tip-v {
     color: var(--text);
     font-variant-numeric: tabular-nums;
     font-weight: 600;
+}
+
+.hm-tip-corr-val {
+    color: #85B7EB;
+}
+
+.hm-tip-corr-muted {
+    color: var(--muted);
+    font-weight: 500;
+    font-variant-numeric: normal;
 }
 
 .hm-legend {

@@ -1,6 +1,9 @@
 import { defineStore } from 'pinia'
 import type { ChainKey } from '../config/contracts'
-import { correlationFor, type CorrelationResult } from '../services/correlationService'
+import {
+    correlationFor, rollingCorrelationSeries,
+    type CorrelationResult, type TrendPoint, type TrendWindow,
+} from '../services/correlationService'
 
 /**
  * correlationStore — a reactive cache of pair correlation scores. Correlation is async
@@ -14,7 +17,7 @@ import { correlationFor, type CorrelationResult } from '../services/correlationS
  * across pairs (WAVAX in several) reuses its fetched price series.
  */
 
-function pairKey(chain: ChainKey, a: string, b: string, window: number): string {
+function pairKey(chain: ChainKey, a: string, b: string, window: number | string): string {
     const [lo, hi] = [a.toLowerCase(), b.toLowerCase()].sort()
     return `${chain}:${lo}:${hi}:${window}`
 }
@@ -24,6 +27,13 @@ export const useCorrelationStore = defineStore('correlation', {
         // resolved results by pairKey; absent = not yet requested, null-score = building/no-data
         scores: {} as Record<string, CorrelationResult>,
         inflight: {} as Record<string, boolean>,
+        // resolved rolling trend series by pairKey (window-scoped)
+        trends: {} as Record<string, TrendPoint[]>,
+        trendInflight: {} as Record<string, boolean>,
+        // true when a trend fetch THREW (price fetch failed) — distinct from a legitimately
+        // empty series (resolved, no overlap / flat). Lets the crosshair say "couldn't fetch"
+        // for a real failure vs "—" for genuine no-data.
+        trendError: {} as Record<string, boolean>,
     }),
     getters: {
         /**
@@ -34,6 +44,21 @@ export const useCorrelationStore = defineStore('correlation', {
         scoreFor: (s) => (chain: ChainKey, addrA: string, addrB: string, window = 30): CorrelationResult | null => {
             const key = pairKey(chain, addrA, addrB, window)
             return s.scores[key] ?? null
+        },
+
+        /** The cached rolling trend for a pair+window, or null if not yet resolved. */
+        trendFor: (s) => (chain: ChainKey, addrA: string, addrB: string, window: TrendWindow = 30): TrendPoint[] | null => {
+            const key = pairKey(chain, addrA, addrB, window)
+            return s.trends[key] ?? null
+        },
+
+        /** Resolution state of a pair+window trend, for crosshair labelling. */
+        trendStateFor: (s) => (chain: ChainKey, addrA: string, addrB: string, window: TrendWindow = 30): 'pending' | 'error' | 'ready' | 'idle' => {
+            const key = pairKey(chain, addrA, addrB, window)
+            if (s.trendInflight[key]) return 'pending'
+            if (s.trendError[key]) return 'error'
+            if (s.trends[key]) return 'ready'
+            return 'idle'
         },
     },
     actions: {
@@ -54,6 +79,22 @@ export const useCorrelationStore = defineStore('correlation', {
         /** Ensure many pairs at once (e.g. all pairs in the portfolio). */
         ensureMany(pairs: { chain: ChainKey; a: string; b: string; window?: number }[]): void {
             for (const p of pairs) void this.ensure(p.chain, p.a, p.b, p.window ?? 30)
+        },
+
+        /** Ensure a pair's rolling trend series (dedup-guarded). Populates `trends`. */
+        async ensureTrend(chain: ChainKey, addrA: string, addrB: string, window: TrendWindow = 30): Promise<void> {
+            const key = pairKey(chain, addrA, addrB, window)
+            if (this.trends[key] || this.trendInflight[key]) return
+            this.trendInflight[key] = true
+            this.trendError[key] = false
+            try {
+                this.trends[key] = await rollingCorrelationSeries(chain, addrA, addrB, window)
+            } catch {
+                this.trends[key] = []
+                this.trendError[key] = true // a true fetch failure, not legitimate no-data
+            } finally {
+                this.trendInflight[key] = false
+            }
         },
     },
 })

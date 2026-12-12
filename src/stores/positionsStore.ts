@@ -47,6 +47,10 @@ export interface CategoryPair {
   pct: number    // % of the category's total value
   correlation: number | null       // Pearson of the pair's token returns (null while loading)
   correlationBuilding: boolean      // true when too few days of history yet
+  chain: ChainKey                   // for the trend fetch
+  addr0: string                     // token addresses (correlation is per token pair)
+  addr1: string
+  openTs: number | null             // earliest position-open ts in this pair (holding marker)
 }
 
 /**
@@ -680,7 +684,7 @@ export const usePositionsStore = defineStore('positions', {
       // per-pair value within each category — the sub-breakdown shown in the tile
       // (pair name + % share + correlation). Keyed by the distinct-pair key; carries the
       // two token addresses so correlation can be looked up (correlation is per token pair).
-      const pairAggByCat = new Map<PairType, Map<string, { label: string; usd: number; chain: ChainKey; addr0: string; addr1: string }>>(
+      const pairAggByCat = new Map<PairType, Map<string, { label: string; usd: number; chain: ChainKey; addr0: string; addr1: string; openTs: number | null }>>(
         order.map((t) => [t, new Map()]),
       )
 
@@ -698,11 +702,16 @@ export const usePositionsStore = defineStore('positions', {
         // accumulate value per pair within the category (for the tile sub-breakdown)
         const pm = pairAggByCat.get(t)!
         const existing = pm.get(pairKey)
-        if (existing) existing.usd += v
-        else pm.set(pairKey, {
-          label: `${a}/${b}`, usd: v, chain: p.chain,
-          addr0: p.pool.token0.address, addr1: p.pool.token1.address,
-        })
+        const openTs = p.createdAtTimestamp && p.createdAtTimestamp > 0 ? p.createdAtTimestamp : null
+        if (existing) {
+          existing.usd += v
+          if (openTs != null) existing.openTs = existing.openTs == null ? openTs : Math.min(existing.openTs, openTs)
+        } else {
+          pm.set(pairKey, {
+            label: `${a}/${b}`, usd: v, chain: p.chain,
+            addr0: p.pool.token0.address, addr1: p.pool.token1.address, openTs,
+          })
+        }
         // PnL + total return (only for positions with a known principal)
         if (p.principalUsd != null && p.principalUsd > 0) {
           const pnl = v - p.principalUsd
@@ -760,6 +769,7 @@ export const usePositionsStore = defineStore('positions', {
               label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0,
               correlation: corrRes?.score ?? null,
               correlationBuilding: corrRes?.building ?? false,
+              chain: pr.chain, addr0: pr.addr0, addr1: pr.addr1, openTs: pr.openTs,
             }
           })
           .sort((x, y) => y.usd - x.usd)
@@ -869,6 +879,8 @@ export const usePositionsStore = defineStore('positions', {
         pairs.push({ chain: p.chain, a, b })
       }
       corr.ensureMany(pairs)
+      // also fetch the 30d rolling TREND for each pair (for the sparklines)
+      for (const pr of pairs) void corr.ensureTrend(pr.chain, pr.a, pr.b, 30)
     },
     async refresh() {
       const wallet = useWalletStore()
