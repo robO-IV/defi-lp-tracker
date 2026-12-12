@@ -6,6 +6,7 @@ import { useCategoryStore } from '../stores/categoryStore'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
+import { fmtBreakevenLabel } from '../utils/forecast.ts'
 
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import Sparkline from './Sparkline.vue'
@@ -141,6 +142,12 @@ const p = computed(() => props.position)
 // + detail groups) hides behind the caret. Self-contained so it works wherever
 // the card is mounted.
 const expandedCard = ref(props.defaultExpanded)
+// A single position rendered as a MEMBER of a multi-position pair is always full — the
+// pair's two-column side-by-side layout compares members, and a collapsed member would
+// leave an empty column. So inside a pair there's no caret and no collapse; the card
+// stays expanded. Standalone single positions keep the caret as before.
+const isExpanded = computed(() => props.inMultiPositionPair || expandedCard.value)
+const caretLabel = computed(() => (expandedCard.value ? '▾ details' : '▸ details'))
 
 const pairLabel = computed(() => `${p.value.pool.token0.symbol} / ${p.value.pool.token1.symbol}`)
 const dexLabel = computed(() => (p.value.dex === 'pharaoh-cl' ? 'Pharaoh CL' : 'Uniswap V3'))
@@ -292,15 +299,15 @@ const runRateAprPct = computed(() => {
   return rr ? rr.aprPct : null
 })
 
+// projected recovery/breakeven label: uniform "~Mon 'YY · ~Nd at current yield"
+// (date + duration), the same shape every surface uses. Anchored at now.
 function incomeEta(aprPct: number | null, value: number, gapUsd: number): string {
   if (aprPct == null || aprPct <= 0 || value <= 0 || gapUsd <= 0) return ''
   const dailyIncome = (value * (aprPct / 100)) / 365
   if (dailyIncome <= 0) return ''
   const days = gapUsd / dailyIncome
-  if (days > 3650) return '10y+ at current yield'
-  if (days >= 365) return `~${(days / 365).toFixed(1)}y at current yield`
-  if (days >= 60) return `~${Math.round(days / 30)}mo at current yield`
-  return `~${Math.round(days)}d at current yield`
+  const label = fmtBreakevenLabel(days, Math.floor(Date.now() / 1000))
+  return label ? `${label} at current yield` : ''
 }
 
 // pre-formatted recovery strings (keep template free of nullable arithmetic)
@@ -379,6 +386,20 @@ const currentSplit = computed(() => {
   return { v0, v1, pct0: (v0 / total) * 100, pct1: (v1 / total) * 100 }
 })
 
+// entry→current composition, shown ADJACENT in the headline so the drift story reads
+// left→right (entry → now) in one place. Labels built here (not in the template) to
+// keep the SFC interpolations bare — a literal inside {{ }} trips the parser.
+const sym0 = computed(() => p.value.pool.token0.symbol)
+const sym1 = computed(() => p.value.pool.token1.symbol)
+const compPct = (s: { pct0: number; pct1: number } | null, a: string, b: string) =>
+  s ? `${s.pct0.toFixed(0)}% ${a} · ${s.pct1.toFixed(0)}% ${b}` : ''
+const entryCompLabel = computed(() => compPct(entrySplit.value, sym0.value, sym1.value))
+const currentCompLabel = computed(() => compPct(currentSplit.value, sym0.value, sym1.value))
+const entryCompTitle = computed(() =>
+  entrySplit.value ? `Entry: ${fmtUsd(entrySplit.value.v0)} ${sym0.value} · ${fmtUsd(entrySplit.value.v1)} ${sym1.value}` : '')
+const currentCompTitle = computed(() =>
+  currentSplit.value ? `Now: ${fmtUsd(currentSplit.value.v0)} ${sym0.value} · ${fmtUsd(currentSplit.value.v1)} ${sym1.value}` : '')
+
 </script>
 
 <template>
@@ -434,10 +455,9 @@ const currentSplit = computed(() => {
       <div class="top-right">
         <div class="statusline">
           <span class="status" :class="statusMeta.cls"><i aria-hidden="true" />{{ statusMeta.label }}</span>
-          <button class="caret" @click="expandedCard = !expandedCard" :aria-expanded="expandedCard"
-            :aria-label="expandedCard ? 'Hide details' : 'Show details'">
-            {{ expandedCard ? '▾ details' : '▸ details' }}
-          </button>
+          <button v-if="!inMultiPositionPair" class="caret" @click="expandedCard = !expandedCard"
+            :aria-expanded="expandedCard" :aria-label="expandedCard ? 'Hide details' : 'Show details'">{{ caretLabel
+            }}</button>
         </div>
         <!-- compact range bar in the scan row -->
         <div class="range" v-if="p.status !== 'closed'">
@@ -448,14 +468,17 @@ const currentSplit = computed(() => {
           <span class="num edge right">{{ fmtPrice(priceUpper) }}</span>
         </div>
         <p v-else class="subtle closed-range num">Closed · ticks {{ p.tickLower }} → {{ p.tickUpper }}</p>
-        <!-- current composition: the complement to where price sits in the range.
-             As price drifts toward an edge, the mix tilts into that token. Dollar
-             split on hover; the at-a-glance percentages sit under the bar. -->
-        <div v-if="currentSplit" class="composition num" aria-label="Current token composition"
-          :title="`${fmtUsd(currentSplit.v0)} ${p.pool.token0.symbol} · ${fmtUsd(currentSplit.v1)} ${p.pool.token1.symbol}`">
-          <span class="comp-seg">{{ currentSplit.pct0.toFixed(0) }}% {{ p.pool.token0.symbol }}</span>
-          <span class="comp-dot">·</span>
-          <span class="comp-seg">{{ currentSplit.pct1.toFixed(0) }}% {{ p.pool.token1.symbol }}</span>
+        <!-- entry → current composition, side by side: the drift story in one place.
+             Reads left→right from where the mix started to where it sits now as price
+             moved through the range. Dollar splits on hover. -->
+        <div v-if="currentSplit" class="composition num" aria-label="Entry and current token composition">
+          <span v-if="entryCompLabel" class="comp-entry" :title="entryCompTitle">
+            <span class="comp-tag">entry</span> {{ entryCompLabel }}
+          </span>
+          <span v-if="entryCompLabel" class="comp-arrow" aria-hidden="true">→</span>
+          <span class="comp-now" :title="currentCompTitle">
+            <span class="comp-tag">now</span> {{ currentCompLabel }}
+          </span>
         </div>
       </div>
     </div>
@@ -486,7 +509,7 @@ const currentSplit = computed(() => {
     </div>
 
     <!-- DETAIL BODY (behind the caret) -->
-    <div v-if="expandedCard" class="card-body">
+    <div v-if="isExpanded" class="card-body">
       <!-- EARN ROW: reported history (left) ↔ forward run-rate (right), two columns.
          Both gated on unlock (sparkline + projection light up together). Until
          then, a hint announces the feature. -->
@@ -849,9 +872,33 @@ header {
   opacity: 0.5;
 }
 
+/* entry → now composition pairing */
+.comp-entry {
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+.comp-now {
+  white-space: nowrap;
+}
+
+.comp-arrow {
+  opacity: 0.55;
+  padding: 0 1px;
+}
+
+.comp-tag {
+  font-size: 8.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+  margin-right: 1px;
+}
+
 .top-right .composition {
   align-self: stretch;
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 @container (max-width: 560px) {

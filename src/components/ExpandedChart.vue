@@ -160,6 +160,7 @@ const chart = computed(() => {
 
     return {
         entryTs, entryX, lastTs,
+        dayTotals, cumIncome: income, tsArr: s.map((x) => x.ts),
         valueLine: toLine(values, topR, TOP_T, TOP_H),
         returnLine: toLine(totalRet, topR, TOP_T, TOP_H),
         incomeLine: toLine(income, incR, BOT_T, BOT_H),
@@ -256,6 +257,32 @@ const hovered = computed(() => {
     const c = chart.value
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
+})
+// current income rate — one static figure (window matures with age); crosshair shows
+// the day's earnings; cumulative keeps its line + on-line hover.
+const historyDays = computed(() => {
+    const c = chart.value
+    if (!c || c.tsArr.length < 2) return 0
+    return (c.tsArr[c.tsArr.length - 1] - c.tsArr[0]) / 86400
+})
+const currentIncomeRate = computed<{ windowLabel: string; rateLabel: string } | null>(() => {
+    const c = chart.value
+    if (!c) return null
+    const totals = c.dayTotals, n = totals.length
+    if (n === 0) return null
+    const dd = historyDays.value
+    const w = dd >= 30 ? 30 : dd >= 14 ? 14 : dd >= 7 ? 7 : 0
+    const start = w === 0 ? 0 : Math.max(0, n - w)
+    let sum = 0, days = 0
+    for (let i = start; i < n; i++) { sum += totals[i]; days++ }
+    if (days === 0) return null
+    const perDay = sum / days
+    return { windowLabel: w === 0 ? 'since active' : `${w}d avg`, rateLabel: `${fmtUsd(perDay)}/d · ${fmtUsd(perDay * 30)}/mo` }
+})
+const cumIncomeHover = computed(() => {
+    const c = chart.value
+    if (!c || hoverIdx.value == null) return null
+    return fmtUsd(c.cumIncome[hoverIdx.value] ?? 0)
 })
 const corrHover = computed<{ label: string; cls: string } | null>(() => {
     if (!(props.showCorrelation && corrOn.value)) return null
@@ -391,6 +418,10 @@ onMounted(() => { nextTick(centerOnToday) })
                     <circle :cx="hovered.x" :cy="hovered.returnY" r="3.2" class="ex-cross-dot ex-dot-return" />
                     <circle :cx="hovered.x" :cy="hovered.valueY" r="3.2" class="ex-cross-dot ex-dot-value" />
                     <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.2" class="ex-cross-dot ex-dot-income" />
+                    <text v-if="cumIncomeHover" :x="hovered.x" :y="hovered.incomeY - 6"
+                        :text-anchor="hovered.x > (W - PAD_R - 60) ? 'end' : 'start'" class="ex-cum-label">{{
+                        cumIncomeHover
+                        }}</text>
                     <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="128" style="overflow: visible">
                         <div xmlns="http://www.w3.org/1999/xhtml" class="ex-tip">
                             <div class="ex-tip-date">{{ hovered.dateLabel }}</div>
@@ -399,8 +430,6 @@ onMounted(() => { nextTick(centerOnToday) })
                             <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-value">Value</span><span
                                     class="ex-tip-v">{{
                                     hovered.valueLabel }}</span></div>
-                            <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-income">Income</span><span
-                                    class="ex-tip-v">{{ hovered.incomeLabel }}</span></div>
                             <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-earned">Earned</span><span
                                     class="ex-tip-v ex-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
                             <div v-if="corrHover" class="ex-tip-row"><span
@@ -420,6 +449,9 @@ onMounted(() => { nextTick(centerOnToday) })
                 <button v-for="w in ([14, 30] as const)" :key="String(w)" class="ex-corr-win"
                     :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
             </div>
+            <span v-if="currentIncomeRate" class="ex-inc-read">Income rate <em>({{ currentIncomeRate.windowLabel
+                    }})</em> {{
+                        currentIncomeRate.rateLabel }}</span>
             <span class="ex-hint">scroll ← → · today centered · {{ BACK_DAYS }}d back / {{ FWD_DAYS }}d forward</span>
         </div>
     </div>
@@ -726,6 +758,25 @@ onMounted(() => { nextTick(centerOnToday) })
 .ex-corr-win.on {
     color: var(--text);
     border-color: var(--muted);
+}
+
+.ex-inc-read {
+    font-size: 10.5px;
+    color: var(--green);
+    font-variant-numeric: tabular-nums;
+}
+
+.ex-inc-read em {
+    font-style: normal;
+    opacity: 0.7;
+    font-size: 9.5px;
+}
+
+.ex-cum-label {
+    font-size: 9px;
+    fill: var(--green);
+    opacity: 0.9;
+    font-variant-numeric: tabular-nums;
 }
 
 .ex-hint {

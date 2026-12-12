@@ -8,6 +8,7 @@ import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
+import { fmtBreakevenLabel } from '../utils/forecast.ts'
 
 /**
  * PositionHistoryModal — the sparkline's "expand". A focused overlay for ONE
@@ -222,7 +223,7 @@ function buildReturn(
     const slot = n > 1 ? (xAt(1, n, projDays) - xAt(0, n, projDays)) : plotW
     const barW = Math.max(1.5, Math.min(slot * 0.7, 10))
     const barH = (usd: number) => (barPeak > 0 ? Math.min(BOT_H, (usd / barPeak) * BOT_H) : 0)
-    const incomeBars = s.map((x, i) => {
+    const incomeBars = s.map((_x, i) => {
         const fee = feeAccrual[i], em = emAccrual[i]
         const feeH = barH(fee), emH = barH(em)
         // stack emissions on top of fees, both growing UP from the panel floor; clip the
@@ -241,6 +242,11 @@ function buildReturn(
 
     return {
         incomeBars,
+        // per-day accrual + timestamps, exposed so the crosshair can compute a trailing
+        // running-average income rate over a selectable window without rebuilding the chart.
+        dayTotals,
+        tsArr: s.map((x) => x.ts),
+        cumIncome: income,
         // top panel
         valueLine: polyline(values.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
         returnLine: polyline(totalRet.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
@@ -372,10 +378,10 @@ const recoveryProjection = computed(() => {
         const daysToTarget = dailyIncome <= 0
             ? null
             : rayTarget - lastRet <= 0 ? 0 : (rayTarget - lastRet) / dailyIncome
+        // uniform "~Mon 'YY · ~Nd" label (date + duration), shared across all surfaces.
         const etaLabel = daysToTarget == null ? ''
-            : daysToTarget <= 0 ? 'now'
-                : daysToTarget > MAX_PROJ_DAYS ? ''
-                    : fmtDay(lastTs + daysToTarget * 86400)
+            : daysToTarget > MAX_PROJ_DAYS ? ''
+                : fmtBreakevenLabel(daysToTarget, lastTs)
 
         // The ray is drawn over the CAPPED horizon (projDays). If the target is within the
         // horizon, stop the ray AT the crossing (lands on the target line with a dot). If
@@ -522,6 +528,42 @@ const hovered = computed(() => {
     const c = chart.value
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
+})
+
+// ── current income RATE — ONE static figure, not a per-day crosshair value ──
+// The trailing-window average daily accrual AS OF NOW (the window matures with age:
+// <7d → since active, 7–14d → 7d, 14–30d → 14d, ≥30d → 30d). A 1–2 part read shown by
+// the chart controls, e.g. "30d avg: $38/d · $1,140/mo". The crosshair shows the DAY's
+// own earnings instead; cumulative keeps its line + an on-line hover label.
+const historyDays = computed(() => {
+    const c = chart.value
+    if (!c || c.tsArr.length < 2) return 0
+    return (c.tsArr[c.tsArr.length - 1] - c.tsArr[0]) / 86400
+})
+const currentIncomeRate = computed<{ windowLabel: string; rateLabel: string } | null>(() => {
+    const c = chart.value
+    if (!c) return null
+    const totals = c.dayTotals
+    const n = totals.length
+    if (n === 0) return null
+    const d = historyDays.value
+    const w = d >= 30 ? 30 : d >= 14 ? 14 : d >= 7 ? 7 : 0  // maturing window
+    const start = w === 0 ? 0 : Math.max(0, n - w)
+    let sum = 0, days = 0
+    for (let i = start; i < n; i++) { sum += totals[i]; days++ }
+    if (days === 0) return null
+    const perDay = sum / days
+    return {
+        windowLabel: w === 0 ? 'since active' : `${w}d avg`,
+        rateLabel: `${fmtUsd(perDay)}/d · ${fmtUsd(perDay * 30)}/mo`,
+    }
+})
+// cumulative total at the hovered day — the income line's own hover label (not a
+// crosshair row). Rides the income curve.
+const cumIncomeHover = computed(() => {
+    const c = chart.value
+    if (!c || hoverIdx.value == null) return null
+    return fmtUsd(c.cumIncome[hoverIdx.value] ?? 0)
 })
 // correlation reading for the hovered day, grouped INTO the crosshair with the
 // position's own value/return/income. Four honest states, never conflated:
@@ -798,6 +840,12 @@ const lineage = computed(() => {
                         <circle :cx="hovered.x" :cy="hovered.returnY" r="3.5" class="hm-cross-dot hm-dot-return" />
                         <circle :cx="hovered.x" :cy="hovered.valueY" r="3.5" class="hm-cross-dot hm-dot-value" />
                         <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.5" class="hm-cross-dot hm-dot-income" />
+                        <!-- cumulative total on the income line itself (demoted from the crosshair
+                 rows, which now show the income RATE). Small label riding the line. -->
+                        <text v-if="cumIncomeHover" :x="hovered.x" :y="hovered.incomeY - 6"
+                            :text-anchor="hovered.x > chart.plotRight - 60 ? 'end' : 'start'" class="hm-cum-label">{{
+                            cumIncomeHover
+                            }}</text>
                         <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="120" style="overflow: visible">
                             <div xmlns="http://www.w3.org/1999/xhtml" class="hm-tip">
                                 <div class="hm-tip-date">{{ hovered.dateLabel }} <span class="hm-tip-src">{{
@@ -809,9 +857,6 @@ const lineage = computed(() => {
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-value">Value</span><span
                                         class="hm-tip-v">{{
                                         hovered.valueLabel }}</span></div>
-                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
-                                        class="hm-tip-v">{{
-                                        hovered.incomeLabel }}</span></div>
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-earned">Earned</span><span
                                         class="hm-tip-v hm-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
                                 <div v-if="corrHover" class="hm-tip-row"><span
@@ -825,7 +870,7 @@ const lineage = computed(() => {
                 <div class="hm-legend subtle">
                     <span class="hm-key hm-key-return">Total return</span>
                     <span class="hm-key hm-key-value">Value</span>
-                    <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
+                    <span class="hm-key hm-key-fee">Income <em>(cumulative, to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
                     <span v-if="showCorrelation && corrOn" class="hm-key hm-key-corr">Correlation</span>
@@ -840,6 +885,13 @@ const lineage = computed(() => {
                         <button v-for="w in ([14, 30] as const)" :key="String(w)" class="hm-corr-win"
                             :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
                     </span>
+                </div>
+
+                <!-- current income rate — one static read (window matures with age) -->
+                <div v-if="currentIncomeRate" class="hm-inc-ctrl">
+                    <span class="hm-inc-label">Income rate <em class="hm-inc-win-tag">({{ currentIncomeRate.windowLabel
+                            }})</em></span>
+                    <span class="hm-inc-rate">{{ currentIncomeRate.rateLabel }}</span>
                 </div>
 
                 <!-- forecast caption: projected date each window reaches the target, at its
@@ -1092,6 +1144,45 @@ const lineage = computed(() => {
 .hm-corr-win.on {
     color: var(--text);
     border-color: var(--muted);
+}
+
+/* current income rate — one static read beside the controls */
+.hm-inc-ctrl {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+}
+
+.hm-inc-label {
+    font-size: 10.5px;
+    color: var(--green);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.hm-inc-win-tag {
+    font-style: normal;
+    text-transform: none;
+    letter-spacing: 0;
+    opacity: 0.7;
+    font-size: 9.5px;
+}
+
+.hm-inc-rate {
+    font-size: 11.5px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
+/* cumulative-total label riding the income line in the crosshair */
+.hm-cum-label {
+    font-size: 9px;
+    fill: var(--green);
+    opacity: 0.9;
+    font-variant-numeric: tabular-nums;
 }
 
 .hm-line-value {

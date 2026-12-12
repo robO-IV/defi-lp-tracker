@@ -7,6 +7,7 @@ import PairRangeBar from './PairRangeBar.vue'
 import Sparkline from './Sparkline.vue'
 import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
+import { fmtBreakevenLabel } from '../utils/forecast.ts'
 import { useCategoryStore } from '../stores/categoryStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import CorrelationSparkline from './CorrelationSparkline.vue'
@@ -200,6 +201,33 @@ function pairProjection(windowDays: number): {
 const projSinceActive = computed(() => pairProjection(0))
 const proj7 = computed(() => pairProjection(7))
 const proj14 = computed(() => pairProjection(14))
+
+// ── PAIR breakeven projection ── sum-then-project: how far the pair's COMBINED total
+// return is below its COMBINED principal, and how long the pair's combined income
+// run-rate would take to close that gap. One pair-level number, consistent with the
+// expanded pair chart's breakeven ray (summed-principal target, pair run-rate). Claim-
+// neutral: the run-rate already treats a harvest as realized, not lost. null when the
+// pair is at/above breakeven, or when there's no run-rate to carry it.
+const pairBreakeven = computed(() => {
+    // pair total-return in USD, derived from the exposed pct × principal (the getter
+    // exposes totalReturnPct, not the USD figure).
+    const pct = s.value.totalReturnPct, prin = s.value.principalUsd
+    if (pct == null || prin == null || prin <= 0) return null
+    const tr = (pct / 100) * prin
+    const gap = -tr // amount of positive total return still needed to reach principal
+    if (gap <= 0) return null // pair already whole
+    // combined annual run-rate (since-active), summed across contributing positions
+    let annual = 0
+    for (const p of allPositions.value) {
+        const rr = history.runRateFor(p.chain, p.id, p.principalUsd ?? null, 0)
+        if (rr) annual += rr.annualUsd
+    }
+    if (annual <= 0) return null
+    const days = gap / (annual / 365)
+    const label = fmtBreakevenLabel(days, Math.floor(Date.now() / 1000))
+    if (!label) return null
+    return { remainingLabel: fmtUsd(gap), etaLabel: `${label} at current yield` }
+})
 // active-position count for the compact header note (folded inline so it no longer
 // floats to its own line)
 const projContributing = computed(() =>
@@ -454,6 +482,15 @@ const avgDays = computed(() => {
                         v-if="projSinceActive.claimedMonthlyUsd > 0"> · {{ fmtUsd0(projSinceActive.claimedMonthlyUsd) }}
                         claimed</template>
                 </span>
+            </div>
+
+            <!-- PAIR breakeven: shown only when the pair is underwater on combined total
+             return. Sum-then-project — the combined gap and the days the pair's combined
+             yield would take to close it, mirroring the expanded chart's breakeven ray. -->
+            <div v-if="pairBreakeven" class="pair-breakeven num">
+                <span class="pbe-label">To break even</span>
+                <span class="pbe-val">{{ pairBreakeven.remainingLabel }}</span>
+                <span class="pbe-eta">· {{ pairBreakeven.etaLabel }}</span>
             </div>
         </div><!-- /pair-detail -->
 
@@ -826,6 +863,36 @@ const avgDays = computed(() => {
 .proj-split em {
     font-style: normal;
     color: var(--amber);
+}
+
+/* pair breakeven — forward-looking, shown only when the pair is underwater. Reads like
+   the single-card recovery line: gap · ETA. Amber-tinted to match the projection zone. */
+.pair-breakeven {
+    margin: 8px 0 0;
+    padding: 7px 12px;
+    border: 1px solid color-mix(in srgb, var(--gold) 20%, var(--line));
+    border-radius: 8px;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12.5px;
+}
+
+.pbe-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+}
+
+.pbe-val {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.pbe-eta {
+    color: var(--amber);
+    font-size: 11.5px;
 }
 
 /* emissions flagged — temporary dollars */

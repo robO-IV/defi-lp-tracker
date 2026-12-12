@@ -6,6 +6,7 @@ import { useClaimsStore } from '../stores/claimsStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
+import { fmtBreakevenLabel } from '../utils/forecast.ts'
 
 /**
  * PairHistoryModal — the pair sparkline's "expand". The pair analogue of
@@ -213,6 +214,9 @@ function buildReturn(
 
     return {
         incomeBars,
+        dayTotals,
+        tsArr: d.map((x) => x.ts),
+        cumIncome: income,
         valueLine: polyline(values.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
         returnLine: polyline(totalRet.map((v, i) => ({ i, v })), n, topR, TOP_T, TOP_H, projDays),
         breakevenY,
@@ -342,6 +346,39 @@ const hovered = computed(() => {
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
 })
+
+// ── current income RATE — one static figure (summed across the pair), not per-day ──
+// Trailing-window average daily accrual AS OF NOW; window matures with age. A 1–2 part
+// read by the chart controls. Crosshair shows the DAY's earnings; cumulative keeps its
+// line + an on-line hover label.
+const historyDays = computed(() => {
+    const c = chart.value
+    if (!c || c.tsArr.length < 2) return 0
+    return (c.tsArr[c.tsArr.length - 1] - c.tsArr[0]) / 86400
+})
+const currentIncomeRate = computed<{ windowLabel: string; rateLabel: string } | null>(() => {
+    const c = chart.value
+    if (!c) return null
+    const totals = c.dayTotals, n = totals.length
+    if (n === 0) return null
+    const dd = historyDays.value
+    const w = dd >= 30 ? 30 : dd >= 14 ? 14 : dd >= 7 ? 7 : 0
+    const start = w === 0 ? 0 : Math.max(0, n - w)
+    let sum = 0, days = 0
+    for (let i = start; i < n; i++) { sum += totals[i]; days++ }
+    if (days === 0) return null
+    const perDay = sum / days
+    return {
+        windowLabel: w === 0 ? 'since active' : `${w}d avg`,
+        rateLabel: `${fmtUsd(perDay)}/d · ${fmtUsd(perDay * 30)}/mo`,
+    }
+})
+const cumIncomeHover = computed(() => {
+    const c = chart.value
+    if (!c || hoverIdx.value == null) return null
+    return fmtUsd(c.cumIncome[hoverIdx.value] ?? 0)
+})
+
 // correlation reading for the hovered day, grouped into the crosshair with the
 // pair's value/return/income. Four honest states (number / building / pending /
 // couldn't fetch / —), never conflated. Null when toggled off → row omitted.
@@ -406,6 +443,25 @@ const facts = computed(() => {
         positionsLabel: `${s.value.positionCount} position${s.value.positionCount === 1 ? '' : 's'}`,
     }
 })
+
+// ── pair breakeven projection (sum-then-project) ── the readout the pair chart was
+// missing: the chart already draws the summed-principal breakeven LINE, but no ETA. Here
+// is the gap + days, consistent with the expanded chart's ray and the summary card.
+const pairBreakeven = computed(() => {
+    // pair total-return USD, derived from the exposed pct × principal.
+    const pct = s.value.totalReturnPct, prin = s.value.principalUsd
+    if (pct == null || prin == null || prin <= 0) return null
+    const tr = (pct / 100) * prin
+    const gap = -tr
+    if (gap <= 0) return null
+    const rr = pairRunRate()
+    if (!rr || rr.annualUsd <= 0) return null
+    const days = gap / (rr.annualUsd / 365)
+    const anchor = series.value.length ? series.value[series.value.length - 1].ts : Math.floor(Date.now() / 1000)
+    const label = fmtBreakevenLabel(days, anchor)
+    if (!label) return null
+    return { remainingLabel: fmtUsd(gap), etaLabel: `${label} at current yield`, onChartLabel: label }
+})
 </script>
 
 <template>
@@ -446,6 +502,11 @@ const facts = computed(() => {
                             class="hm-breakeven" />
                         <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
                             class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
+                        <!-- projected breakeven date on-chart (when the pair is underwater), matching
+                 the single-position chart's forecast feel. Left-anchored under the line. -->
+                        <text v-if="pairBreakeven?.onChartLabel" :x="chart.plotLeft" :y="chart.breakevenY + 12"
+                            text-anchor="start" class="hm-breakeven-eta">→ breakeven {{ pairBreakeven.onChartLabel
+                            }}</text>
                     </template>
                     <polyline :points="chart.valueLine" class="hm-line-value" />
                     <polyline :points="chart.returnLine" class="hm-line-return" />
@@ -499,6 +560,11 @@ const facts = computed(() => {
                         <circle :cx="hovered.x" :cy="hovered.returnY" r="3.5" class="hm-cross-dot hm-dot-return" />
                         <circle :cx="hovered.x" :cy="hovered.valueY" r="3.5" class="hm-cross-dot hm-dot-value" />
                         <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.5" class="hm-cross-dot hm-dot-income" />
+                        <!-- cumulative total rides the income line (its own hover, not a crosshair row) -->
+                        <text v-if="cumIncomeHover" :x="hovered.x" :y="hovered.incomeY - 6"
+                            :text-anchor="hovered.x > chart.plotRight - 60 ? 'end' : 'start'" class="hm-cum-label">{{
+                            cumIncomeHover
+                            }}</text>
                         <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="120" style="overflow: visible">
                             <div xmlns="http://www.w3.org/1999/xhtml" class="hm-tip">
                                 <div class="hm-tip-date">{{ hovered.dateLabel }}</div>
@@ -508,9 +574,6 @@ const facts = computed(() => {
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-value">Value</span><span
                                         class="hm-tip-v">{{
                                         hovered.valueLabel }}</span></div>
-                                <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
-                                        class="hm-tip-v">{{
-                                        hovered.incomeLabel }}</span></div>
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-earned">Earned</span><span
                                         class="hm-tip-v hm-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
                                 <div v-if="corrHover" class="hm-tip-row"><span
@@ -525,7 +588,7 @@ const facts = computed(() => {
                 <div class="hm-legend subtle">
                     <span class="hm-key hm-key-return">Total return</span>
                     <span class="hm-key hm-key-value">Value</span>
-                    <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
+                    <span class="hm-key hm-key-fee">Income <em>(cumulative, to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
                     <span v-if="corrOn" class="hm-key hm-key-corr">Correlation</span>
@@ -540,6 +603,13 @@ const facts = computed(() => {
                         <button v-for="w in ([14, 30] as const)" :key="String(w)" class="hm-corr-win"
                             :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
                     </span>
+                </div>
+
+                <!-- current income rate — one static read (window matures with age) -->
+                <div v-if="currentIncomeRate" class="hm-inc-ctrl">
+                    <span class="hm-inc-label">Income rate <em class="hm-inc-win-tag">({{ currentIncomeRate.windowLabel
+                            }})</em></span>
+                    <span class="hm-inc-rate">{{ currentIncomeRate.rateLabel }}</span>
                 </div>
 
                 <div class="hm-facts">
@@ -562,6 +632,11 @@ const facts = computed(() => {
                         <span class="hm-fact-label">In range (history)</span>
                         <strong>{{ facts.inRangeLabel }}</strong>
                         <span class="sub">{{ facts.inRangePctLabel }}</span>
+                    </div>
+                    <div v-if="pairBreakeven" class="hm-fact">
+                        <span class="hm-fact-label">To break even</span>
+                        <strong>{{ pairBreakeven.remainingLabel }}</strong>
+                        <span class="sub">{{ pairBreakeven.etaLabel }}</span>
                     </div>
                 </div>
                 <p class="subtle hm-note">
@@ -710,6 +785,44 @@ const facts = computed(() => {
     flex-wrap: wrap;
 }
 
+/* current income rate — one static read beside the controls */
+.hm-inc-ctrl {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+}
+
+.hm-inc-label {
+    font-size: 10.5px;
+    color: var(--green);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.hm-inc-win-tag {
+    font-style: normal;
+    text-transform: none;
+    letter-spacing: 0;
+    opacity: 0.7;
+    font-size: 9.5px;
+}
+
+.hm-inc-rate {
+    font-size: 11.5px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
+.hm-cum-label {
+    font-size: 9px;
+    fill: var(--green);
+    opacity: 0.9;
+    font-variant-numeric: tabular-nums;
+}
+
 .hm-corr-toggle {
     font-size: 11px;
     padding: 2px 10px;
@@ -763,6 +876,12 @@ const facts = computed(() => {
     font-size: 9px;
     fill: var(--muted);
     opacity: 0.8;
+}
+
+.hm-breakeven-eta {
+    font-size: 9px;
+    fill: var(--gold);
+    opacity: 0.85;
 }
 
 .hm-line-fee {
