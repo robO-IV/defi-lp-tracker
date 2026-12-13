@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import type { ChainKey } from '../config/contracts'
+import { classifyPair, pairTypeInfo, type PairType } from '../services/rebalanceMath'
 
 /**
  * Rebalance / lineage ledger.
@@ -43,15 +44,37 @@ export interface RebalanceSource {
 // model and lineage — only the toKey resolves later.
 export const PENDING_TARGET = 'pending' as const
 
+// A single recovery TARGET — one position that carries a SLICE of an exit's carried
+// loss. An exit distributes its loss across 1..4 of these (equal split this pass).
+export interface RebalanceTarget {
+    toKey: string             // "chain:tokenId" of the recovery target, or PENDING_TARGET
+    toLabel: string           // snapshot label (survives removal)
+    toChain?: string
+    toPoolLabel?: string      // e.g. "ETH/BTC 0.3%" — what this slice recovers into
+    // equal split stores 100/N explicitly, so the slice math is direct AND a future
+    // uneven mode (per-target %) is a drop-in with no model change.
+    sharePct: number
+    // this target's slice of the event's carried return = carriedReturnUsd * sharePct/100.
+    carriedReturnUsd: number
+}
+
 export interface RebalanceEvent {
     id: string                // unique (ts-based)
     ts: number                // when the rebalance happened (ms, claimsStore convention)
-    toKey: string             // "chain:tokenId" of the NEW position, or PENDING_TARGET
-    toLabel: string           // snapshot label of the target (survives removal)
-    // target descriptor — kept so a PENDING event is recognizable before it's linked
-    // (and the assignment UI can match a newly-minted position to it).
+    // ── recovery targets ── one exit distributes its carried loss across 1..4 targets
+    // (equal split). Each slice can be PENDING independently (committed before that
+    // recovery position was minted). This replaces the former single toKey/toLabel.
+    targets: RebalanceTarget[]
+
+    // ── legacy single-target fields (optional) ── older events (and the committed
+    // ledger.json before the next export) carry these instead of targets[]. The
+    // loadAll() normalizer upgrades them to a one-element targets[] on read, so every
+    // event in state always has targets[]. Writers no longer set these.
+    toKey?: string
+    toLabel?: string
     toChain?: string
-    toPoolLabel?: string      // e.g. "ETH/BTC 0.3%" — what you're rebalancing INTO
+    toPoolLabel?: string
+
     sources: RebalanceSource[]  // 1..N positions funding this rebalance
 
     // ── money model ──
@@ -62,14 +85,21 @@ export interface RebalanceEvent {
 
     // ── accountability ──
     // Σ sources' realizedReturnUsd — the net total-return the lineage owes itself.
-    // Negative means the lineage is underwater by this much; "recovered" when the
-    // active position's cumulative total return reaches −carriedReturnUsd.
+    // Negative means the lineage is underwater by this much. The event's TOTAL; each
+    // target carries its sharePct slice of it.
     carriedReturnUsd: number
     note?: string             // optional free text, e.g. "P33 loss → vol/vol for recovery"
 }
 
-/** True when an event's target position hasn't been linked yet. */
-export const isPending = (e: RebalanceEvent) => e.toKey === PENDING_TARGET
+/** A target slot is pending when its recovery position hasn't been linked yet. */
+export const isTargetPending = (t: RebalanceTarget) => t.toKey === PENDING_TARGET
+/** Event-level helpers over the targets[] (assumes normalized events). */
+export const hasPendingTarget = (e: RebalanceEvent) => (e.targets ?? []).some(isTargetPending)
+export const isFullyPending = (e: RebalanceEvent) =>
+    (e.targets ?? []).length > 0 && (e.targets ?? []).every(isTargetPending)
+/** Back-compat alias: "pending" historically meant the (single) target was unlinked.
+ *  Now true when the event has ANY pending slot (so the assignment UI still surfaces it). */
+export const isPending = (e: RebalanceEvent) => hasPendingTarget(e)
 
 const STORAGE_KEY = 'lp:rebalance:v1'
 const META_KEY = 'lp:rebalance:meta:v1' // exportedAt / lastMutatedAt cache
@@ -112,8 +142,28 @@ function loadMeta(): LineageMeta {
 // holds the user's un-exported edits, so on a per-id conflict the cache wins — it's
 // strictly newer than the last commit. A fresh browser (empty cache) gets exactly
 // the committed ledger.
+// Upgrade a legacy single-target event (toKey/toLabel/...) to the targets[] shape, so
+// every event in state always has targets[]. Idempotent — an event that already has a
+// non-empty targets[] passes through unchanged. The whole carried return becomes one
+// 100%-share slice, so recoveryFor/lineagedTargets produce identical numbers to before.
+function normalizeEvent(e: RebalanceEvent): RebalanceEvent {
+    if (Array.isArray(e.targets) && e.targets.length > 0) return e
+    const target: RebalanceTarget = {
+        toKey: e.toKey ?? PENDING_TARGET,
+        toLabel: e.toLabel ?? '',
+        toChain: e.toChain,
+        toPoolLabel: e.toPoolLabel,
+        sharePct: 100,
+        carriedReturnUsd: e.carriedReturnUsd,
+    }
+    return { ...e, targets: [target] }
+}
+
 function loadAll(): RebalanceMap {
-    return { ...fileEvents(), ...cacheEvents() }
+    const merged = { ...fileEvents(), ...cacheEvents() }
+    const out: RebalanceMap = {}
+    for (const [id, e] of Object.entries(merged)) out[id] = normalizeEvent(e)
+    return out
 }
 
 const posKey = (chain: ChainKey | string, tokenId: string) => `${chain}:${tokenId}`
@@ -146,7 +196,7 @@ export const useRebalanceStore = defineStore('rebalance', {
          * these. Newest first.
          */
         pendingEvents: (s): RebalanceEvent[] =>
-            Object.values(s.events).filter((e) => e.toKey === PENDING_TARGET).sort((a, b) => b.ts - a.ts),
+            Object.values(s.events).filter((e) => (e.targets ?? []).some((t) => t.toKey === PENDING_TARGET)).sort((a, b) => b.ts - a.ts),
 
         /**
          * Lineage FEEDING a position: the rebalance events whose target is this
@@ -155,7 +205,10 @@ export const useRebalanceStore = defineStore('rebalance', {
          */
         lineageInto: (s) => (chain: ChainKey | string, tokenId: string): RebalanceEvent[] => {
             const k = posKey(chain, tokenId)
-            return Object.values(s.events).filter((e) => e.toKey === k).sort((a, b) => a.ts - b.ts)
+            // an event feeds this position if ANY of its target slices point at it.
+            return Object.values(s.events)
+                .filter((e) => (e.targets ?? []).some((t) => t.toKey === k))
+                .sort((a, b) => a.ts - b.ts)
         },
 
         /**
@@ -176,9 +229,13 @@ export const useRebalanceStore = defineStore('rebalance', {
          */
         carriedReturnInto: (s) => (chain: ChainKey | string, tokenId: string): number => {
             const k = posKey(chain, tokenId)
-            return Object.values(s.events)
-                .filter((e) => e.toKey === k)
-                .reduce((sum, e) => sum + e.carriedReturnUsd, 0)
+            // sum the SLICES aimed at this position, across every event's targets[].
+            // A position targeted by several exits accumulates their slices naturally.
+            let sum = 0
+            for (const e of Object.values(s.events)) {
+                for (const t of (e.targets ?? [])) if (t.toKey === k) sum += t.carriedReturnUsd
+            }
+            return sum
         },
 
         /**
@@ -193,14 +250,73 @@ export const useRebalanceStore = defineStore('rebalance', {
             activeTotalReturnUsd: number,
         ): { carriedReturnUsd: number; targetUsd: number; recoveredUsd: number; remainingUsd: number; recovered: boolean } | null => {
             const k = posKey(chain, tokenId)
-            const carried = Object.values(s.events)
-                .filter((e) => e.toKey === k)
-                .reduce((sum, e) => sum + e.carriedReturnUsd, 0)
+            // sum the per-target SLICES aimed at this position (pending slices carry
+            // toKey===PENDING_TARGET, so they never match a real key — excluded for free).
+            let carried = 0
+            for (const e of Object.values(s.events)) {
+                for (const t of (e.targets ?? [])) if (t.toKey === k) carried += t.carriedReturnUsd
+            }
             if (carried >= 0) return null // no carried loss → nothing to recover
             const targetUsd = -carried                                   // e.g. $50 to make up
             const recoveredUsd = Math.max(0, Math.min(activeTotalReturnUsd, targetUsd))
             const remainingUsd = Math.max(0, targetUsd - activeTotalReturnUsd)
             return { carriedReturnUsd: carried, targetUsd, recoveredUsd, remainingUsd, recovered: remainingUsd <= 0 }
+        },
+
+        /**
+         * SOURCE BREAKDOWN for a target position — "where the loss is carried from".
+         * ONE GENERATION BACK only: the direct sources of the exits that fund THIS
+         * position. A source's own prior lineage is NOT traversed (every position is a
+         * former parent + active child; we show only this child's immediate parents).
+         *
+         * One row per (exit event × source): the source's pair + category + tokenId, the
+         * exit DATE (the event's ts — one rebalance = one exit moment), and THIS target's
+         * carried slice of that source = source.realizedReturnUsd × (target.sharePct/100).
+         * Sorted newest exit first, so the caller can show the latest inline and roll the
+         * rest into a dropdown. Pair/category are parsed from the stored source label
+         * ("PHAR/WAVAX #689963") — no live lookup, since a source is a CLOSED position.
+         */
+        lineageSourcesInto: (s) => (
+            chain: ChainKey | string, tokenId: string,
+        ): Array<{
+            sourceKey: string; tokenId: string; pairLabel: string
+            category: PairType | null; categoryLabel: string
+            exitTs: number; carriedSliceUsd: number; eventId: string
+        }> => {
+            const k = posKey(chain, tokenId)
+            const out: Array<{
+                sourceKey: string; tokenId: string; pairLabel: string
+                category: PairType | null; categoryLabel: string
+                exitTs: number; carriedSliceUsd: number; eventId: string
+            }> = []
+            for (const e of Object.values(s.events)) {
+                // this target's slice weight within the event (only if a slot points here)
+                const tgt = (e.targets ?? []).find((t) => t.toKey === k)
+                if (!tgt) continue
+                const weight = (tgt.sharePct ?? 100) / 100
+                for (const src of (e.sources ?? [])) {
+                    // parse "PHAR/WAVAX #689963" → pair "PHAR/WAVAX", tokenId "689963"
+                    const hashIdx = src.label.lastIndexOf('#')
+                    const pairLabel = (hashIdx >= 0 ? src.label.slice(0, hashIdx) : src.label).trim()
+                    const srcTokenId = hashIdx >= 0 ? src.label.slice(hashIdx + 1).trim() : (src.key.split(':')[1] ?? '')
+                    const syms = pairLabel.split('/').map((x) => x.trim())
+                    const category = (syms.length === 2 && syms[0] && syms[1]) ? classifyPair(syms[0], syms[1]) : null
+                    out.push({
+                        sourceKey: src.key,
+                        tokenId: srcTokenId,
+                        pairLabel,
+                        category,
+                        // SHORT category name only (strip the "(stable/volatile)" gloss —
+                        // that definitional bit belongs in the category panel, not busying
+                        // up a lineage line). "Correlation (volatile/volatile)" → "Correlation".
+                        categoryLabel: category ? pairTypeInfo(category).label.split(' (')[0] : '',
+                        exitTs: e.ts,
+                        carriedSliceUsd: src.realizedReturnUsd * weight,
+                        eventId: e.id,
+                    })
+                }
+            }
+            return out.sort((a, b) => b.exitTs - a.exitTs) // newest exit first
         },
 
         /**
@@ -211,12 +327,16 @@ export const useRebalanceStore = defineStore('rebalance', {
          */
         lineagedTargets: (s): { key: string; toLabel: string; carriedReturnUsd: number }[] => {
             const byTarget = new Map<string, { key: string; toLabel: string; carriedReturnUsd: number }>()
+            // iterate every event's target SLICES, bucket by the (linked) target key,
+            // sum slices — so a position targeted by several exits shows its total debt.
             for (const e of Object.values(s.events)) {
-                if (e.toKey === PENDING_TARGET) continue
-                const row = byTarget.get(e.toKey) ?? { key: e.toKey, toLabel: e.toLabel, carriedReturnUsd: 0 }
-                row.carriedReturnUsd += e.carriedReturnUsd
-                row.toLabel = e.toLabel // latest label wins
-                byTarget.set(e.toKey, row)
+                for (const t of (e.targets ?? [])) {
+                    if (t.toKey === PENDING_TARGET) continue
+                    const row = byTarget.get(t.toKey) ?? { key: t.toKey, toLabel: t.toLabel, carriedReturnUsd: 0 }
+                    row.carriedReturnUsd += t.carriedReturnUsd
+                    row.toLabel = t.toLabel // latest label wins
+                    byTarget.set(t.toKey, row)
+                }
             }
             return [...byTarget.values()]
         },
@@ -228,7 +348,14 @@ export const useRebalanceStore = defineStore('rebalance', {
          */
         orphanedEvents: (s) => (livePositionKeys: Set<string>): RebalanceEvent[] =>
             Object.values(s.events)
-                .filter((e) => !livePositionKeys.has(e.toKey))
+                .filter((e) => {
+                    const linked = (e.targets ?? []).filter((t) => t.toKey !== PENDING_TARGET)
+                    // not orphaned while any slice is still pending (awaiting assignment),
+                    // or while any linked target is still a live position. Orphaned only
+                    // when every linked target has vanished AND nothing is pending.
+                    if (linked.length === 0) return false // all pending → not orphaned, awaiting assignment
+                    return linked.every((t) => !livePositionKeys.has(t.toKey))
+                })
                 .sort((a, b) => b.ts - a.ts),
     },
     actions: {
@@ -238,50 +365,87 @@ export const useRebalanceStore = defineStore('rebalance', {
          * Returns the created event's id.
          */
         record(input: {
-            // target is optional — omit toTokenId to commit as PENDING (new position
-            // not minted yet); link it later via assignTarget() on a refresh.
-            toChain: ChainKey | string
+            // RECOVERY TARGETS — up to 4 positions to carry the exit's loss (equal split).
+            // Each may be a live position OR left pending (not yet minted). Omitting
+            // `targets` (or passing an empty list) commits a single fully-pending slot,
+            // preserving the legacy "commit now, assign later" flow. Legacy callers may
+            // still pass toTokenId/toLabel to mean a single target (converted below).
+            targets?: Array<{ toChain: ChainKey | string; toTokenId?: string | null; toLabel: string; toPoolLabel?: string }>
+            // legacy single-target inputs (still accepted)
+            toChain?: ChainKey | string
             toTokenId?: string | null
-            toLabel: string
+            toLabel?: string
             toPoolLabel?: string
             sources: Array<Omit<RebalanceSource, 'realizedReturnUsd'>>
             rolledOverUsd: number
             newCapitalUsd: number
             note?: string
+            // when the exit ACTUALLY happened (ms epoch). Exits aren't fetched on-chain
+            // (manual commit), so the date is user-set — defaults to now, backdatable for
+            // a catch-up commit logged after the fact. This is the "exited {date}" shown
+            // on each source line in a target's lineage. (Deferred: auto-detect via the
+            // position-manager burn logs, gated on the paid-Alchemy indexer.)
+            exitTs?: number
         }): string {
             const sources: RebalanceSource[] = input.sources.map((src) => ({
                 ...src,
                 realizedReturnUsd: src.principalPnlUsd + src.incomeEarnedUsd,
             }))
             const id = `rb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-            const pending = input.toTokenId == null || input.toTokenId === ''
+            const carriedTotal = sources.reduce((sum, s) => sum + s.realizedReturnUsd, 0)
 
-            // DEDUP: re-committing the same staged rebalance (same target pool + same
-            // source set) supersedes earlier PENDING commits — the last click is the
-            // only valid one. Drop prior pending events that match, so repeated commit
-            // clicks don't stack duplicates. Only pending events are superseded; an
-            // already-linked event is a real, distinct rebalance and is left alone.
+            // Resolve the target list. Prefer the new `targets` array; fall back to the
+            // legacy single toTokenId/toLabel; if neither, a single fully-pending slot.
+            const rawTargets = (input.targets && input.targets.length > 0)
+                ? input.targets
+                : [{ toChain: input.toChain ?? '', toTokenId: input.toTokenId, toLabel: input.toLabel ?? '', toPoolLabel: input.toPoolLabel }]
+            const n = Math.min(4, Math.max(1, rawTargets.length))
+            const slice = rawTargets.slice(0, n)
+            // EQUAL SPLIT: every target carries 100/N of the loss. The last slice takes
+            // the rounding remainder so the slices sum EXACTLY to carriedTotal (no cent
+            // lost to N-way division).
+            const sharePct = 100 / n
+            const perSlice = carriedTotal / n
+            const targets: RebalanceTarget[] = slice.map((t, i) => {
+                const pending = t.toTokenId == null || t.toTokenId === ''
+                const carriedReturnUsd = i === n - 1
+                    ? carriedTotal - perSlice * (n - 1) // remainder on the last slice
+                    : perSlice
+                return {
+                    toKey: pending ? PENDING_TARGET : posKey(t.toChain, t.toTokenId as string),
+                    toLabel: t.toLabel,
+                    toChain: String(t.toChain),
+                    toPoolLabel: t.toPoolLabel,
+                    sharePct,
+                    carriedReturnUsd,
+                }
+            })
+
+            // DEDUP: re-committing the same staged rebalance (same target pool set + same
+            // source set) supersedes earlier FULLY-PENDING commits — the last click is the
+            // only valid one. Only fully-pending events are superseded; a partly/fully
+            // linked event is a real, distinct rebalance and is left alone.
             const srcSig = [...sources.map((s) => s.key)].sort().join(',')
+            const poolSig = [...slice.map((t) => t.toPoolLabel ?? '')].sort().join('|')
             for (const [eid, ev] of Object.entries(this.events)) {
-                if (ev.toKey !== PENDING_TARGET) continue
-                if ((ev.toPoolLabel ?? '') !== (input.toPoolLabel ?? '')) continue
+                if (!isFullyPending(ev)) continue
+                const evPoolSig = [...(ev.targets ?? []).map((t) => t.toPoolLabel ?? '')].sort().join('|')
+                if (evPoolSig !== poolSig) continue
                 const evSig = [...ev.sources.map((s) => s.key)].sort().join(',')
                 if (evSig === srcSig) delete this.events[eid]
             }
 
             const event: RebalanceEvent = {
                 id,
-                ts: Date.now(),
-                toKey: pending ? PENDING_TARGET : posKey(input.toChain, input.toTokenId as string),
-                toLabel: input.toLabel,
-                toChain: String(input.toChain),
-                toPoolLabel: input.toPoolLabel,
+                ts: input.exitTs ?? Date.now(), // user-set exit date, else now
+
+                targets,
                 sources,
                 exitTotalUsd: sources.reduce((sum, s) => sum + s.exitUsd, 0),
                 rolledOverUsd: input.rolledOverUsd,
                 newCapitalUsd: input.newCapitalUsd,
                 deployedUsd: input.rolledOverUsd + input.newCapitalUsd,
-                carriedReturnUsd: sources.reduce((sum, s) => sum + s.realizedReturnUsd, 0),
+                carriedReturnUsd: carriedTotal,
                 note: input.note,
             }
             this.events[id] = event
@@ -294,12 +458,18 @@ export const useRebalanceStore = defineStore('rebalance', {
          * shows up in a refresh (the orphan-assignment step). Links toKey so the
          * lineage attaches to the now-live active position.
          */
-        assignTarget(id: string, chain: ChainKey | string, tokenId: string, label?: string) {
+        assignTarget(id: string, chain: ChainKey | string, tokenId: string, label?: string, slotIndex?: number) {
             const e = this.events[id]
-            if (!e) return
-            e.toKey = posKey(chain, tokenId)
-            e.toChain = String(chain)
-            if (label) e.toLabel = label
+            if (!e || !Array.isArray(e.targets)) return
+            // fill a specific pending slot, or the first pending slot when none given.
+            const idx = slotIndex != null
+                ? slotIndex
+                : e.targets.findIndex((t) => t.toKey === PENDING_TARGET)
+            const slot = e.targets[idx]
+            if (!slot || slot.toKey !== PENDING_TARGET) return
+            slot.toKey = posKey(chain, tokenId)
+            slot.toChain = String(chain)
+            if (label) slot.toLabel = label
             this.persist()
         },
 

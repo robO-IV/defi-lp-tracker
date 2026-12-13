@@ -6,7 +6,7 @@ import { useCategoryStore } from '../stores/categoryStore'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import type { LPPosition } from '../types/positions'
 import { tickToPrice } from '../services/positionCalculator'
-import { fmtBreakevenLabel } from '../utils/forecast.ts'
+import { fmtBreakevenLabel } from '../utils/forecast'
 
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import Sparkline from './Sparkline.vue'
@@ -277,6 +277,25 @@ const recovery = computed(() =>
 )
 // the rebalance events that funded this position (its lineage bricks), for context.
 const lineage = computed(() => rebalance.lineageInto(p.value.chain, p.value.id))
+// SOURCE BREAKDOWN (1 generation back) — where the carried loss came from. Newest exit
+// first; the card shows the latest INLINE_SOURCES inline, the rest behind a dropdown.
+const INLINE_SOURCES = 2
+const lineageSources = computed(() => rebalance.lineageSourcesInto(p.value.chain, p.value.id))
+const inlineSources = computed(() => lineageSources.value.slice(0, INLINE_SOURCES))
+const extraSources = computed(() => lineageSources.value.slice(INLINE_SOURCES))
+const sourcesOpen = ref(false)
+// finished per-source line label (pair · category · #id · exited date · slice) — built
+// in script so the template interpolation stays a bare identifier (word-wrap hazard).
+function sourceLine(src: {
+  pairLabel: string; categoryLabel: string; tokenId: string; exitTs: number; carriedSliceUsd: number
+}): string {
+  const d = new Date(src.exitTs).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  const cat = src.categoryLabel ? ` (${src.categoryLabel})` : ''
+  const slice = (src.carriedSliceUsd >= 0 ? '+' : '−') + fmtUsd(Math.abs(src.carriedSliceUsd))
+  return `${src.pairLabel}${cat} #${src.tokenId} · exited ${d} · ${slice}`
+}
+const extraSourcesLabel = computed(() =>
+  `${extraSources.value.length} earlier source${extraSources.value.length === 1 ? '' : 's'}`)
 // Estimated income-only days to close a USD gap at the current total-yield APR.
 // Returns a labeled string or '' when it can't be estimated. DELIBERATELY
 // income-only and labeled as ONE path — a volatile pair can beat it via principal
@@ -505,6 +524,23 @@ const currentCompTitle = computed(() =>
       <div class="rec-note subtle">
         Funded by {{ recoveryLabels.sourceCount }} exited position{{ recoveryLabels.sourceCount === 1 ? '' : 's' }} —
         this position's total return pays the lineage back.
+      </div>
+      <!-- SOURCE BREAKDOWN (1 gen back): where the loss is carried from. Latest inline,
+           older behind a dropdown. Each line: pair · category · #id · exited date · slice. -->
+      <div v-if="lineageSources.length" class="rec-sources">
+        <div v-for="(src, i) in inlineSources" :key="`${src.eventId}:${src.sourceKey}:${i}`" class="rec-src num">
+          {{ sourceLine(src) }}
+        </div>
+        <template v-if="extraSources.length">
+          <button class="rec-src-more" @click="sourcesOpen = !sourcesOpen">
+            {{ sourcesOpen ? '▾' : '▸' }} {{ extraSourcesLabel }}
+          </button>
+          <div v-if="sourcesOpen" class="rec-src-extra">
+            <div v-for="(src, i) in extraSources" :key="`${src.eventId}:${src.sourceKey}:x${i}`" class="rec-src num">
+              {{ sourceLine(src) }}
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -1251,6 +1287,41 @@ header {
   font-size: 10px;
   margin-top: 5px;
   line-height: 1.4;
+}
+
+/* source breakdown (where the loss is carried from) */
+.rec-sources {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rec-src {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.rec-src-more {
+  align-self: flex-start;
+  margin-top: 2px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font-size: 10.5px;
+  color: var(--gold);
+}
+
+.rec-src-more:hover {
+  text-decoration: underline;
+}
+
+.rec-src-extra {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
 
 /* EARN ROW: history (left) ↔ forward rate (right). Two columns that wrap on

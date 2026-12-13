@@ -18,21 +18,32 @@ const pendingOpen = ref(true) // pending rebalances need attention — start ope
 const pendingEvents = computed(() => rebalance.pendingEvents)
 
 // positions already linked as a rebalance target (can't be a candidate again).
-const linkedTargetKeys = computed(
-    () => new Set(rebalance.allEvents.filter((e) => e.toKey !== 'pending').map((e) => e.toKey)),
-)
+// A target key now lives per-slice in each event's targets[]; collect every linked one.
+const linkedTargetKeys = computed(() => {
+    const set = new Set<string>()
+    for (const e of rebalance.allEvents) {
+        for (const t of (e.targets ?? [])) if (t.toKey !== 'pending') set.add(t.toKey)
+    }
+    return set
+})
 // a rebalance target is, by definition, a position IN THE TARGET PAIR — so pair is
 // a HARD filter: only unlinked positions matching the event's target pool are
 // candidates (there may be several PHAR/WAVAX positions if you didn't exit the
 // originals). Age is the SECONDARY sort — the freshly-minted one leads, but every
 // position in the pair is selectable. If the pool label can't be parsed (older
 // event), fall back to all unlinked so you're never stuck.
-function candidatesFor(e: { toPoolLabel?: string }): typeof positions.positions {
+// the pool label to assign against = the event's first PENDING target slot (step 1
+// surfaces one pending slot per event; the full multi-slot picker is step 2).
+function pendingPoolLabel(e: { targets?: { toKey: string; toPoolLabel?: string }[] }): string {
+    const slot = (e.targets ?? []).find((t) => t.toKey === 'pending') ?? (e.targets ?? [])[0]
+    return slot?.toPoolLabel ?? ''
+}
+function candidatesFor(e: { targets?: { toKey: string; toPoolLabel?: string }[] }): typeof positions.positions {
     const unlinked = positions.positions.filter((p) => !linkedTargetKeys.value.has(`${p.chain}:${p.id}`))
     const pairOf = (p: typeof positions.positions[number]) =>
         [p.pool.token0.symbol.toLowerCase(), p.pool.token1.symbol.toLowerCase()].sort().join('/')
-    // target pair from the event's pool label (e.g. "PHAR/WAVAX 1%" → "phar/wavax")
-    const targetPair = (e.toPoolLabel ?? '').split(' ')[0].toLowerCase()
+    // target pair from the event's pending pool label (e.g. "PHAR/WAVAX 1%" → "phar/wavax")
+    const targetPair = pendingPoolLabel(e).split(' ')[0].toLowerCase()
     const wantPair = targetPair.split('/').filter(Boolean).sort().join('/')
     const inPair = wantPair ? unlinked.filter((p) => pairOf(p) === wantPair) : []
     const pool = inPair.length > 0 ? inPair : (wantPair ? inPair : unlinked) // empty if pair known but none match
@@ -42,14 +53,28 @@ function candidatesFor(e: { toPoolLabel?: string }): typeof positions.positions 
 // the target pair name from an event's pool label ("PHAR/WAVAX 1%" → "PHAR/WAVAX").
 // In a helper (not inline) so the template interpolation stays a single short
 // expression — an inline string split/concat breaks if an editor word-wraps it.
-function targetPairName(e: { toPoolLabel?: string }): string {
-    return (e.toPoolLabel ?? '').split(' ')[0] ?? ''
+function targetPairName(e: { targets?: { toKey: string; toPoolLabel?: string }[] }): string {
+    return pendingPoolLabel(e).split(' ')[0] ?? ''
 }
-function assignPlaceholder(e: { toPoolLabel?: string }): string {
+function assignPlaceholder(e: { targets?: { toKey: string; toPoolLabel?: string }[] }): string {
     const pair = targetPairName(e)
     return pair ? `— choose the minted ${pair} position —` : '— choose the minted position —'
 }
-function pendingEmptyMsg(e: { toPoolLabel?: string }): string {
+// title for a pending event row — the pending slot's pool label, else its snapshot label.
+function pendingTitle(e: { targets?: { toKey: string; toPoolLabel?: string; toLabel?: string }[] }): string {
+    const slot = (e.targets ?? []).find((t) => t.toKey === 'pending') ?? (e.targets ?? [])[0]
+    return slot?.toPoolLabel || slot?.toLabel || ''
+}
+// how many of an event's target slots are still pending vs total — so a multi-target
+// exit shows "2 of 4 slots pending" and the user links them one at a time (each Link
+// fills the next pending slot; equal split makes slot order immaterial).
+function pendingSlotLabel(e: { targets?: { toKey: string }[] }): string {
+    const ts = e.targets ?? []
+    const pend = ts.filter((t) => t.toKey === 'pending').length
+    if (ts.length <= 1) return ''
+    return `${pend} of ${ts.length} slots pending`
+}
+function pendingEmptyMsg(e: { targets?: { toKey: string; toPoolLabel?: string }[] }): string {
     const pair = targetPairName(e)
     return pair
         ? `No unlinked ${pair} position yet — mint it, then refresh.`
@@ -247,6 +272,12 @@ const emptyTiles = computed(() => cw.value.total.filter((b) => b.usd === 0))
 // correlation). Keyed by PairType.
 const catYield = (t: PairType) => cw.value.yieldByCat[t]
 const fmtApr = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
+// APR display: "building" when the category has capital but no position has cleared the
+// 2-day working-liquidity unlock yet (maturing, not absent); otherwise the % or "—".
+const aprText = (t: PairType) => {
+    const y = catYield(t)
+    return y.aprBuilding ? 'building' : fmtApr(y.aprPct)
+}
 const fmtMo = (n: number) => fmtUsd0(n) + '/mo'
 // $/mo 30d default + a hover title carrying 7d / 14d for the trend
 const moDefault = (t: PairType) => fmtMo(catYield(t).mo30)
@@ -381,7 +412,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                     <span class="cat-leg-nums num">{{ fmtPct0(b.pct) }} · {{ fmtUsd0(b.usd) }}</span>
                     <!-- APR + correlation: hidden on very narrow (<10%) columns, which
                          show only the dot + share above (full detail in the hover). -->
-                    <span class="cat-leg-apr num">{{ fmtApr(catYield(b.type).aprPct) }} APR</span>
+                    <span class="cat-leg-apr num">{{ aprText(b.type) }} APR</span>
                     <span v-if="showCorr(b.type)" class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
                 </span>
             </div>
@@ -435,7 +466,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                         </div>
                         <!-- yield row: aggregated APR + $/mo (30d default, 7/14 on hover) -->
                         <div class="cat-tile-yield num">
-                            <span class="ct-apr">{{ fmtApr(catYield(b.type).aprPct) }} APR</span>
+                            <span class="ct-apr">{{ aprText(b.type) }} APR</span>
                             <span class="ct-mo" :title="moHover(b.type)">{{ moDefault(b.type) }} <i
                                     class="ct-win">30d</i></span>
                         </div>
@@ -580,10 +611,11 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
             <div v-if="pendingOpen" class="pending-list">
                 <div v-for="e in pendingEvents" :key="e.id" class="pending-item">
                     <div class="pending-row1 num">
-                        <strong>{{ e.toPoolLabel || e.toLabel }}</strong>
+                        <strong>{{ pendingTitle(e) }}</strong>
                         <span class="subtle">· {{ fmtEventDate(e.ts) }} · {{ fmtUsd(e.deployedUsd) }} deployed</span>
                         <span class="subtle">· carried {{ e.carriedReturnUsd >= 0 ? '+' : '−' }}{{
                             fmtUsd(Math.abs(e.carriedReturnUsd)) }}</span>
+                        <span v-if="pendingSlotLabel(e)" class="pending-slots">· {{ pendingSlotLabel(e) }}</span>
                     </div>
                     <div v-if="e.note" class="pending-note subtle">{{ e.note }}</div>
                     <div class="pending-assign">
@@ -1149,6 +1181,11 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
     gap: 6px;
     align-items: baseline;
     flex-wrap: wrap;
+}
+
+.pending-slots {
+    font-size: 11.5px;
+    color: var(--gold);
 }
 
 .pending-row1 strong {

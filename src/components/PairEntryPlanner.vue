@@ -569,6 +569,8 @@ function clearStagedRebalance() {
     lockedExits.value = {}
     commitTokenId.value = ''
     commitNote.value = ''
+    extraTargetKeys.value = []
+    commitExitDate.value = todayYmd()
     commitDone.value = null
     // the target deposit is now ONLY your added capital (exits fund separately), so
     // clearing the exit queue leaves your typed deposit alone — a cleaner separation.
@@ -673,8 +675,96 @@ const newCapitalUsd = computed(() => addedDepositUsd.value + heldTargetUsd.value
 // ── commit UI state ──
 const commitTokenId = ref('')      // the new position's tokenId (if already minted)
 const commitNote = ref('')         // optional free text ("P33 loss → vol/vol recovery")
+// exit DATE (YYYY-MM-DD) — when the exit actually happened. Defaults to today; editable
+// to backdate a catch-up commit logged after the fact (exits are manual, not fetched).
+const todayYmd = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+const commitExitDate = ref(todayYmd())
+// YYYY-MM-DD → ms epoch at LOCAL noon (noon avoids a UTC/local day-shift). Empty or
+// invalid → now, so a cleared field never produces a bogus 1970 date.
+function exitTsFromDate(ymd: string): number {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim())
+    if (!m) return Date.now()
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0)
+    return Number.isFinite(d.getTime()) ? d.getTime() : Date.now()
+}
 const commitDone = ref<string | null>(null) // event id after a successful commit
 const commitDoneMsg = ref('')      // static confirmation captured at commit (fields reset after)
+
+// ── multi-target recovery (up to 4 total) ──
+// Slot 1 is ALWAYS the new position being planned (tokenId or pending). Up to 3 EXTRA
+// recovery targets can be added from existing active positions, so one exit's carried
+// loss spreads EQUALLY across all designated targets (1..4). Each extra holds the
+// picked position's key; '' means an empty (unselected) extra slot, which is dropped.
+const extraTargetKeys = ref<string[]>([]) // "chain:tokenId" of each extra target
+const MAX_TARGETS = 4
+
+// source position keys (the exits funding this rebalance) — can't recover a loss INTO
+// a position that created it, so these are excluded from the extra-target candidates.
+const sourceKeys = computed(() => new Set(lockedExitList.value.map((e) => `${e.chain}:${e.id}`)))
+
+// candidate positions for an EXTRA recovery target: any active position that isn't a
+// source, isn't the planned new position (by tokenId), and isn't already picked.
+function extraCandidates(forSlot: number): typeof positions.positions {
+    const picked = new Set(extraTargetKeys.value.filter((_, i) => i !== forSlot).filter(Boolean))
+    const plannedKey = commitTokenId.value.trim() ? `${chain.value}:${commitTokenId.value.trim()}` : ''
+    return positions.positions.filter((p) => {
+        const k = `${p.chain}:${p.id}`
+        if (sourceKeys.value.has(k)) return false        // can't target its own source
+        if (k === plannedKey) return false               // already the primary target
+        if (picked.has(k)) return false                  // picked in another extra slot
+        return true
+    })
+}
+function addExtraTarget() {
+    if (extraTargetKeys.value.length < MAX_TARGETS - 1) extraTargetKeys.value.push('')
+}
+function removeExtraTarget(i: number) { extraTargetKeys.value.splice(i, 1) }
+
+// the final target list for record(): slot 1 (planned) + each non-empty extra. Count
+// drives the equal split. Pending primary still counts as a (pending) slot.
+const resolvedTargets = computed(() => {
+    const out: { toChain: string; toTokenId: string | null; toLabel: string; toPoolLabel?: string }[] = []
+    // slot 1 — the planned new position (tokenId or pending)
+    const tid = commitTokenId.value.trim()
+    out.push({
+        toChain: chain.value,
+        toTokenId: tid || null,
+        toLabel: tid ? `${targetPoolLabel.value} #${tid}` : `${targetPoolLabel.value} (pending)`,
+        toPoolLabel: targetPoolLabel.value,
+    })
+    // extra slots — existing active positions
+    for (const key of extraTargetKeys.value) {
+        if (!key) continue
+        const p = positions.positions.find((pp) => `${pp.chain}:${pp.id}` === key)
+        if (!p) continue
+        out.push({
+            toChain: p.chain,
+            toTokenId: p.id,
+            toLabel: `${p.pool.token0.symbol}/${p.pool.token1.symbol} #${p.id}`,
+            toPoolLabel: `${p.pool.token0.symbol}/${p.pool.token1.symbol}`,
+        })
+    }
+    return out
+})
+const targetCount = computed(() => resolvedTargets.value.length)
+// equal-split display: "N targets · X% each · $Y per target"
+const splitLabel = computed(() => {
+    const n = targetCount.value
+    if (n <= 1) return ''
+    const pct = (100 / n).toFixed(n === 3 ? 1 : 0)
+    const per = Math.abs(carriedReturnUsd.value) / n
+    return `${n} targets · ${pct}% each · ${fmtUsd(per)} per target`
+})
+// validation: duplicate extra keys collapse (guarded in candidates), and any extra must
+// resolve to a live position. Returns a blocking message or '' when clear.
+const targetWarning = computed(() => {
+    const keys = extraTargetKeys.value.filter(Boolean)
+    if (new Set(keys).size !== keys.length) return 'Duplicate recovery target — each position can hold only one slice.'
+    for (const k of keys) {
+        if (sourceKeys.value.has(k)) return "A recovery target can't be one of this exit's own sources."
+    }
+    return ''
+})
 
 // a block-explorer link to help find the freshly-minted position's tokenId.
 // Pharaoh's own UI doesn't surface tokenIds, so on Avalanche we point at the CL
@@ -703,14 +793,14 @@ const targetPoolLabel = computed(() =>
 // the orphan-assignment step on a refresh). Returns nothing; sets commitDone.
 function commitRebalance(pending: boolean) {
     if (!anyExiting.value || !meta.value) return
-    const toLabel = commitTokenId.value.trim()
-        ? `${targetPoolLabel.value} #${commitTokenId.value.trim()}`
-        : `${targetPoolLabel.value} (pending)`
+    if (targetWarning.value) return // blocked by validation
+    // build the target list. When committing as pending, force slot 1 to pending (drop
+    // its tokenId) while keeping any chosen extra targets as real recovery positions.
+    const targets = resolvedTargets.value.map((t, i) =>
+        i === 0 && pending ? { ...t, toTokenId: null, toLabel: `${targetPoolLabel.value} (pending)` } : t,
+    )
     const id = rebalance.record({
-        toChain: chain.value,
-        toTokenId: pending ? null : commitTokenId.value.trim(),
-        toLabel,
-        toPoolLabel: targetPoolLabel.value,
+        targets,
         sources: lockedExitList.value.map((e) => ({
             key: `${e.chain}:${e.id}`,
             label: e.label,
@@ -723,14 +813,16 @@ function commitRebalance(pending: boolean) {
         rolledOverUsd: rolledOverUsd.value,
         newCapitalUsd: newCapitalUsd.value,
         note: commitNote.value.trim() || undefined,
+        exitTs: exitTsFromDate(commitExitDate.value),
     })
     // capture a static confirmation BEFORE clearing (the message depends on fields
-    // we're about to reset), then clear the whole staged rebalance so the ladder's
-    // queued count drops to 0 and nothing lingers for the next rebalance.
+    // we're about to reset), then clear the whole staged rebalance.
     const tid = commitTokenId.value.trim()
-    commitDoneMsg.value = tid
-        ? `✓ Rebalance recorded → #${tid}.`
-        : '✓ Rebalance recorded (pending — link the new position on your next refresh).'
+    const n = targets.length
+    const spread = n > 1 ? ` across ${n} recovery targets` : ''
+    commitDoneMsg.value = (!pending && tid)
+        ? `✓ Rebalance recorded → #${tid}${spread}.`
+        : `✓ Rebalance recorded (pending — link the new position on your next refresh)${spread}.`
     clearStagedRebalance()
     commitDone.value = id
 }
@@ -936,12 +1028,14 @@ function saveState() {
             exitIds: [...exitIds.value],
             lockedExits: lockedExits.value,
             commitTokenId: commitTokenId.value, commitNote: commitNote.value,
+            extraTargetKeys: [...extraTargetKeys.value],
+            commitExitDate: commitExitDate.value,
         }))
     } catch { /* storage full/blocked — fine */ }
 }
 // autosave on any input change (incl. the exit queue + commit fields)
 watch(
-    [chain, poolAddress, mode, have0, have1, cashUsd, targetPct0, targetUsd, lowerPrice, upperPrice, priceOverride, inverted, exitIds, lockedExits, commitTokenId, commitNote],
+    [chain, poolAddress, mode, have0, have1, cashUsd, targetPct0, targetUsd, lowerPrice, upperPrice, priceOverride, inverted, exitIds, lockedExits, commitTokenId, commitNote, extraTargetKeys, commitExitDate],
     saveState,
     { deep: true },
 )
@@ -987,6 +1081,8 @@ onMounted(async () => {
         if (Array.isArray(s.exitIds)) exitIds.value = new Set(s.exitIds)
         if (s.lockedExits && typeof s.lockedExits === 'object') lockedExits.value = s.lockedExits
         commitTokenId.value = s.commitTokenId ?? ''; commitNote.value = s.commitNote ?? ''
+        if (Array.isArray(s.extraTargetKeys)) extraTargetKeys.value = s.extraTargetKeys
+        if (typeof s.commitExitDate === 'string' && s.commitExitDate) commitExitDate.value = s.commitExitDate
         if (poolAddress.value) await loadPool()
     } catch { /* corrupt state — ignore */ } finally {
         restoring = false
@@ -1495,20 +1591,50 @@ onMounted(async () => {
                                 </div>
 
                                 <div class="pl-commit-form">
+                                    <div class="pl-commit-daterow">
+                                        <label class="pl-commit-datelbl">Exit date</label>
+                                        <input v-model="commitExitDate" type="date" class="pl-field pl-commit-date"
+                                            :max="todayYmd()" />
+                                        <span class="subtle pl-commit-datehint">backdate for a catch-up commit</span>
+                                    </div>
                                     <input v-model="commitNote" type="text" class="pl-field pl-commit-notefield"
                                         placeholder="note (optional) — e.g. P33 loss → vol/vol recovery" />
                                     <div class="pl-commit-target">
                                         <input v-model="commitTokenId" type="text" class="pl-field pl-commit-tid"
-                                            placeholder="new position tokenId" />
+                                            placeholder="new position tokenId (recovery target 1)" />
                                         <a v-if="targetExplorerUrl" :href="targetExplorerUrl" target="_blank"
                                             rel="noopener" class="pl-commit-explorer" :title="explorerHint">find tokenId
                                             ↗</a>
                                     </div>
+
+                                    <!-- EXTRA recovery targets (up to 3 more) — spread the exit's loss across
+                   several active earners. Equal split across all designated targets. -->
+                                    <div class="pl-targets">
+                                        <div v-for="(key, i) in extraTargetKeys" :key="i" class="pl-target-row">
+                                            <select v-model="extraTargetKeys[i]" class="pl-field pl-target-sel">
+                                                <option value="">— choose a recovery target —</option>
+                                                <option v-for="p in extraCandidates(i)" :key="`${p.chain}:${p.id}`"
+                                                    :value="`${p.chain}:${p.id}`">
+                                                    {{ p.pool.token0.symbol }}/{{ p.pool.token1.symbol }} #{{ p.id }} ·
+                                                    {{
+                                                    fmtUsd(p.currentValueUsd) }}
+                                                </option>
+                                            </select>
+                                            <button class="pl-target-rm" @click="removeExtraTarget(i)"
+                                                title="Remove this recovery target">✕</button>
+                                        </div>
+                                        <button v-if="extraTargetKeys.length < MAX_TARGETS - 1" class="pl-target-add"
+                                            @click="addExtraTarget">+ add recovery target</button>
+                                        <p v-if="splitLabel" class="pl-split num">{{ splitLabel }}</p>
+                                        <p v-if="targetWarning" class="pl-target-warn">{{ targetWarning }}</p>
+                                    </div>
+
                                     <div class="pl-commit-actions">
-                                        <button class="pl-commit-btn primary" :disabled="!commitTokenId.trim()"
+                                        <button class="pl-commit-btn primary"
+                                            :disabled="!commitTokenId.trim() || !!targetWarning"
                                             @click="commitRebalance(false)">Complete with tokenId</button>
-                                        <button class="pl-commit-btn" @click="commitRebalance(true)">Commit as
-                                            pending</button>
+                                        <button class="pl-commit-btn" :disabled="!!targetWarning"
+                                            @click="commitRebalance(true)">Commit as pending</button>
                                     </div>
                                     <p v-if="commitDone" class="pl-commit-done">{{ commitDoneMsg }}</p>
                                     <p v-else class="subtle pl-commit-hint">
@@ -2255,6 +2381,93 @@ onMounted(async () => {
 
 .pl-commit-explorer:hover {
     text-decoration: underline;
+}
+
+/* exit-date row */
+.pl-commit-daterow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.pl-commit-datelbl {
+    font-size: 11.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.pl-commit-date {
+    width: auto;
+    flex: 0 0 auto;
+}
+
+.pl-commit-datehint {
+    font-size: 11px;
+}
+
+/* multi-target recovery picker */
+.pl-targets {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.pl-target-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.pl-target-sel {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.pl-target-rm {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.pl-target-rm:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
+.pl-target-add {
+    align-self: flex-start;
+    border: 1px dashed var(--line);
+    background: none;
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.pl-target-add:hover {
+    color: var(--text);
+    border-color: var(--muted);
+}
+
+.pl-split {
+    font-size: 11.5px;
+    color: var(--gold);
+    margin: 2px 0 0;
+}
+
+.pl-target-warn {
+    font-size: 11.5px;
+    color: var(--amber, #d9a441);
+    margin: 2px 0 0;
 }
 
 .pl-commit-actions {

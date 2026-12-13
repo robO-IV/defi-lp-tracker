@@ -8,7 +8,7 @@ import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
-import { fmtBreakevenLabel } from '../utils/forecast.ts'
+import { fmtBreakevenLabel } from '../utils/forecast'
 
 /**
  * PositionHistoryModal — the sparkline's "expand". A focused overlay for ONE
@@ -693,18 +693,21 @@ const lineage = computed(() => {
     const evs = lineageEvents.value
     if (evs.length === 0) return null
     const rec = rebalance.recoveryFor(p.value.chain, p.value.id, ownTotalReturnUsd.value)
-    // the bricks: every exited source across the funding rebalances, with its figures
-    const bricks = evs.flatMap((e) =>
-        e.sources.map((src) => ({
-            label: src.label,
-            exitUsd: src.exitUsd,
-            realizedReturnUsd: src.realizedReturnUsd,
-            date: fmtDay(e.ts / 1000),
-            retLabel: `${src.realizedReturnUsd >= 0 ? '+' : '−'}${fmtUsd(Math.abs(src.realizedReturnUsd))}`,
-            retNeg: src.realizedReturnUsd < 0,
-        })),
-    )
-    const carried = evs.reduce((sum, e) => sum + e.carriedReturnUsd, 0)
+    // the bricks (1 gen back): each funding source with pair · category · #id · exited
+    // date · THIS position's carried slice of it. From the store getter so the slice
+    // respects the target's share% (a source split across targets shows only our slice).
+    const srcRows = rebalance.lineageSourcesInto(p.value.chain, p.value.id)
+    const bricks = srcRows.map((src) => ({
+        pairLabel: src.pairLabel,
+        categoryLabel: src.categoryLabel,
+        tokenId: src.tokenId,
+        date: fmtDay(src.exitTs / 1000),
+        sliceLabel: `${src.carriedSliceUsd >= 0 ? '+' : '−'}${fmtUsd(Math.abs(src.carriedSliceUsd))}`,
+        sliceNeg: src.carriedSliceUsd < 0,
+    }))
+    // carried = THIS position's summed slices (not the events' totals) — the real debt
+    // this position inherited. rec.carriedReturnUsd already computes it per-slice.
+    const carried = rec ? rec.carriedReturnUsd : rebalance.carriedReturnInto(p.value.chain, p.value.id)
     const pct = rec && rec.targetUsd > 0 ? Math.min(100, (rec.recoveredUsd / rec.targetUsd) * 100) : 100
     return {
         bricks,
@@ -941,12 +944,14 @@ const lineage = computed(() => {
                             whole
                             journey</span>
                     </div>
-                    <!-- the bricks: exited positions that streamed value in -->
+                    <!-- the sources (1 gen back): where the loss is carried from -->
                     <ul class="hm-lin-bricks num">
                         <li v-for="(b, i) in lineage.bricks" :key="i" class="hm-brick">
-                            <span class="hm-brick-label">{{ b.label }}</span>
-                            <span class="subtle">· {{ b.date }} · {{ fmtUsd(b.exitUsd) }} exit</span>
-                            <span class="hm-brick-ret" :class="{ neg: b.retNeg }">{{ b.retLabel }} total return</span>
+                            <span class="hm-brick-label">{{ b.pairLabel }}<span v-if="b.categoryLabel"
+                                    class="hm-brick-cat"> ({{
+                                    b.categoryLabel }})</span> #{{ b.tokenId }}</span>
+                            <span class="subtle">· exited {{ b.date }}</span>
+                            <span class="hm-brick-ret" :class="{ neg: b.sliceNeg }">{{ b.sliceLabel }}</span>
                         </li>
                     </ul>
                     <!-- holistic breakeven -->
@@ -1610,6 +1615,11 @@ const lineage = computed(() => {
 .hm-brick-label {
     font-weight: 600;
     color: var(--gold);
+}
+
+.hm-brick-cat {
+    font-weight: 400;
+    color: var(--muted);
 }
 
 .hm-brick-ret {
