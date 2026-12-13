@@ -558,7 +558,7 @@ interface HCatBucket { type: PairType; usd: number; pct: number }
 interface HCatYield {
     aprPct: number | null; aprBuilding: boolean; mo7: number; mo14: number; mo30: number
     positionCount: number; pairCount: number
-    pairs: { label: string; usd: number; pct: number }[]
+    pairs: { label: string; usd: number; pct: number; correlation: number | null }[]
     pnlUsd: number | null; totalReturnUsd: number | null
     pnlPct: number | null; totalReturnPct: number | null
     correlation: number | null
@@ -677,7 +677,7 @@ const categoryWeights = computed(() => {
             aprBuilding: aprPct == null && (aprMaturingByCat.get(t) ?? false),
             mo7: mo7.get(t) ?? 0, mo14: mo14.get(t) ?? 0, mo30: mo30.get(t) ?? 0,
             positionCount: posCount.get(t) ?? 0, pairCount: (pairAgg.get(t) ?? new Map()).size,
-            pairs: pairEntries.map((p) => ({ label: p.label, usd: p.usd, pct: p.pct })),
+            pairs: pairEntries.map((p) => ({ label: p.label, usd: p.usd, pct: p.pct, correlation: p.correlation })),
             pnlUsd: princ > 0 ? (pnlByCat.get(t) ?? 0) : null,
             totalReturnUsd: princ > 0 ? (retByCat.get(t) ?? 0) : null,
             pnlPct: princ > 0 ? ((pnlByCat.get(t) ?? 0) / princ) * 100 : null,
@@ -716,6 +716,10 @@ const moHover = (t: PairType) => `7d ${fmtMo(catY(t).mo7)} · 14d ${fmtMo(catY(t
 // addresses, so the blended category score is fetched by address via primeCorrelations.
 // '—' means null (still loading, or a pair whose snapshot predates address persistence).
 const fmtCorr = (t: PairType) => { const c = catY(t).correlation; return c == null ? '—' : (c >= 0 ? '+' : '') + c.toFixed(2) }
+// per-pair correlation (suppress near-zero → '—', matching the live app), and the
+// cashflow gate (correlation is noise for stable/volatile, hidden there like live).
+const fmtPairCorr = (c: number | null) => (c == null || Math.abs(c) < 0.005 ? '—' : (c >= 0 ? '+' : '') + c.toFixed(2))
+const showCorr = (t: PairType) => t !== 'cashflow'
 const fmtPct0 = (n: number) => n.toFixed(0) + '%'
 // finished count label (built in script so the template interpolation stays a bare
 // call — avoids the multiline-string-in-{{}} SFC parse hazard)
@@ -1009,6 +1013,9 @@ const syncedLabel = computed(() => {
                             <div v-if="catY(b.type).pairs.length" class="cat-tile-pairs">
                                 <span v-for="pr in catY(b.type).pairs" :key="pr.label" class="ct-pair">
                                     <span class="ct-pair-name">{{ pr.label }}</span>
+                                    <span v-if="showCorr(b.type)" class="ct-pair-corr num"
+                                        :title="`correlation of ${pr.label} token returns (30d)`">ρ {{
+                                        fmtPairCorr(pr.correlation) }}</span>
                                     <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
                                 </span>
                             </div>
@@ -1030,7 +1037,8 @@ const syncedLabel = computed(() => {
                                 <span class="ct-mo" :title="moHover(b.type)">{{ moDefault(b.type) }} <i
                                         class="ct-win">30d</i></span>
                             </div>
-                            <div class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type) }}</b></div>
+                            <div v-if="showCorr(b.type)" class="cat-tile-corr num">correlation <b>ρ {{ fmtCorr(b.type)
+                                    }}</b></div>
                             <div class="cat-tile-note">{{ catNote(b.type) }}</div>
                         </div>
                         <div v-for="b in emptyTiles" :key="b.type" class="cat-tile-empty">
@@ -1776,22 +1784,31 @@ const syncedLabel = computed(() => {
     gap: 10px;
 }
 
+/* id block shrinks (so a long "N pos · M pairs" can truncate) while the value stays
+   fixed — prevents the count text colliding with the dollar value. */
 .ct-head-id {
     display: flex;
     align-items: baseline;
     gap: 7px;
     min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
 }
 
 .cat-tile-label {
     font-size: 13px;
     color: var(--text);
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .ct-counts {
     font-size: 11px;
     color: var(--muted);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
 }
 
 .ct-head-val {
@@ -1835,7 +1852,6 @@ const syncedLabel = computed(() => {
 
 .ct-pair {
     display: flex;
-    justify-content: space-between;
     align-items: baseline;
     gap: 8px;
     font-size: 11.5px;
@@ -1846,6 +1862,14 @@ const syncedLabel = computed(() => {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.ct-pair-corr {
+    color: #85B7EB;
+    flex-shrink: 0;
+    font-size: 10.5px;
 }
 
 .ct-pair-pct {
