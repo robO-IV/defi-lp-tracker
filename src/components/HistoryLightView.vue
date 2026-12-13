@@ -9,6 +9,7 @@ import { seedClaimsFromHistory } from '../services/historyToClaims'
 import { seedCategoriesFromHistory } from '../services/historyToCategories'
 import { type ObserveItem, usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useCategoryStore } from '../stores/categoryStore'
+import { useCorrelationStore } from '../stores/correlationStore'
 import { pairTypeInfo, type PairType } from '../services/rebalanceMath'
 import CategoryHistoryModal from './CategoryHistoryModal.vue'
 import type { PositionGroup } from '../stores/positionsStore'
@@ -68,6 +69,7 @@ const rebalance = useRebalanceStore()
 const claims = useClaimsStore()
 const posHistory = usePositionHistoryStore()
 const categories = useCategoryStore()
+const correlation = useCorrelationStore()
 
 // ONE-HOME RULE: positions that are a `source` in any lineage event have already
 // had their claims absorbed into that event's carriedReturnUsd. So their claims
@@ -96,11 +98,21 @@ async function load() {
             const data = (await res.json()) as HistoryFile
             if (!Array.isArray(data?.days)) continue // wrong shape (e.g. SPA index.html)
             history.value = data
+            // Hydrate the records store from the fetched days. The per-position ROWS read
+            // history.value directly, but the CATEGORY tiles ask posHistory.heatState /
+            // runRateFor, which read posHistory.records — empty in a fresh browser that never
+            // ran the live app. Without this, the working-liquidity bar reads "no in-range
+            // liquidity" and category APR is $0 even though the positions have in-range
+            // history. Ingest is dedup-guarded (by UTC day-key) and computes unlock per the
+            // 7-day rule, so the category uplift (position → pair → category) works from real
+            // data exactly as it does live.
+            posHistory.ingestHistoricalDays(data.days)
             // seed lineage from the file block so recovery bars show on the Pi page /
             // fallback without any browser localStorage (no-op if a local ledger exists).
             seedLineageFromHistory(data.lineage)
             seedClaimsFromHistory(data.claims)
             seedCategoriesFromHistory(data.categories)
+            primeCorrelations(data)
             loading.value = false
             return
         } catch { continue }
@@ -108,6 +120,26 @@ async function load() {
     error.value = 'Could not reach the history source.'
     loading.value = false
 }
+// prime correlation scores for the distinct token-address pairs in the latest day, so
+// the category blend + any pair readouts resolve. Mirrors the live app's primeCorrelations.
+// Pairs whose snapshot lacks addresses (pre-persistence) are simply skipped.
+function primeCorrelations(data: HistoryFile) {
+    const latest = data.days?.at(-1)
+    if (!latest) return
+    const seen = new Set<string>()
+    const pairs: { chain: ChainKey; a: string; b: string }[] = []
+    for (const it of latest.items) {
+        const a = it.token0Address, b = it.token1Address
+        if (!a || !b) continue
+        const [lo, hi] = [a.toLowerCase(), b.toLowerCase()].sort()
+        const k = `${it.chain}:${lo}:${hi}`
+        if (seen.has(k)) continue
+        seen.add(k)
+        pairs.push({ chain: it.chain as ChainKey, a, b })
+    }
+    if (pairs.length) correlation.ensureMany(pairs)
+}
+
 onMounted(load)
 
 // ── formatters ──
@@ -524,7 +556,7 @@ const pairView = computed(() => {
 // the history view in step with the live app. ──
 interface HCatBucket { type: PairType; usd: number; pct: number }
 interface HCatYield {
-    aprPct: number | null; mo7: number; mo14: number; mo30: number
+    aprPct: number | null; aprBuilding: boolean; mo7: number; mo14: number; mo30: number
     positionCount: number; pairCount: number
     pairs: { label: string; usd: number; pct: number }[]
     pnlUsd: number | null; totalReturnUsd: number | null
@@ -543,11 +575,15 @@ const categoryWeights = computed(() => {
     const inMap = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     const principalByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     const annualByCat = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
+    const aprMaturingByCat = new Map<PairType, boolean>(CAT_ORDER.map((t) => [t, false]))
     const mo7 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     const mo14 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     const mo30 = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
     const posCount = new Map<PairType, number>(CAT_ORDER.map((t) => [t, 0]))
-    const pairAgg = new Map<PairType, Map<string, { label: string; usd: number }>>(
+    // pairAgg now carries token ADDRESSES (from the snapshot) so correlation can be
+    // computed by address, with parity to the live app. addr0/addr1 undefined for older
+    // snapshots that predate address persistence → that pair's correlation stays null.
+    const pairAgg = new Map<PairType, Map<string, { label: string; usd: number; chain: string; addr0?: string; addr1?: string }>>(
         CAT_ORDER.map((t) => [t, new Map()]),
     )
     // PnL + total return accumulators (only positions with a known principal)
@@ -568,7 +604,13 @@ const categoryWeights = computed(() => {
         const pm = pairAgg.get(t)!
         const key = `${it.chain}:${a}/${b}`
         const ex = pm.get(key)
-        if (ex) ex.usd += v; else pm.set(key, { label: `${a}/${b}`, usd: v })
+        if (ex) {
+            ex.usd += v
+            // backfill addresses if a later item in the group carries them
+            if (!ex.addr0 && it.token0Address) { ex.addr0 = it.token0Address; ex.addr1 = it.token1Address }
+        } else {
+            pm.set(key, { label: `${a}/${b}`, usd: v, chain: it.chain, addr0: it.token0Address, addr1: it.token1Address })
+        }
 
         const unlocked = posHistory.heatState(it.chain, it.id).unlocked
         if (unlocked && it.inRange) { inMap.set(t, (inMap.get(t) ?? 0) + v); inRangeUsd += v }
@@ -591,6 +633,8 @@ const categoryWeights = computed(() => {
         if (rr0 && principal != null && principal > 0) {
             principalByCat.set(t, (principalByCat.get(t) ?? 0) + principal)
             annualByCat.set(t, (annualByCat.get(t) ?? 0) + rr0.annualUsd)
+        } else if (principal != null && principal > 0) {
+            aprMaturingByCat.set(t, true) // capital present, run-rate not unlocked yet → maturing
         }
         const rr7 = posHistory.runRateFor(it.chain, it.id, principal, 7)
         if (rr7) mo7.set(t, (mo7.get(t) ?? 0) + rr7.monthlyUsd)
@@ -607,20 +651,38 @@ const categoryWeights = computed(() => {
         const principal = principalByCat.get(t) ?? 0
         const annual = annualByCat.get(t) ?? 0
         const catUsd = totalMap.get(t) ?? 0
-        const pairs = [...(pairAgg.get(t) ?? new Map()).values()]
-            .map((pr) => ({ label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0 }))
+        // per-pair correlation by ADDRESS (parity with the live app). Pairs whose snapshot
+        // predates address persistence (no addr0) resolve to null and are left out of the blend.
+        const pairEntries = [...(pairAgg.get(t) ?? new Map()).values()]
+            .map((pr) => {
+                const corrRes = (pr.addr0 && pr.addr1)
+                    ? correlation.scoreFor(pr.chain as ChainKey, pr.addr0, pr.addr1) : null
+                return {
+                    label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0,
+                    correlation: corrRes?.score ?? null,
+                }
+            })
             .sort((x, y) => y.usd - x.usd)
+        // category blended correlation = Σ(pair score × value-share), renormalized to the
+        // scored subset so a still-loading / address-less pair doesn't drag the blend to 0.
+        let blendNum = 0, blendDen = 0
+        for (const pr of pairEntries) {
+            if (pr.correlation != null) { blendNum += pr.correlation * pr.usd; blendDen += pr.usd }
+        }
+        const blendedCorrelation = blendDen > 0 ? blendNum / blendDen : null
         const princ = pnlPrincByCat.get(t) ?? 0
+        const aprPct = principal > 0 ? (annual / principal) * 100 : null
         return [t, {
-            aprPct: principal > 0 ? (annual / principal) * 100 : null,
+            aprPct,
+            aprBuilding: aprPct == null && (aprMaturingByCat.get(t) ?? false),
             mo7: mo7.get(t) ?? 0, mo14: mo14.get(t) ?? 0, mo30: mo30.get(t) ?? 0,
             positionCount: posCount.get(t) ?? 0, pairCount: (pairAgg.get(t) ?? new Map()).size,
-            pairs,
+            pairs: pairEntries.map((p) => ({ label: p.label, usd: p.usd, pct: p.pct })),
             pnlUsd: princ > 0 ? (pnlByCat.get(t) ?? 0) : null,
             totalReturnUsd: princ > 0 ? (retByCat.get(t) ?? 0) : null,
             pnlPct: princ > 0 ? ((pnlByCat.get(t) ?? 0) / princ) * 100 : null,
             totalReturnPct: princ > 0 ? ((retByCat.get(t) ?? 0) / princ) * 100 : null,
-            correlation: null,
+            correlation: blendedCorrelation,
         }]
     })) as Record<PairType, HCatYield>
 
@@ -642,12 +704,17 @@ const emptyTiles = computed(() => categoryWeights.value.total.filter((b) => b.us
 const catY = (t: PairType) => categoryWeights.value.yieldByCat[t]
 const catNote = (t: PairType) => pairTypeInfo(t).note
 const fmtApr = (n: number | null) => (n == null ? '—' : n.toFixed(1) + '%')
+// "building" when capital is present but the run-rate hasn't unlocked (≥2 days in range)
+const aprText = (t: PairType) => {
+    const y = catY(t)
+    return y.aprBuilding ? 'building' : fmtApr(y.aprPct)
+}
 const fmtMo = (n: number) => fmtUsd0(n) + '/mo'
 const moDefault = (t: PairType) => fmtMo(catY(t).mo30)
 const moHover = (t: PairType) => `7d ${fmtMo(catY(t).mo7)} · 14d ${fmtMo(catY(t).mo14)} · 30d ${fmtMo(catY(t).mo30)}`
-// correlation isn't computed in the standalone history view (its snapshot items carry
-// token symbols, not addresses, and correlation needs live price fetches by address).
-// It shows in the live app; here the slot stays a placeholder.
+// correlation IS computed here now (parity with the live app): snapshots carry token
+// addresses, so the blended category score is fetched by address via primeCorrelations.
+// '—' means null (still loading, or a pair whose snapshot predates address persistence).
 const fmtCorr = (t: PairType) => { const c = catY(t).correlation; return c == null ? '—' : (c >= 0 ? '+' : '') + c.toFixed(2) }
 const fmtPct0 = (n: number) => n.toFixed(0) + '%'
 // finished count label (built in script so the template interpolation stays a bare
@@ -918,7 +985,7 @@ const syncedLabel = computed(() => {
                             <span class="cat-leg-label">{{ CAT_SHORT[b.type] }}</span>
                         </span>
                         <span class="cat-leg-nums num">{{ fmtPct0(b.pct) }} · {{ fmtUsd0(b.usd) }}</span>
-                        <span class="cat-leg-apr num">{{ fmtApr(catY(b.type).aprPct) }} APR</span>
+                        <span class="cat-leg-apr num">{{ aprText(b.type) }} APR</span>
                         <span class="cat-leg-corr num">ρ {{ fmtCorr(b.type) }}</span>
                     </span>
                 </div>
@@ -959,7 +1026,7 @@ const syncedLabel = computed(() => {
                                 </span>
                             </div>
                             <div class="cat-tile-yield num">
-                                <span class="ct-apr">{{ fmtApr(catY(b.type).aprPct) }} APR</span>
+                                <span class="ct-apr">{{ aprText(b.type) }} APR</span>
                                 <span class="ct-mo" :title="moHover(b.type)">{{ moDefault(b.type) }} <i
                                         class="ct-win">30d</i></span>
                             </div>

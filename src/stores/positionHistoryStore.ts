@@ -20,8 +20,12 @@ import { readEnv } from '../config/env'
  * range. (Prevents a late out-of-range refresh from erasing earlier activity.)
  *
  * HEAT v2 gates (see tier3 spec):
- *  - UNLOCK (one-time): ≥2 in-range days within a trailing 7-day window. Once
- *    unlocked, stays unlocked (proof it can earn).
+ *  - UNLOCK = "working capital": ≥2 in-range days within a TRAILING 7-day window.
+ *    This is a rolling LIVENESS test, not a lifetime badge — a position that hasn't
+ *    been in range twice in the last week isn't working capital right now, regardless
+ *    of older history. The flag is only ever flipped true (never auto-cleared here),
+ *    but it's recomputed from the trailing window wherever records are (re)built, so
+ *    treat it as the rolling definition above, NOT a permanent one-time unlock.
  *  - ALIVE (rolling): ≥1 in-range day in the last 7 days. Else DEAD. Absence of
  *    an in-range snapshot for 7 days — out of range OR simply not refreshed —
  *    presumes dead ("accuracy by participation").
@@ -127,6 +131,13 @@ export interface ObserveItem {
     // positions without live pool metadata. Optional — older snapshots lack them.
     pairLabel?: string
     dex?: string
+    // token CONTRACT ADDRESSES — so the standalone history view can compute correlation
+    // (which fetches price series BY ADDRESS) with full parity to the live app. pairLabel
+    // only carries symbols, which correlation can't use. Optional — older snapshots lack
+    // them (correlation stays unavailable for those days, resolves once a snapshot with
+    // addresses lands; correlation only needs the CURRENT addresses to fetch history).
+    token0Address?: string
+    token1Address?: string
     // ── v5 rich (all optional) ──
     currentValue0Usd?: number | null
     currentValue1Usd?: number | null
@@ -568,7 +579,7 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
                         .filter((s) => dayKey(s.ts) !== today)
                     existing.snapshots = [...kept, buildSnapshot(now, it, stickyInRange)]
                 }
-                // UNLOCK check (one-time, sticky): ≥2 in-range days in trailing 7d
+                // UNLOCK (working-capital liveness): ≥2 in-range days in trailing 7d
                 const rec = this.records[k]
                 if (!rec.unlocked && inRangeDaysInWindow(rec.snapshots, UNLOCK_WINDOW_DAYS, now) >= UNLOCK_MIN_INRANGE_DAYS) {
                     rec.unlocked = true

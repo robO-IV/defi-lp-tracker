@@ -26,6 +26,9 @@ export interface CategoryBucket {
  *  a reserved correlation score + delta (Phase 2; null until built). */
 export interface CategoryYield {
   aprPct: number | null
+  aprBuilding: boolean             // true when positions exist but none have cleared the
+  // 2-day working-liquidity unlock yet → APR is maturing,
+  // not absent (show "building", not "—")
   mo7: number
   mo14: number
   mo30: number
@@ -672,6 +675,9 @@ export const usePositionsStore = defineStore('positions', {
       // annual income (APR numerator, since-active rate) + monthly income per window.
       const principalByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
       const annualByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
+      // categories that HAVE principal-bearing positions still short of the 2-day unlock
+      // (so their APR is maturing, not absent) — drives the "building" label vs "—".
+      const aprMaturingByCat = new Map<PairType, boolean>(order.map((t) => [t, false]))
       const mo7ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
       const mo14ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
       const mo30ByCat = new Map<PairType, number>(order.map((t) => [t, 0]))
@@ -739,6 +745,10 @@ export const usePositionsStore = defineStore('positions', {
         if (rr0 && principal != null && principal > 0) {
           principalByCat.set(t, (principalByCat.get(t) ?? 0) + principal)
           annualByCat.set(t, (annualByCat.get(t) ?? 0) + rr0.annualUsd)
+        } else if (principal != null && principal > 0) {
+          // has capital to measure but no run-rate yet (unlock gate / <2 snapshots):
+          // the category's APR is maturing, not missing.
+          aprMaturingByCat.set(t, true)
         }
         const rr7 = hist.runRateFor(p.chain, p.id, principal, 7)
         if (rr7) mo7ByCat.set(t, (mo7ByCat.get(t) ?? 0) + rr7.monthlyUsd)
@@ -781,8 +791,10 @@ export const usePositionsStore = defineStore('positions', {
           if (pr.correlation != null) { blendNum += pr.correlation * pr.usd; blendDen += pr.usd }
         }
         const blendedCorrelation = blendDen > 0 ? blendNum / blendDen : null
+        const aprPct = principal > 0 ? (annual / principal) * 100 : null
         return [t, {
-          aprPct: principal > 0 ? (annual / principal) * 100 : null,
+          aprPct,
+          aprBuilding: aprPct == null && (aprMaturingByCat.get(t) ?? false),
           mo7: mo7ByCat.get(t) ?? 0,
           mo14: mo14ByCat.get(t) ?? 0,
           mo30: mo30ByCat.get(t) ?? 0,
@@ -946,6 +958,9 @@ export const usePositionsStore = defineStore('positions', {
             valueUsd: p.currentValueUsd ?? 0,
             unclaimedFeesUsd: p.fees.totalUsd ?? 0, // for fee run-rate deltas
             unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0), // emissions run-rate
+            // token addresses → correlation parity (history fetches price by address)
+            token0Address: p.pool.token0.address,
+            token1Address: p.pool.token1.address,
             // ── v5 rich fields: per-token value, pool price context, and the
             // entry anchor (Option 2) so history can replay IL / P&L / drift.
             // feeYieldAprFrac is left out here (the live refresh has no pool

@@ -254,6 +254,10 @@ function toObserveItem(p: LPPosition): ObserveItem {
     // without the live pool metadata (ObserveItem otherwise carries only chain:id).
     pairLabel: `${p.pool.token0.symbol}/${p.pool.token1.symbol}`,
     dex: p.dex,
+    // token contract addresses → lets the standalone history view compute correlation
+    // (which fetches price series by address) with parity to the live app.
+    token0Address: p.pool.token0.address,
+    token1Address: p.pool.token1.address,
     valueUsd: p.currentValueUsd ?? 0,
     unclaimedFeesUsd: p.fees.totalUsd ?? 0,
     unclaimedEmissionsUsd: p.rewards.reduce((s, r) => s + (r.usd ?? 0), 0),
