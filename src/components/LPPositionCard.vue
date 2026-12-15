@@ -552,8 +552,8 @@ const currentCompTitle = computed(() =>
       <div v-if="sparkShown" class="earn-row num">
         <!-- history (sparkline, click to expand) -->
         <button class="spark" @click="showHistory = true" :aria-label="`Open value history for #${p.id}`">
-          <Sparkline :values="sparkValues" :in-range="sparkInRange" :width="104" :height="26"
-            :aria-label="`Value history, ${sparkFact}`" />
+          <Sparkline :values="sparkValues" :in-range="sparkInRange" :baseline="p.principalUsd ?? null" :width="132"
+            :height="30" :aria-label="`Value history, ${sparkFact}`" />
           <span class="sk-fact">{{ sparkFact }}</span>
           <span class="sk-more">expand ▸</span>
         </button>

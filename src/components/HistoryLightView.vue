@@ -427,6 +427,7 @@ const positions = computed(() => {
             sparkInRange,
             sparkDates: rows.map((r) => r.ts),
             hasSpark: sparkValues.length >= 2,
+            baseline: principal != null && principal > 0 ? principal : null, // sparkline P&L shading
             daysCovered: rows.length,
             deltas,
             // recovery hint (optional, in-app only)
@@ -508,6 +509,7 @@ const pairView = computed(() => {
         uncollectedLabel: string; inRangeLabel: string
         compPctLabel: string; compQtyLabel: string
         sparkValues: number[]; sparkInRange: boolean[]; sparkDates: number[]; hasSpark: boolean
+        principalUsd: number | null
         deltas: Deltas
         members: typeof positions.value
     }> = []
@@ -553,6 +555,7 @@ const pairView = computed(() => {
             sparkInRange: series.inRange,
             sparkDates: series.tsSeries.map((s) => s.ts),
             hasSpark: series.values.length >= 2,
+            principalUsd: principal > 0 ? principal : null, // baseline for the sparkline fill
             deltas: deltasFor(series.tsSeries, value),
             members,
         })
@@ -820,6 +823,7 @@ const totals = computed(() => {
         sparkValues: ps.map((p) => p.value),
         sparkDates: ps.map((p) => p.ts),
         hasSpark: ps.length >= 2,
+        principalUsd: principal > 0 ? principal : null, // baseline for the sparkline fill
     }
 })
 
@@ -956,8 +960,8 @@ const syncedLabel = computed(() => {
                 </div>
                 <div v-if="totals.hasSpark" class="hlv-t hlv-t-spark">
                     <span class="hlv-cap">Value trail</span>
-                    <Sparkline :values="totals.sparkValues" :dates="totals.sparkDates" :width="200" :height="34"
-                        aria-label="Portfolio value history" />
+                    <Sparkline :values="totals.sparkValues" :dates="totals.sparkDates" :baseline="totals.principalUsd"
+                        :width="220" :height="38" aria-label="Portfolio value history" />
                 </div>
             </div>
             <!-- portfolio value deltas (1/7/14/30d) -->
@@ -1084,7 +1088,7 @@ const syncedLabel = computed(() => {
                             </span>
                             <span class="hlv-group-spark">
                                 <Sparkline v-if="g.hasSpark" :values="g.sparkValues" :in-range="g.sparkInRange"
-                                    :dates="g.sparkDates" :width="140" :height="26" />
+                                    :dates="g.sparkDates" :baseline="g.principalUsd" :width="168" :height="30" />
                             </span>
                         </button>
                         <div v-if="!expanded.has(g.key)" class="hlv-group-meta subtle num">

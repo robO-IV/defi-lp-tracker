@@ -7,7 +7,7 @@ import PairRangeBar from './PairRangeBar.vue'
 import Sparkline from './Sparkline.vue'
 import PairHistoryModal from './PairHistoryModal.vue'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
-import { fmtBreakevenLabel } from '../utils/forecast.ts'
+import { fmtBreakevenLabel } from '../utils/forecast'
 import { useCategoryStore } from '../stores/categoryStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import CorrelationSparkline from './CorrelationSparkline.vue'
@@ -358,8 +358,8 @@ const avgDays = computed(() => {
                 </button>
                 <button v-if="sparkShown" class="pair-spark" @click="showPairHistory = true"
                     :aria-label="`Open pair history — ${sparkFact}`">
-                    <Sparkline :values="sparkValues" :in-range="sparkInRange" :width="132" :height="30"
-                        :aria-label="`Pair value history, ${sparkFact}`" />
+                    <Sparkline :values="sparkValues" :in-range="sparkInRange" :baseline="s.principalUsd ?? null"
+                        :width="150" :height="32" :aria-label="`Pair value history, ${sparkFact}`" />
                     <span class="pair-sk-fact">{{ sparkFact }}</span>
                 </button>
                 <p v-else class="pair-spark-locked subtle">{{ sparkLockReason }}</p>

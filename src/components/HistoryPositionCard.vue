@@ -20,6 +20,7 @@ interface PosView {
     pnlSplitLabel: string
     bar: { mode: 'range' | 'drift'; pos: number; label: string } | null
     sparkValues: number[]; sparkInRange: boolean[]; sparkDates: number[]; hasSpark: boolean
+    baseline?: number | null   // principal → sparkline profit/loss shading
     deltas: {
         d1: { label: string; up: boolean; down: boolean } | null
         d7: { label: string; up: boolean; down: boolean } | null
@@ -64,26 +65,28 @@ defineProps<{ p: PosView; compact?: boolean }>()
             </div>
             <div class="hlv-pos-right">
                 <Sparkline v-if="p.hasSpark" :values="p.sparkValues" :in-range="p.sparkInRange" :dates="p.sparkDates"
-                    :width="220" :height="34" />
+                    :baseline="p.baseline ?? null" :width="240" :height="38" />
                 <span v-else class="subtle hlv-nospark">building history…</span>
             </div>
         </div>
 
-        <!-- stats line: composition + fees/rewards split -->
+        <!-- composition: entry → now side by side, so the drift story reads left→right in
+         one place (matching the live card). Entry half omitted when there's no entry. -->
+        <div v-if="p.hasComp || p.hasEntry" class="hlv-pos-comp subtle num">
+            <span v-if="p.hasEntry" class="hlv-comp-entry">entry {{ p.entryCompLabel }}</span>
+            <span v-if="p.hasEntry && p.hasComp" class="hlv-comp-arrow" aria-hidden="true">→</span>
+            <span v-if="p.hasComp" class="hlv-comp-now">now {{ p.compLabel }}</span>
+            <span v-if="p.driftLabel" class="hlv-drift">{{ p.driftLabel }}</span>
+        </div>
+
+        <!-- stats line: quantities + fees/rewards split -->
         <div class="hlv-pos-stats subtle num">
-            <span v-if="p.hasComp">comp {{ p.compLabel }}</span>
             <span v-if="p.hasQty">{{ p.compQtyLabel }}</span>
+            <span v-if="p.hasEntry">entry {{ p.entryQtyLabel }}</span>
             <span v-if="p.hasFees">fees {{ p.feesLabel }}</span>
             <span v-if="p.emisLabel !== '—'">rewards {{ p.emisLabel }}</span>
             <span v-if="p.hasClaimed">claimed {{ p.claimedLabel }}</span>
             <span v-if="p.pnlSplitLabel">{{ p.pnlSplitLabel }}</span>
-        </div>
-
-        <!-- entry composition + drift — how the mix has rotated since entry -->
-        <div v-if="p.hasEntry" class="hlv-pos-entry subtle num">
-            <span>entry {{ p.entryCompLabel }}</span>
-            <span>{{ p.entryQtyLabel }}</span>
-            <span v-if="p.driftLabel" class="hlv-drift">{{ p.driftLabel }}</span>
         </div>
 
         <!-- value deltas over 1/7/14/30d — up green / down red, windows hidden until
@@ -266,13 +269,26 @@ defineProps<{ p: PosView; compact?: boolean }>()
     margin-top: 8px;
 }
 
-.hlv-pos-entry {
+/* entry → now composition on one line, the drift story together */
+.hlv-pos-comp {
     display: flex;
-    gap: 14px;
+    align-items: baseline;
+    gap: 7px;
     flex-wrap: wrap;
-    font-size: 10.5px;
-    margin-top: 5px;
-    opacity: 0.85;
+    font-size: 11px;
+    margin-top: 8px;
+}
+
+.hlv-comp-entry {
+    opacity: 0.7;
+}
+
+.hlv-comp-arrow {
+    opacity: 0.55;
+}
+
+.hlv-comp-now {
+    color: var(--text);
 }
 
 .hlv-drift {
