@@ -50,6 +50,7 @@ export interface CategoryPair {
   pct: number    // % of the category's total value
   correlation: number | null       // Pearson of the pair's token returns (null while loading)
   correlationBuilding: boolean      // true when too few days of history yet
+  correlationNoData: boolean        // true when the price fetch failed/empty (not maturing)
   chain: ChainKey                   // for the trend fetch
   addr0: string                     // token addresses (correlation is per token pair)
   addr1: string
@@ -779,6 +780,7 @@ export const usePositionsStore = defineStore('positions', {
               label: pr.label, usd: pr.usd, pct: catUsd > 0 ? (pr.usd / catUsd) * 100 : 0,
               correlation: corrRes?.score ?? null,
               correlationBuilding: corrRes?.building ?? false,
+              correlationNoData: corrRes?.noData ?? false,
               chain: pr.chain, addr0: pr.addr0, addr1: pr.addr1, openTs: pr.openTs,
             }
           })

@@ -18,7 +18,11 @@ export const MIN_CORR_DAYS = 10 // below this, correlation is noise → "buildin
 export interface CorrelationResult {
     score: number | null       // Pearson r, or null while building / on no data
     days: number               // aligned return-days actually used
-    building: boolean          // true when days < MIN_CORR_DAYS (score suppressed)
+    building: boolean          // true when days < MIN_CORR_DAYS (genuine — too few days)
+    // true when the PRICE FETCH came back empty or threw — a data/routing failure, NOT a
+    // maturing score. Distinguished so a "can't reach CoinGecko" problem (e.g. a page
+    // served off the Vite dev proxy) is visible instead of masquerading as "building".
+    noData?: boolean
     window: number             // requested window (days)
 }
 
@@ -77,7 +81,8 @@ export function correlationFor(
             getHistoricalPriceSeries(chain, hi, windowDays + 2),
         ])
         if (sa.length < 2 || sb.length < 2) {
-            return { score: null, days: 0, building: true, window: windowDays }
+            // price series empty → a fetch/routing failure, not a maturing score.
+            return { score: null, days: 0, building: false, noData: true, window: windowDays }
         }
         const ra = logReturns(sa)
         const rb = logReturns(sb)

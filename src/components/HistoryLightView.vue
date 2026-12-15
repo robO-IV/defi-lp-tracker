@@ -56,6 +56,9 @@ interface HistoryFile {
     lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
     claims?: { ledgers?: Record<string, unknown>; exportedAt?: string | null }
     categories?: { overrides?: Record<string, unknown>; exportedAt?: string | null }
+    // Pi-computed correlation scores, keyed "chain:lo:hi" (the browser can't reach
+    // CoinGecko off the dev proxy, so it reads these instead of live-fetching).
+    correlations?: Record<string, { score: number | null; days: number; building: boolean; noData?: boolean; window?: number }>
 }
 
 // endpoints to try in order (LAN first, then Tailscale). Mirrors the app's sync.
@@ -124,6 +127,15 @@ async function load() {
 // the category blend + any pair readouts resolve. Mirrors the live app's primeCorrelations.
 // Pairs whose snapshot lacks addresses (pre-persistence) are simply skipped.
 function primeCorrelations(data: HistoryFile) {
+    // PREFER the Pi-baked scores: the standalone/served browser can't reach CoinGecko
+    // (no /cg-api proxy off the Vite dev server), so a live fetch would fail → "no data".
+    // The Pi computed these with CoinGecko access and baked them into history.json.
+    if (data.correlations && Object.keys(data.correlations).length) {
+        correlation.seedScores(data.correlations)
+        return
+    }
+    // fallback (older snapshots without baked scores): try a live fetch. Works only when
+    // the page IS served by the Vite dev server; otherwise it resolves to "no data".
     const latest = data.days?.at(-1)
     if (!latest) return
     const seen = new Set<string>()

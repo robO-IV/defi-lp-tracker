@@ -296,8 +296,8 @@ const fmtCorr = (t: PairType) => {
     const c = catYield(t).correlation
     return c == null ? '…' : corrText(c)
 }
-const fmtPairCorr = (c: number | null, building: boolean) =>
-    building ? 'building' : c == null ? '…' : corrText(c)
+const fmtPairCorr = (c: number | null, building: boolean, noData = false) =>
+    noData ? 'no data' : building ? 'building' : c == null ? '…' : corrText(c)
 // per-pair rolling trend series for the category tile sparklines
 const correlation = useCorrelationStore()
 const pairTrend = (pr: CategoryPair) => correlation.trendFor(pr.chain, pr.addr0, pr.addr1, 30)
@@ -446,7 +446,7 @@ const chainLabel = (chain: string) => (chain === 'avalanche' ? 'Avalanche' : cha
                                 <span v-if="showCorr(b.type)" class="ct-pair-corr num"
                                     :title="`correlation of ${pr.label} token returns (30d)`">ρ {{
                                         fmtPairCorr(pr.correlation,
-                                    pr.correlationBuilding) }}</span>
+                                    pr.correlationBuilding, pr.correlationNoData) }}</span>
                                 <span class="ct-pair-pct num">{{ fmtPct0(pr.pct) }}</span>
                             </span>
                         </div>

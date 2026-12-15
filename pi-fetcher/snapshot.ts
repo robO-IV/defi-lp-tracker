@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { buildEnrichedPositions, type PriceLookup } from '../src/services/buildEnrichedPositions'
 import { getCurrentPrice, getHistoricalPrice, primeCurrentPrices } from '../src/services/priceService'
+import { correlationFor } from '../src/services/correlationService'
 import { tickToPrice, amountsFromLiquidity } from '../src/services/positionCalculator'
 import { fetchBenqiPositions } from '../src/services/benqiService'
 import { fetchAaveAccount, fetchAaveReserves } from '../src/services/aaveService'
@@ -355,6 +356,41 @@ async function run() {
     allErrors.push(...errors)
   }
 
+  // ── compute correlation scores on the Pi (it HAS CoinGecko access here) and bake
+  // them into history.json. The browser can't fetch CoinGecko off the Vite dev proxy
+  // (any LAN / Tailscale / built-app page lacks /cg-api), so the app reads these baked
+  // scores instead of live-fetching. Keyed "chain:lo:hi" (lowercased, sorted) to match
+  // the correlation store's pairKey. Best-effort: a per-pair failure is recorded as a
+  // noData result, never sinks the run. Window 30 (the app's default).
+  const CORR_WINDOW = 30
+  const correlations: Record<string, { score: number | null; days: number; building: boolean; noData: boolean; window: number; computedAt: string }> = {}
+  {
+    const seen = new Set<string>()
+    const pairs: { chain: ChainKey; a: string; b: string }[] = []
+    for (const it of allItems) {
+      const a = it.token0Address, b = it.token1Address
+      if (!a || !b) continue
+      const [lo, hi] = [a.toLowerCase(), b.toLowerCase()].sort()
+      const k = `${it.chain}:${lo}:${hi}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      pairs.push({ chain: it.chain as ChainKey, a, b })
+    }
+    const nowIso = new Date().toISOString()
+    for (const pr of pairs) {
+      const [lo, hi] = [pr.a.toLowerCase(), pr.b.toLowerCase()].sort()
+      const k = `${pr.chain}:${lo}:${hi}`
+      try {
+        const r = await correlationFor(pr.chain, pr.a, pr.b, CORR_WINDOW)
+        correlations[k] = { score: r.score, days: r.days, building: r.building, noData: r.noData ?? false, window: r.window, computedAt: nowIso }
+      } catch (e) {
+        correlations[k] = { score: null, days: 0, building: false, noData: true, window: CORR_WINDOW, computedAt: nowIso }
+        allErrors.push(`correlation ${k}: ${(e as Error).message}`)
+      }
+    }
+    console.info(`[snapshot] computed ${Object.keys(correlations).length} correlation score(s)`)
+  }
+
   // ── write the dated file ──
   const dir = process.env.DEFI_HISTORY_DIR || resolve(homedir(), 'defi-history')
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
@@ -461,6 +497,9 @@ async function run() {
     lineage: { events: ledger.lineage, exportedAt: ledger.exportedAt },
     claims: { ledgers: ledger.claims, exportedAt: ledger.exportedAt },
     categories: { overrides: ledger.categories, exportedAt: ledger.exportedAt },
+    // Pi-computed correlation scores (keyed chain:lo:hi) — the browser reads these
+    // rather than live-fetching CoinGecko, which it can't reach off the dev proxy.
+    correlations,
   }
   writeFileSync(historyFile, JSON.stringify(combined))
   console.info(

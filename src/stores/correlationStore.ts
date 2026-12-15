@@ -71,7 +71,8 @@ export const useCorrelationStore = defineStore('correlation', {
                 const result = await correlationFor(chain, addrA, addrB, window)
                 this.scores[key] = result
             } catch {
-                this.scores[key] = { score: null, days: 0, building: true, window }
+                // a thrown fetch is a data failure, not a maturing score.
+                this.scores[key] = { score: null, days: 0, building: false, noData: true, window }
             } finally {
                 this.inflight[key] = false
             }
@@ -79,6 +80,26 @@ export const useCorrelationStore = defineStore('correlation', {
         /** Ensure many pairs at once (e.g. all pairs in the portfolio). */
         ensureMany(pairs: { chain: ChainKey; a: string; b: string; window?: number }[]): void {
             for (const p of pairs) void this.ensure(p.chain, p.a, p.b, p.window ?? 30)
+        },
+        /**
+         * Seed scores computed elsewhere (the Pi fetcher bakes them into history.json, since
+         * a non-dev-server browser can't reach CoinGecko). `baked` is keyed "chain:lo:hi"
+         * (lowercased, sorted addresses — NO window). We re-key to the store's pairKey for
+         * the given window. A locally-fetched score for the same key is never overwritten.
+         */
+        seedScores(baked: Record<string, { score: number | null; days: number; building: boolean; noData?: boolean; window?: number }>, window = 30): void {
+            for (const [k, v] of Object.entries(baked)) {
+                const parts = k.split(':')
+                if (parts.length < 3) continue
+                const chain = parts[0] as ChainKey
+                const lo = parts[1], hi = parts[2]
+                const key = pairKey(chain, lo, hi, v.window ?? window)
+                if (this.scores[key]) continue // don't clobber a live score
+                this.scores[key] = {
+                    score: v.score, days: v.days, building: v.building,
+                    noData: v.noData ?? false, window: v.window ?? window,
+                }
+            }
         },
 
         /** Ensure a pair's rolling trend series (dedup-guarded). Populates `trends`. */
