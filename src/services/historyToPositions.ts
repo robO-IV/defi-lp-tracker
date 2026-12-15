@@ -73,8 +73,11 @@ export function observeItemToPosition(it: ObserveItem): LPPosition {
         owner: '',
         pool: {
             address: '',
-            token0: { address: '', symbol: sym0, decimals: 18 },
-            token1: { address: '', symbol: sym1, decimals: 18 },
+            // token addresses from the Pi snapshot (baked into history items) — these let the
+            // correlation lookup build the right pairKey on a restored position. Without them
+            // the key is ":::" and the Pi's baked correlation scores are never read → "no data".
+            token0: { address: it.token0Address ?? '', symbol: sym0, decimals: 18 },
+            token1: { address: it.token1Address ?? '', symbol: sym1, decimals: 18 },
             feeTier: 0,
             currentTick: it.currentTick ?? 0,
             // bigint placeholders — the UI never reads these

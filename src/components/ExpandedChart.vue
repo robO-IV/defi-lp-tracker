@@ -20,6 +20,8 @@ import { computed, ref, watch, onMounted, nextTick } from 'vue'
 import type { ChainKey } from '../config/contracts'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
+import { usePriceStore } from '../stores/priceStore'
+import { readEnv } from '../config/env'
 
 export interface ExpandedPoint {
     ts: number            // UTC day start (seconds)
@@ -36,7 +38,15 @@ const props = withDefaults(defineProps<{
     claimTsUsd: { tsSec: number; usd: number }[]   // realized claims (for cumulative income)
     runRate: { annualUsd: number; monthlyUsd: number } | null
     showCorrelation?: boolean
-}>(), { showCorrelation: true })
+    // PRICE/NET MODE — the pool's ratio price (token1 per token0) with the position's range
+    // drawn as a band the price weaves in/out of. loP/hiP are the band edges in ratio price;
+    // currentP is "now"; positions[] carries extra ranges for multi-position net (same pool).
+    // Omitted → price mode unavailable (toggle hidden). dec0/dec1 size the ratio from USD.
+    rangeBand?: {
+        loP: number; hiP: number; currentP: number
+        positions?: { id: string; loP: number; hiP: number }[]
+    } | null
+}>(), { showCorrelation: true, rangeBand: null })
 
 // ── window geometry (calendar days) ──────────────────────────────────────────
 const BACK_DAYS = 90     // full lookback behind today (matches the price/corr window)
@@ -251,6 +261,156 @@ const corrAxis = computed(() => {
 const corrWindowLabel = (w: TrendWindow) => (w === 'cumulative' ? 'Cumul' : `${w}d`)
 const corrToggleLabel = computed(() => (corrOn.value ? '✓ Correlation overlay' : 'Correlation overlay'))
 
+// ── PRICE / NET MODE: pool ratio price (token1 per token0) + range band ───────
+// Reuses the price series the correlation path already fetches. The ratio is derived,
+// not a new source. Orientation is pinned: tickToPrice gives token1-per-token0, so the
+// USD ratio is price0 / price1 (one token0 buys this many token1). We sanity-check
+// ratio_today ≈ currentP (the band's current price from the same tickToPrice path).
+const priceStore = usePriceStore()
+const priceMode = ref(false)
+const priceAvailable = computed(() => props.rangeBand != null)
+// fetch both tokens' daily series over the back-window when price mode turns on
+watch([priceMode, () => props.tokens], ([on, tk]) => {
+    if (on && tk) {
+        void priceStore.ensureSeries(tk.chain, tk.a, BACK_DAYS)
+        void priceStore.ensureSeries(tk.chain, tk.b, BACK_DAYS)
+    }
+}, { immediate: true })
+
+// aligned ratio stream: for each day present in BOTH series, ratio = price0 / price1.
+const ratioSeries = computed<{ ts: number; ratio: number }[]>(() => {
+    const tk = props.tokens
+    const s0 = priceStore.seriesFor(tk.chain, tk.a, BACK_DAYS)
+    const s1 = priceStore.seriesFor(tk.chain, tk.b, BACK_DAYS)
+    if (!s0 || !s1 || !s0.length || !s1.length) return []
+    const m1 = new Map<number, number>()
+    for (const p of s1) m1.set(Math.floor(p.ts / DAY) * DAY, p.price)
+    const out: { ts: number; ratio: number }[] = []
+    for (const p of s0) {
+        const dayTs = Math.floor(p.ts / DAY) * DAY
+        const q = m1.get(dayTs)
+        if (q == null || q === 0 || p.price === 0) continue
+        out.push({ ts: dayTs, ratio: p.price / q }) // token1 per token0
+    }
+    out.sort((a, b) => a.ts - b.ts)
+    return out
+})
+const priceState = computed<'idle' | 'pending' | 'ready' | 'empty'>(() => {
+    const tk = props.tokens
+    const s0 = priceStore.seriesStateFor(tk.chain, tk.a, BACK_DAYS)
+    const s1 = priceStore.seriesStateFor(tk.chain, tk.b, BACK_DAYS)
+    if (s0 === 'pending' || s1 === 'pending') return 'pending'
+    if (ratioSeries.value.length) return 'ready'
+    if (s0 === 'ready' && s1 === 'ready') return 'empty'
+    return 'idle'
+})
+
+// ratio y-range spans the price series AND the band edges, so the band is always visible.
+const RATIO_PAD = 0.1
+const ratioRange = computed(() => {
+    const rs = ratioSeries.value
+    const band = props.rangeBand
+    const vals: number[] = rs.map((p) => p.ratio)
+    if (band) { vals.push(band.loP, band.hiP, band.currentP) }
+    if (!vals.length) return { min: 0, max: 1 }
+    let lo = Math.min(...vals), hi = Math.max(...vals)
+    if (hi - lo < 1e-12) { const m = (hi + lo) / 2 || 1; lo = m * 0.98; hi = m * 1.02 }
+    const pad = (hi - lo) * RATIO_PAD
+    return { min: lo - pad, max: hi + pad }
+})
+function ratioY(v: number): number {
+    const r = ratioRange.value
+    return yInPanel(v, r, TOP_T, TOP_H)
+}
+// orientation sanity pin (dev only): the ratio today should match the band's current price.
+if (readEnv('MODE') === 'development') {
+    watch([ratioSeries, () => props.rangeBand], ([rs, band]) => {
+        if (!rs.length || !band) return
+        const today = rs[rs.length - 1].ratio
+        const ratio = today / band.currentP
+        if (ratio > 1.5 || ratio < 0.667) {
+            // off by >50% or reciprocal-ish → orientation or decimals are wrong
+            console.warn('[ExpandedChart] ratio/band orientation mismatch:',
+                { ratioToday: today, bandCurrentP: band.currentP, factor: ratio })
+        }
+    }, { immediate: true })
+}
+
+const priceLine = computed(() => {
+    const rs = ratioSeries.value
+    if (!rs.length) return ''
+    return rs
+        .filter((p) => p.ts >= t0 && p.ts <= todayTs)
+        .map((p) => `${xOf(p.ts).toFixed(1)},${ratioY(p.ratio).toFixed(1)}`)
+        .join(' ')
+})
+// band rect(s): each range is a horizontal strip from loP..hiP across the full plot width.
+const bands = computed(() => {
+    const band = props.rangeBand
+    if (!band) return []
+    const ranges = band.positions && band.positions.length
+        ? band.positions.map((p) => ({ id: p.id, loP: Math.min(p.loP, p.hiP), hiP: Math.max(p.loP, p.hiP) }))
+        : [{ id: 'self', loP: Math.min(band.loP, band.hiP), hiP: Math.max(band.loP, band.hiP) }]
+    return ranges.map((r) => {
+        const yTop = ratioY(r.hiP), yBot = ratioY(r.loP)
+        return { id: r.id, y: Math.min(yTop, yBot), h: Math.abs(yBot - yTop), yTop, yBot }
+    })
+})
+// current price marker + in/out state (against the primary/self band).
+const priceNow = computed(() => {
+    const band = props.rangeBand
+    if (!band) return null
+    const lo = Math.min(band.loP, band.hiP), hi = Math.max(band.loP, band.hiP)
+    const inRange = band.currentP >= lo && band.currentP <= hi
+    return { y: ratioY(band.currentP), inRange, value: band.currentP }
+})
+// right-edge vertical NET gauge: a compact min→max mouth per range with the current marker.
+const NET_W = 16 // px width of the net gauge, drawn in the right gutter
+const netGauge = computed(() => {
+    const band = props.rangeBand
+    if (!band) return null
+    const gx = W - PAD_R + 2
+    const mouths = bands.value.map((b) => ({ id: b.id, yTop: b.yTop, yBot: b.yBot, h: b.h }))
+    const now = priceNow.value
+    return { gx, w: NET_W, mouths, nowY: now?.y ?? null, inRange: now?.inRange ?? false }
+})
+
+// GHOST P&L scale: in price mode the value/return lines stay as faint context on their
+// OWN hidden scale (they don't share units with ratio price). Reuse chart.topR so the
+// ghost matches the normal-mode placement exactly — just faded.
+const fmtRatio = (v: number) => {
+    if (!Number.isFinite(v)) return '—'
+    const abs = Math.abs(v)
+    const dp = abs >= 100 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8
+    return v.toFixed(dp)
+}
+const ratioAxis = computed(() => {
+    const r = ratioRange.value, mid = (r.min + r.max) / 2
+    return [
+        { y: ratioY(r.max), label: fmtRatio(r.max) },
+        { y: ratioY(mid), label: fmtRatio(mid) },
+        { y: ratioY(r.min), label: fmtRatio(r.min) },
+    ]
+})
+const priceToggleLabel = computed(() => (priceMode.value ? '✓ Price / net' : 'Price / net'))
+// ratio at the hovered day + whether price was inside the band that day (crosshair).
+const priceHover = computed<{ label: string; inBand: boolean | null } | null>(() => {
+    if (!priceMode.value) return null
+    const h = hovered.value
+    const rs = ratioSeries.value
+    if (!h || !rs.length) return null
+    let best = rs[0], bestD = Math.abs(rs[0].ts - h.ts)
+    for (const pt of rs) { const d = Math.abs(pt.ts - h.ts); if (d < bestD) { bestD = d; best = pt } }
+    if (bestD > DAY * 1.5) return { label: '—', inBand: null }
+    const band = props.rangeBand
+    let inBand: boolean | null = null
+    if (band) {
+        const lo = Math.min(band.loP, band.hiP), hi = Math.max(band.loP, band.hiP)
+        inBand = best.ratio >= lo && best.ratio <= hi
+    }
+    return { label: fmtRatio(best.ratio), inBand }
+})
+
 // ── crosshair hover (maps mouse x in viewBox units to nearest real-history day) ──
 const hoverIdx = ref<number | null>(null)
 const hovered = computed(() => {
@@ -381,8 +541,8 @@ onMounted(() => { nextTick(centerOnToday) })
                         chart.breakevenLabel }}</text>
                 </template>
 
-                <!-- correlation overlay across the full back-window + secondary right axis -->
-                <template v-if="showCorrelation && corrOn && corrLine">
+                <!-- correlation overlay (hidden in price mode — the right axis is the ratio axis) -->
+                <template v-if="!priceMode && showCorrelation && corrOn && corrLine">
                     <line :x1="W - PAD_R" :y1="chart.topMaxY" :x2="W - PAD_R" :y2="chart.topMinY"
                         class="ex-corr-axis" />
                     <text v-for="(a, ai) in corrAxis" :key="ai" :x="W - PAD_R + 4" :y="a.y + 3" text-anchor="start"
@@ -390,12 +550,47 @@ onMounted(() => { nextTick(centerOnToday) })
                     <polyline :points="corrLine" class="ex-line-corr" />
                 </template>
 
-                <!-- position lines (post-entry only; they start at entry) -->
-                <polyline v-if="chart.hasProjVal" :points="chart.projValLine" class="ex-line-proj-val" />
-                <polyline :points="chart.valueLine" class="ex-line-value" />
-                <polyline :points="chart.returnLine" class="ex-line-return" />
-                <circle v-for="(d, i) in chart.dots" :key="i" :cx="d.x" :cy="d.y" r="2.4"
-                    :class="d.inRange ? 'ex-dot-in' : 'ex-dot-out'" />
+                <!-- PRICE / NET MODE: range band(s), ratio price line, ratio axis, right net gauge -->
+                <template v-if="priceMode && priceState === 'ready'">
+                    <!-- horizontal range band(s) across the full plot width -->
+                    <rect v-for="b in bands" :key="b.id" x="0" :y="b.y" :width="W - PAD_R" :height="b.h"
+                        class="ex-band" />
+                    <line v-for="b in bands" :key="b.id + '-hi'" x1="0" :y1="b.yTop" :x2="W - PAD_R" :y2="b.yTop"
+                        class="ex-band-edge" />
+                    <line v-for="b in bands" :key="b.id + '-lo'" x1="0" :y1="b.yBot" :x2="W - PAD_R" :y2="b.yBot"
+                        class="ex-band-edge" />
+                    <!-- the ratio price line (token1 per token0) across the back-window -->
+                    <polyline :points="priceLine" class="ex-line-price" />
+                    <!-- current-price marker -->
+                    <line v-if="priceNow" x1="0" :y1="priceNow.y" :x2="W - PAD_R" :y2="priceNow.y"
+                        :class="priceNow.inRange ? 'ex-price-now in' : 'ex-price-now out'" />
+                    <!-- ratio right axis -->
+                    <line :x1="W - PAD_R" :y1="chart.topMaxY" :x2="W - PAD_R" :y2="chart.topMinY"
+                        class="ex-corr-axis" />
+                    <text v-for="(a, ai) in ratioAxis" :key="'rx' + ai" :x="W - PAD_R + 4" :y="a.y + 3"
+                        text-anchor="start" class="ex-ratio-axislabel">{{ a.label }}</text>
+                    <!-- right-edge vertical NET gauge: min→max mouth(s) + current marker -->
+                    <g v-if="netGauge" class="ex-net">
+                        <rect v-for="m in netGauge.mouths" :key="'net' + m.id" :x="netGauge.gx" :y="m.yTop"
+                            :width="netGauge.w" :height="m.h" class="ex-net-mouth" />
+                        <line v-if="netGauge.nowY != null" :x1="netGauge.gx - 2" :y1="netGauge.nowY"
+                            :x2="netGauge.gx + netGauge.w + 2" :y2="netGauge.nowY"
+                            :class="netGauge.inRange ? 'ex-net-now in' : 'ex-net-now out'" />
+                    </g>
+                </template>
+                <!-- price-mode loading / empty note -->
+                <text v-else-if="priceMode" x="8" :y="TOP_T + TOP_H / 2" class="ex-price-note">
+                    {{ priceState === 'pending' ? 'loading price…' : 'no price data' }}
+                </text>
+
+                <!-- position lines (post-entry only; they start at entry). Ghosted in price mode. -->
+                <g :class="{ 'ex-ghost': priceMode }">
+                    <polyline v-if="chart.hasProjVal" :points="chart.projValLine" class="ex-line-proj-val" />
+                    <polyline :points="chart.valueLine" class="ex-line-value" />
+                    <polyline :points="chart.returnLine" class="ex-line-return" />
+                    <circle v-for="(d, i) in chart.dots" :key="i" :cx="d.x" :cy="d.y" r="2.4"
+                        :class="d.inRange ? 'ex-dot-in' : 'ex-dot-out'" />
+                </g>
 
                 <!-- bottom panel: income bars + cumulative line + projection -->
                 <text x="0" :y="chart.botTop - 8" text-anchor="start" class="ex-panel-label">Income earned (fees +
@@ -435,6 +630,12 @@ onMounted(() => { nextTick(centerOnToday) })
                             <div v-if="corrHover" class="ex-tip-row"><span
                                     class="ex-tip-k ex-tip-k-corr">Corr</span><span class="ex-tip-v"
                                     :class="corrHover.cls">{{ corrHover.label }}</span></div>
+                            <div v-if="priceHover" class="ex-tip-row"><span
+                                    class="ex-tip-k ex-tip-k-price">Price</span><span class="ex-tip-v"
+                                    :class="priceHover.inBand === false ? 'ex-tip-price-out' : 'ex-tip-price-in'">{{
+                                    priceHover.label }}<em v-if="priceHover.inBand != null"> · {{ priceHover.inBand ?
+                                        'in' :
+                                        'out' }}</em></span></div>
                         </div>
                     </foreignObject>
                 </g>
@@ -443,9 +644,11 @@ onMounted(() => { nextTick(centerOnToday) })
 
         <!-- correlation controls (outside the scroll, pinned under the chart) -->
         <div class="ex-corr-ctrl">
-            <button class="ex-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">{{ corrToggleLabel
-                }}</button>
-            <div v-if="corrOn" class="ex-corr-wins">
+            <button v-if="priceAvailable" class="ex-corr-toggle ex-price-toggle" :class="{ on: priceMode }"
+                @click="priceMode = !priceMode">{{ priceToggleLabel }}</button>
+            <button class="ex-corr-toggle" :class="{ on: corrOn && !priceMode }" :disabled="priceMode"
+                @click="corrOn = !corrOn">{{ corrToggleLabel }}</button>
+            <div v-if="corrOn && !priceMode" class="ex-corr-wins">
                 <button v-for="w in ([14, 30] as const)" :key="String(w)" class="ex-corr-win"
                     :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
             </div>
@@ -715,6 +918,105 @@ onMounted(() => { nextTick(centerOnToday) })
     color: var(--muted);
     font-weight: 500;
     font-variant-numeric: normal;
+}
+
+.ex-tip-k-price {
+    color: #E0A062;
+}
+
+.ex-tip-price-in {
+    color: var(--green);
+}
+
+.ex-tip-price-out {
+    color: var(--red);
+}
+
+.ex-tip-v em {
+    font-style: normal;
+    font-size: 9px;
+    opacity: 0.85;
+    font-weight: 500;
+}
+
+/* ── price / net mode ─────────────────────────────────────────────── */
+.ex-line-price {
+    fill: none;
+    stroke: #E0A062;
+    stroke-width: 1.7;
+}
+
+.ex-band {
+    fill: var(--green);
+    opacity: 0.08;
+}
+
+.ex-band-edge {
+    stroke: var(--green);
+    stroke-width: 1;
+    opacity: 0.4;
+    stroke-dasharray: 3 3;
+}
+
+.ex-price-now {
+    stroke-width: 1;
+    opacity: 0.55;
+    stroke-dasharray: 2 3;
+}
+
+.ex-price-now.in {
+    stroke: var(--green);
+}
+
+.ex-price-now.out {
+    stroke: var(--red);
+}
+
+.ex-ratio-axislabel {
+    font-size: 8px;
+    fill: #E0A062;
+    opacity: 0.9;
+}
+
+.ex-price-note {
+    font-size: 11px;
+    fill: var(--muted);
+}
+
+/* right-edge net gauge */
+.ex-net-mouth {
+    fill: var(--green);
+    opacity: 0.16;
+    stroke: var(--green);
+    stroke-width: 0.75;
+    stroke-opacity: 0.5;
+}
+
+.ex-net-now {
+    stroke-width: 2;
+}
+
+.ex-net-now.in {
+    stroke: var(--green);
+}
+
+.ex-net-now.out {
+    stroke: var(--red);
+}
+
+/* ghosted P&L lines when price mode is active */
+.ex-ghost {
+    opacity: 0.22;
+}
+
+.ex-price-toggle.on {
+    color: #E0A062;
+    border-color: #E0A062;
+}
+
+.ex-corr-toggle:disabled {
+    opacity: 0.4;
+    cursor: default;
 }
 
 .ex-corr-ctrl {

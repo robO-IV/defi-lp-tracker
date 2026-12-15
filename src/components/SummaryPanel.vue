@@ -306,8 +306,8 @@ const pairTrend = (pr: CategoryPair) => correlation.trendFor(pr.chain, pr.addr0,
 const showCorr = (t: PairType) => t !== 'cashflow'
 // prime correlation fetches once positions exist (covers both live refresh and a
 // history-restore that populated the store without a refresh call)
-onMounted(() => { if (positions.positions.length) positions.primeCorrelations() })
-watch(() => positions.positions.length, (n) => { if (n) positions.primeCorrelations() })
+onMounted(() => { if (positions.positions.length) void positions.primeCorrelations() })
+watch(() => positions.positions.length, (n) => { if (n) void positions.primeCorrelations() })
 // finished count label (built in script so the template interpolation stays a bare
 // call — avoids the multiline-string-in-{{}} SFC parse hazard)
 const countsLabel = (t: PairType) => {

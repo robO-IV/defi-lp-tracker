@@ -8,6 +8,7 @@ import { historyDayToDlmm, type DlmmSnapshotItem } from '../services/historyToDl
 import { seedLineageFromHistory } from '../services/historyToLineage'
 import { seedClaimsFromHistory } from '../services/historyToClaims'
 import { seedCategoriesFromHistory } from '../services/historyToCategories'
+import { useCorrelationStore } from '../stores/correlationStore'
 
 /**
  * useHistoryRestore — load the Pi's history.json and RESTORE the full app UI
@@ -59,12 +60,16 @@ interface HistoryFile {
     lineage?: { events?: Record<string, unknown>; exportedAt?: string | null }
     claims?: { ledgers?: Record<string, unknown>; exportedAt?: string | null }
     categories?: { overrides?: Record<string, unknown>; exportedAt?: string | null }
+    // Pi-computed correlation scores (keyed "chain:lo:hi") — seeded so a history restore
+    // shows the same correlation the Pi page does, WITHOUT a live CoinGecko fetch.
+    correlations?: Record<string, { score: number | null; days: number; building: boolean; noData?: boolean; window?: number }>
 }
 
 export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
     const positions = usePositionsStore()
     const history = usePositionHistoryStore()
     const lending = useLendingStore()
+    const correlation = useCorrelationStore()
 
     const loading = ref(false)
     const error = ref('')
@@ -121,6 +126,12 @@ export function useHistoryRestore(endpoints: string[] = DEFAULT_ENDPOINTS) {
             seedLineageFromHistory(data.lineage)
             seedClaimsFromHistory(data.claims)
             seedCategoriesFromHistory(data.categories)
+            // seed the Pi-baked correlation scores so a restore shows correlation immediately
+            // (the live app CAN fetch CoinGecko, but a fresh fetch hasn't run at restore time,
+            // and seedScores never clobbers a later live score for the same key).
+            if (data.correlations && Object.keys(data.correlations).length) {
+                correlation.seedScores(data.correlations)
+            }
 
             // restore lending from the latest lending day (USD as-of-sync; underlying
             // token amounts exact). Only if the block exists and is non-empty.

@@ -7,6 +7,7 @@ import { useRebalanceStore } from '../stores/rebalanceStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
+import { tickToPrice } from '../services/positionCalculator'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
 import { fmtBreakevenLabel } from '../utils/forecast'
 
@@ -470,6 +471,23 @@ const expandedRunRate = computed(() => {
     return rr && rr.annualUsd > 0 ? { annualUsd: rr.annualUsd, monthlyUsd: rr.monthlyUsd } : null
 })
 
+// PRICE / NET mode band: the position's [tickLower, tickUpper] expressed as ratio price
+// (token1 per token0, same orientation as the derived ratio stream), plus the current
+// price from currentTick. Null when ticks are placeholders (restored pre-tick snapshot,
+// lower===upper) or addresses are missing — price mode is then unavailable (toggle hidden).
+const expandedRangeBand = computed(() => {
+    const pos = p.value
+    const d0 = pos.pool.token0.decimals, d1 = pos.pool.token1.decimals
+    const tl = pos.tickLower, tu = pos.tickUpper, tc = pos.pool.currentTick
+    if (tl === tu) return null // placeholder ticks → no meaningful band
+    if (!pos.pool.token0.address || !pos.pool.token1.address) return null
+    return {
+        loP: tickToPrice(tl, d0, d1),
+        hiP: tickToPrice(tu, d0, d1),
+        currentP: tickToPrice(tc, d0, d1),
+    }
+})
+
 const correlation = useCorrelationStore()
 const corrOn = ref(true) // default-on; still toggleable off for the simplest view
 const corrWindow = ref<TrendWindow>(30)
@@ -745,7 +763,7 @@ const lineage = computed(() => {
             <!-- expanded zoom-out view: wider today-centered market window (scrollable) -->
             <ExpandedChart v-if="expanded && expandedSeries.length" :series="expandedSeries"
                 :principal="expandedPrincipal" :tokens="corrAddrs" :claim-ts-usd="claimEntries"
-                :run-rate="expandedRunRate" :show-correlation="showCorrelation" />
+                :run-rate="expandedRunRate" :show-correlation="showCorrelation" :range-band="expandedRangeBand" />
 
             <template v-else-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
