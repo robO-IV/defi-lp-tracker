@@ -880,8 +880,19 @@ export const usePositionsStore = defineStore('positions', {
      * populates them. Idempotent + dedup-guarded in the correlation store, so it's safe
      * to call on mount / after a refresh.
      */
-    primeCorrelations() {
+    async primeCorrelations() {
       const corr = useCorrelationStore()
+      // SEED FIRST from the Pi's baked scores. The LIVE browser can't reach CoinGecko
+      // off the /cg-api dev-server proxy (LAN / Tailscale / built app all miss it), so a
+      // live fetch below resolves to noData → "no data". syncFromRemote() fetches the
+      // Pi's history.json (env endpoints, LAN-first), seeds the baked correlations, and
+      // ingests the days — awaited so the seed lands BEFORE the live fetch. The ensure()
+      // overwrite guard then keeps the real baked score when the /cg-api fetch fails.
+      // Best-effort: if the Pi is unreachable, this quietly no-ops and the live fetch
+      // (which works ON the dev server) still runs. This is the normal live-data path;
+      // the empty-state restore seeds separately via useHistoryRestore.
+      try { await usePositionHistoryStore().syncFromRemote() } catch { /* Pi offline — fall through to live fetch */ }
+
       const seen = new Set<string>()
       const pairs: { chain: ChainKey; a: string; b: string }[] = []
       for (const p of this.positions) {
@@ -944,9 +955,10 @@ export const usePositionsStore = defineStore('positions', {
           .sort((a, b) => (b.currentValueUsd ?? 0) - (a.currentValueUsd ?? 0))
         this.lastRefresh = new Date()
         console.info('[refresh] LP done', this.positions)
-        // kick off correlation fetches for the portfolio's token pairs (reactive;
-        // categoryWeights reads the scores as they land)
-        this.primeCorrelations()
+        // kick off correlation seeding + fetches for the portfolio's token pairs
+        // (reactive; categoryWeights reads the scores as they land). Fire-and-forget —
+        // it seeds the Pi's baked scores first, then layers the live fetch.
+        void this.primeCorrelations()
 
         // stamp the in-range clock for each position (position memory across
         // refreshes — powers the out-of-range heat decay, claim-independent)

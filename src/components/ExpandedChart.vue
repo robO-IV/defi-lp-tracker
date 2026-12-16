@@ -39,12 +39,16 @@ const props = withDefaults(defineProps<{
     runRate: { annualUsd: number; monthlyUsd: number } | null
     showCorrelation?: boolean
     // PRICE/NET MODE — the pool's ratio price (token1 per token0) with the position's range
-    // drawn as a band the price weaves in/out of. loP/hiP are the band edges in ratio price;
-    // currentP is "now"; positions[] carries extra ranges for multi-position net (same pool).
-    // Omitted → price mode unavailable (toggle hidden). dec0/dec1 size the ratio from USD.
+    // drawn as a band the price weaves in/out of. loP/hiP are the PRIMARY band edges in ratio
+    // price; currentP is "now". positions[] carries every range for the multi-position (pair)
+    // overlap: each with tokenId, edges, and the inputs for $/tick depth (liquidityUsd/tickWidth)
+    // plus openedTs for the label. Omitted → price mode unavailable (toggle hidden).
     rangeBand?: {
         loP: number; hiP: number; currentP: number
-        positions?: { id: string; loP: number; hiP: number }[]
+        positions?: {
+            id: string; loP: number; hiP: number
+            liquidityUsd?: number; tickWidth?: number; openedTs?: number
+        }[]
     } | null
 }>(), { showCorrelation: true, rangeBand: null })
 
@@ -267,8 +271,10 @@ const corrToggleLabel = computed(() => (corrOn.value ? '✓ Correlation overlay'
 // USD ratio is price0 / price1 (one token0 buys this many token1). We sanity-check
 // ratio_today ≈ currentP (the band's current price from the same tickToPrice path).
 const priceStore = usePriceStore()
-const priceMode = ref(false)
 const priceAvailable = computed(() => props.rangeBand != null)
+// Default price mode ON whenever a range band is available (both chart types). Price/net is
+// the lead view now; correlation is an independent overlay that can be on at the same time.
+const priceMode = ref(props.rangeBand != null)
 // fetch both tokens' daily series over the back-window when price mode turns on
 watch([priceMode, () => props.tokens], ([on, tk]) => {
     if (on && tk) {
@@ -306,17 +312,49 @@ const priceState = computed<'idle' | 'pending' | 'ready' | 'empty'>(() => {
 })
 
 // ratio y-range spans the price series AND the band edges, so the band is always visible.
-const RATIO_PAD = 0.1
+const RATIO_PAD = 0.08
+// The band (your range) is what you're reading, so anchor the Y-scale on it and only widen for
+// price where price actually goes — but never let the band shrink below BAND_MIN_FRAC of the
+// panel. Without this, a wide 90-day price excursion squished the band into an unreadable sliver
+// with lots of empty space (Rob's single-position report).
+const BAND_MIN_FRAC = 0.42
 const ratioRange = computed(() => {
     const rs = ratioSeries.value
     const band = props.rangeBand
-    const vals: number[] = rs.map((p) => p.ratio)
-    if (band) { vals.push(band.loP, band.hiP, band.currentP) }
-    if (!vals.length) return { min: 0, max: 1 }
-    let lo = Math.min(...vals), hi = Math.max(...vals)
+    // widest band across positions (multi) or the primary edges (single)
+    let bandLo = Infinity, bandHi = -Infinity
+    if (band) {
+        const edges = band.positions && band.positions.length
+            ? band.positions.flatMap((p) => [p.loP, p.hiP])
+            : [band.loP, band.hiP]
+        bandLo = Math.min(...edges); bandHi = Math.max(...edges)
+    }
+    const prices = rs.map((p) => p.ratio)
+    const pLo = prices.length ? Math.min(...prices) : Infinity
+    const pHi = prices.length ? Math.max(...prices) : -Infinity
+
+    // start from the band; if there's no band, fall back to the price excursion
+    let lo = Number.isFinite(bandLo) ? bandLo : pLo
+    let hi = Number.isFinite(bandHi) ? bandHi : pHi
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: 0, max: 1 }
     if (hi - lo < 1e-12) { const m = (hi + lo) / 2 || 1; lo = m * 0.98; hi = m * 1.02 }
-    const pad = (hi - lo) * RATIO_PAD
-    return { min: lo - pad, max: hi + pad }
+
+    const bandSpan = hi - lo
+    const bandMid = (hi + lo) / 2
+    // union with the price excursion
+    let uLo = Number.isFinite(pLo) ? Math.min(lo, pLo) : lo
+    let uHi = Number.isFinite(pHi) ? Math.max(hi, pHi) : hi
+    // cap the total span so the band stays >= BAND_MIN_FRAC of the view; if price would stretch it
+    // past that, clamp the union symmetrically around the band center (keeps the band framed).
+    const maxSpan = bandSpan / BAND_MIN_FRAC
+    if (uHi - uLo > maxSpan) {
+        uLo = Math.min(lo, bandMid - maxSpan / 2)
+        uHi = Math.max(hi, bandMid + maxSpan / 2)
+        // re-cap in case the band itself nudged a side out (band always fits since bandSpan<=maxSpan)
+        if (uHi - uLo > maxSpan) { uLo = bandMid - maxSpan / 2; uHi = bandMid + maxSpan / 2 }
+    }
+    const pad = (uHi - uLo) * RATIO_PAD
+    return { min: uLo - pad, max: uHi + pad }
 })
 function ratioY(v: number): number {
     const r = ratioRange.value
@@ -344,18 +382,37 @@ const priceLine = computed(() => {
         .map((p) => `${xOf(p.ts).toFixed(1)},${ratioY(p.ratio).toFixed(1)}`)
         .join(' ')
 })
-// band rect(s): each range is a horizontal strip from loP..hiP across the full plot width.
-const bands = computed(() => {
+// one normalized record per range: edges in price + y, plus $/tick DEPTH (liquidityUsd ÷
+// tickWidth) used for barbell thickness. depthN is 0..1 across the pair's positions.
+interface BandRec {
+    id: string; loP: number; hiP: number
+    yTop: number; yBot: number; y: number; h: number
+    depth: number; depthN: number; openedTs: number | null
+}
+const bands = computed<BandRec[]>(() => {
     const band = props.rangeBand
     if (!band) return []
-    const ranges = band.positions && band.positions.length
-        ? band.positions.map((p) => ({ id: p.id, loP: Math.min(p.loP, p.hiP), hiP: Math.max(p.loP, p.hiP) }))
-        : [{ id: 'self', loP: Math.min(band.loP, band.hiP), hiP: Math.max(band.loP, band.hiP) }]
-    return ranges.map((r) => {
-        const yTop = ratioY(r.hiP), yBot = ratioY(r.loP)
-        return { id: r.id, y: Math.min(yTop, yBot), h: Math.abs(yBot - yTop), yTop, yBot }
+    const raw = (band.positions && band.positions.length
+        ? band.positions
+        : [{ id: 'self', loP: band.loP, hiP: band.hiP }]) as NonNullable<typeof band.positions>
+    const recs = raw.map((p) => {
+        const loP = Math.min(p.loP, p.hiP), hiP = Math.max(p.loP, p.hiP)
+        const yTop = ratioY(hiP), yBot = ratioY(loP)
+        const liq = p.liquidityUsd ?? 0
+        const tw = p.tickWidth && p.tickWidth > 0 ? p.tickWidth : 0
+        const depth = tw > 0 ? liq / tw : 0 // $ per tick
+        return {
+            id: p.id, loP, hiP,
+            yTop: Math.min(yTop, yBot), yBot: Math.max(yTop, yBot),
+            y: Math.min(yTop, yBot), h: Math.abs(yBot - yTop),
+            depth, depthN: 0, openedTs: p.openedTs ?? null,
+        }
     })
+    const maxDepth = Math.max(...recs.map((r) => r.depth), 0)
+    for (const r of recs) r.depthN = maxDepth > 0 ? r.depth / maxDepth : 0
+    return recs
 })
+const multiBand = computed(() => bands.value.length > 1)
 // current price marker + in/out state (against the primary/self band).
 const priceNow = computed(() => {
     const band = props.rangeBand
@@ -375,23 +432,138 @@ const netGauge = computed(() => {
     return { gx, w: NET_W, mouths, nowY: now?.y ?? null, inRange: now?.inRange ?? false }
 })
 
+// ── floating depth BARBELLS (pinned right gutter) ────────────────────────────
+// A "range barbell" per position: a vertical line loP→hiP with endcaps, pinned to the
+// right so the tick prices stay visible from any horizontal scroll. Thickness encodes
+// $/tick DEPTH (liquidityUsd ÷ tickWidth); overlapping barbells sit at the same x so the
+// eye reads stacked thickness = overlap depth. Only in multi-position (pair) mode.
+const RG_W = 188             // pinned right-gutter width (px): corr axis + barbells + labels + legend
+// gutter layout, left→right: [corr ±1 axis] [barbell spine + caps] [price labels] [tokenId legend].
+const CORR_AXIS_X = 24       // x of the correlation axis within the gutter (left slot)
+const BARBELL_X = 46         // x of the barbell spine (shifted right to clear the corr axis)
+const BARBELL_MIN = 1.5      // min spine thickness (px) — always visible
+const BARBELL_MAX = 11       // max spine thickness (px) — never obstructs
+const CAP_HALF = 7           // endcap half-width (px)
+const barbells = computed(() => {
+    if (!priceMode.value) return []
+    return bands.value.map((b) => {
+        const thick = BARBELL_MIN + (BARBELL_MAX - BARBELL_MIN) * b.depthN
+        return {
+            id: b.id, yTop: b.yTop, yBot: b.yBot, thick,
+            hiLabel: fmtRatioShort(b.hiP), loLabel: fmtRatioShort(b.loP),
+        }
+    })
+})
+// hover isolates ONE position: its spine + both caps + both price labels brighten; others dim.
+// This is the "which range is which" win — visual isolation, not a text box.
+const hoveredId = ref<string | null>(null)
+
+// TOKENID LEGEND: a vertical list of #ids in the gutter's right slot, evenly spaced by ROW
+// (never by price-Y), so there's no collision even when all ranges overlap. Hovering a row is
+// the reliable way to isolate a position you can't catch among stacked barbells. Multi only.
+const LEGEND_X = 128         // left x of the legend swatch within the gutter (right slot)
+const LEGEND_ROW_H = 14      // px per legend row
+const tokenLegend = computed(() => {
+    if (!priceMode.value || priceState.value !== 'ready') return []
+    const list = bands.value
+    if (list.length < 2) return [] // single position needs no legend
+    // center the stack of rows vertically in the top panel
+    const totalH = list.length * LEGEND_ROW_H
+    const startY = Math.max(TOP_T + 6, (TOP_T + (TOP_T + TOP_H)) / 2 - totalH / 2)
+    return list.map((b, i) => ({ id: b.id, y: startY + i * LEGEND_ROW_H }))
+})
+// gutter shows when either overlay has something to draw on the right
+const rgutterOn = computed(() =>
+    (priceMode.value && priceState.value === 'ready' && barbells.value.length > 0) ||
+    (props.showCorrelation && corrOn.value && corrLine.value != null))
+
+// PRICE-LABEL DE-COLLISION: every barbell endpoint (each position's lo & hi) is a tick price
+// we want labeled on the right. With 3+ positions these cluster (e.g. 0.005490 / 0.005480 /
+// 0.005700 all within a few px). Group endpoints whose Y is within LABEL_GAP into ONE label:
+// a single value if the cluster's prices are ~equal, else a tight range "lo–hi". Each label
+// carries ×count and the member tokenIds for the hover readout. Readable at rest; detail on
+// hover (scope: expanded = live app, desktop, hover OK).
+const LABEL_GAP = 11 // px — endpoints closer than this in Y collapse into one RESTING label
+interface PriceLabel { y: number; text: string; ids: string[] }
+// Resting state: de-collided cluster labels (compact, non-overlapping). On hover we switch to
+// the hovered position's OWN two labels (see hoveredBarbellLabels), so clusters that contain the
+// hovered id are hidden to avoid double-printing.
+const priceLabels = computed<PriceLabel[]>(() => {
+    if (!priceMode.value || priceState.value !== 'ready') return []
+    const pts: { y: number; price: number; id: string }[] = []
+    for (const b of bands.value) {
+        pts.push({ y: b.yTop, price: b.hiP, id: b.id })
+        pts.push({ y: b.yBot, price: b.loP, id: b.id })
+    }
+    pts.sort((a, b) => a.y - b.y)
+    const clusters: { y: number; price: number; id: string }[][] = []
+    for (const p of pts) {
+        const last = clusters[clusters.length - 1]
+        if (last && Math.abs(p.y - last[last.length - 1].y) <= LABEL_GAP) last.push(p)
+        else clusters.push([p])
+    }
+    return clusters.map((c) => {
+        const ys = c.map((p) => p.y)
+        const y = ys.reduce((s, v) => s + v, 0) / ys.length
+        const prices = c.map((p) => p.price)
+        const lo = Math.min(...prices), hi = Math.max(...prices)
+        const ids = [...new Set(c.map((p) => p.id))]
+        const spreadTight = hi > 0 && (hi - lo) / hi < 0.005
+        const loS = fmtRatioShort(lo), hiS = fmtRatioShort(hi)
+        let prefix = 0
+        while (prefix < loS.length && prefix < hiS.length && loS[prefix] === hiS[prefix]) prefix++
+        const hiTail = prefix >= 3 ? hiS.slice(prefix) : hiS
+        const n = c.length
+        const text = spreadTight
+            ? loS + (n > 1 ? ` ×${n}` : '')
+            : `${loS}–${hiTail} ×${n}`
+        return { y, text, ids }
+    })
+})
+// the hovered position's own upper & lower labels (bright on hover). The #id is already shown
+// (and highlighted) in the legend, so these carry just the price to stay compact.
+const hoveredBarbellLabels = computed(() => {
+    const id = hoveredId.value
+    if (!id) return null
+    const b = bands.value.find((x) => x.id === id)
+    if (!b) return null
+    return {
+        id,
+        hi: { y: b.yTop, text: fmtRatioShort(b.hiP) },
+        lo: { y: b.yBot, text: fmtRatioShort(b.loP) },
+    }
+})
+// a resting cluster label is hidden while its member is the hovered one (its own labels show)
+const isClusterMuted = (lbl: PriceLabel) => hoveredId.value != null && lbl.ids.includes(hoveredId.value)
+// the hovered position's band edges (redrawn on top of the plot, highlighted, so its range
+// streams clearly across the full width)
+const hoveredEdge = computed(() => {
+    const id = hoveredId.value
+    if (!id) return null
+    const b = bands.value.find((x) => x.id === id)
+    return b ? { yTop: b.yTop, yBot: b.yBot } : null
+})
+
+// current price marker line inside the gutter (where "now" sits against the barbells)
+const barbellNowY = computed(() => priceNow.value?.y ?? null)
+const barbellNowIn = computed(() => priceNow.value?.inRange ?? false)
+// which cluster label is hovered (gutter is pinned; track by index)
+
 // GHOST P&L scale: in price mode the value/return lines stay as faint context on their
 // OWN hidden scale (they don't share units with ratio price). Reuse chart.topR so the
 // ghost matches the normal-mode placement exactly — just faded.
+const fmtRatioShort = (v: number) => {
+    if (!Number.isFinite(v)) return '—'
+    const abs = Math.abs(v)
+    const dp = abs >= 100 ? 1 : abs >= 1 ? 3 : abs >= 0.01 ? 4 : 6
+    return v.toFixed(dp)
+}
 const fmtRatio = (v: number) => {
     if (!Number.isFinite(v)) return '—'
     const abs = Math.abs(v)
     const dp = abs >= 100 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8
     return v.toFixed(dp)
 }
-const ratioAxis = computed(() => {
-    const r = ratioRange.value, mid = (r.min + r.max) / 2
-    return [
-        { y: ratioY(r.max), label: fmtRatio(r.max) },
-        { y: ratioY(mid), label: fmtRatio(mid) },
-        { y: ratioY(r.min), label: fmtRatio(r.min) },
-    ]
-})
 const priceToggleLabel = computed(() => (priceMode.value ? '✓ Price / net' : 'Price / net'))
 // ratio at the hovered day + whether price was inside the band that day (crosshair).
 const priceHover = computed<{ label: string; inBand: boolean | null } | null>(() => {
@@ -512,6 +684,16 @@ onMounted(() => { nextTick(centerOnToday) })
                 aria-label="Expanded position history across the market window" @mousemove="onChartMove"
                 @mouseleave="onChartLeave">
 
+                <!-- band intensity gradient: faint at today/center → stronger toward the forward (right)
+             edge, so the active current-date framing stays clear and overlap depth reads ahead -->
+                <defs>
+                    <linearGradient id="ex-band-grad" gradientUnits="userSpaceOnUse" :x1="todayX" y1="0" :x2="W - PAD_R"
+                        y2="0">
+                        <stop offset="0" stop-color="var(--green)" stop-opacity="0.04" />
+                        <stop offset="1" stop-color="var(--green)" stop-opacity="0.22" />
+                    </linearGradient>
+                </defs>
+
                 <!-- pre-entry region shading (today−90 → entry): context before this trade -->
                 <rect x="0" :y="TOP_T" :width="Math.max(0, chart.entryX)" :height="TOP_H" class="ex-preentry" />
                 <!-- projection region shading (today → today+45) -->
@@ -541,34 +723,43 @@ onMounted(() => { nextTick(centerOnToday) })
                         chart.breakevenLabel }}</text>
                 </template>
 
-                <!-- correlation overlay (hidden in price mode — the right axis is the ratio axis) -->
-                <template v-if="!priceMode && showCorrelation && corrOn && corrLine">
-                    <line :x1="W - PAD_R" :y1="chart.topMaxY" :x2="W - PAD_R" :y2="chart.topMinY"
-                        class="ex-corr-axis" />
-                    <text v-for="(a, ai) in corrAxis" :key="ai" :x="W - PAD_R + 4" :y="a.y + 3" text-anchor="start"
-                        class="ex-corr-axislabel">{{ a.label }}</text>
+                <!-- correlation overlay LINE — independent of price mode; both can be on at once.
+             Its ±1 axis lives in the PINNED right gutter (below), so it stays visible while the
+             plot scrolls (an in-plot right axis scrolls off the today-centered view). -->
+                <template v-if="showCorrelation && corrOn && corrLine">
                     <polyline :points="corrLine" class="ex-line-corr" />
                 </template>
 
                 <!-- PRICE / NET MODE: range band(s), ratio price line, ratio axis, right net gauge -->
                 <template v-if="priceMode && priceState === 'ready'">
-                    <!-- horizontal range band(s) across the full plot width -->
+                    <!-- horizontal range band(s). Single position = flat faint fill. Multi (pair) =
+               additive opacity via the right-fading gradient: overlaps stack darker, and the
+               whole thing is faint at center/today, stronger toward the forward right edge. -->
                     <rect v-for="b in bands" :key="b.id" x="0" :y="b.y" :width="W - PAD_R" :height="b.h"
-                        class="ex-band" />
-                    <line v-for="b in bands" :key="b.id + '-hi'" x1="0" :y1="b.yTop" :x2="W - PAD_R" :y2="b.yTop"
-                        class="ex-band-edge" />
-                    <line v-for="b in bands" :key="b.id + '-lo'" x1="0" :y1="b.yBot" :x2="W - PAD_R" :y2="b.yBot"
-                        class="ex-band-edge" />
+                        :class="multiBand ? 'ex-band-multi' : 'ex-band'"
+                        :fill="multiBand ? 'url(#ex-band-grad)' : undefined" />
+                    <!-- band edges stream across the full width. On hover (via the legend) the others dim;
+               the hovered position's upper + lower edges are then redrawn ON TOP, bright, so you
+               can follow its range horizontally. -->
+                    <template v-for="b in bands" :key="b.id + '-edges'">
+                        <line x1="0" :y1="b.yTop" :x2="W - PAD_R" :y2="b.yTop" class="ex-band-edge"
+                            :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
+                        <line x1="0" :y1="b.yBot" :x2="W - PAD_R" :y2="b.yBot" class="ex-band-edge"
+                            :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
+                    </template>
+                    <!-- hovered position's edges, redrawn on top and highlighted -->
+                    <template v-if="hoveredEdge">
+                        <line x1="0" :y1="hoveredEdge.yTop" :x2="W - PAD_R" :y2="hoveredEdge.yTop"
+                            class="ex-band-edge edge-hot" />
+                        <line x1="0" :y1="hoveredEdge.yBot" :x2="W - PAD_R" :y2="hoveredEdge.yBot"
+                            class="ex-band-edge edge-hot" />
+                    </template>
                     <!-- the ratio price line (token1 per token0) across the back-window -->
                     <polyline :points="priceLine" class="ex-line-price" />
                     <!-- current-price marker -->
                     <line v-if="priceNow" x1="0" :y1="priceNow.y" :x2="W - PAD_R" :y2="priceNow.y"
                         :class="priceNow.inRange ? 'ex-price-now in' : 'ex-price-now out'" />
-                    <!-- ratio right axis -->
-                    <line :x1="W - PAD_R" :y1="chart.topMaxY" :x2="W - PAD_R" :y2="chart.topMinY"
-                        class="ex-corr-axis" />
-                    <text v-for="(a, ai) in ratioAxis" :key="'rx' + ai" :x="W - PAD_R + 4" :y="a.y + 3"
-                        text-anchor="start" class="ex-ratio-axislabel">{{ a.label }}</text>
+                    <!-- (ratio axis now lives in the pinned right gutter as the barbell price labels) -->
                     <!-- right-edge vertical NET gauge: min→max mouth(s) + current marker -->
                     <g v-if="netGauge" class="ex-net">
                         <rect v-for="m in netGauge.mouths" :key="'net' + m.id" :x="netGauge.gx" :y="m.yTop"
@@ -642,13 +833,70 @@ onMounted(() => { nextTick(centerOnToday) })
             </svg>
         </div>
 
+        <!-- PINNED right gutter: stays put while the plot scrolls, so the right-side axes are always
+         visible. Holds (left→right) the correlation ±1 axis, then the depth barbells + de-collided
+         price labels. Shown whenever either overlay is active. -->
+        <svg v-if="chart && rgutterOn" class="ex-rgutter" :viewBox="`0 0 ${RG_W} ${H}`" :height="H" :width="RG_W">
+            <!-- correlation ±1 axis (left slot of the gutter) -->
+            <template v-if="showCorrelation && corrOn && corrLine">
+                <line :x1="CORR_AXIS_X" :y1="chart.topMaxY" :x2="CORR_AXIS_X" :y2="chart.topMinY"
+                    class="ex-corr-axis" />
+                <text v-for="(a, ai) in corrAxis" :key="'cx' + ai" :x="CORR_AXIS_X - 3" :y="a.y + 3" text-anchor="end"
+                    class="ex-corr-axislabel">{{ a.label }}</text>
+                <text :x="CORR_AXIS_X - 3" :y="chart.topMaxY - 4" text-anchor="end" class="ex-rg-axistitle">ρ</text>
+            </template>
+            <!-- price side: barbells are the VISUAL; the tokenId LEGEND (right slot) is the hover source.
+           Hovering a legend row isolates that position — its spine + both caps + both price labels
+           brighten, every other dims — which is reliable even when all ranges overlap. -->
+            <template v-if="priceMode && priceState === 'ready' && barbells.length">
+                <!-- current-price reference line across the price side -->
+                <line v-if="barbellNowY != null" :x1="BARBELL_X - CAP_HALF" :y1="barbellNowY" :x2="RG_W"
+                    :y2="barbellNowY" :class="barbellNowIn ? 'ex-rg-now in' : 'ex-rg-now out'" />
+                <!-- spines + caps. hovered position brightens; others dim when something is hovered. -->
+                <g v-for="b in barbells" :key="'bb' + b.id"
+                    :class="{ 'bb-hot': hoveredId === b.id, 'bb-dim': hoveredId != null && hoveredId !== b.id }">
+                    <line :x1="BARBELL_X" :y1="b.yTop" :x2="BARBELL_X" :y2="b.yBot" class="ex-bb-spine"
+                        :stroke-width="b.thick" />
+                    <line :x1="BARBELL_X - CAP_HALF" :y1="b.yTop" :x2="BARBELL_X + CAP_HALF" :y2="b.yTop"
+                        class="ex-bb-cap" />
+                    <line :x1="BARBELL_X - CAP_HALF" :y1="b.yBot" :x2="BARBELL_X + CAP_HALF" :y2="b.yBot"
+                        class="ex-bb-cap" />
+                </g>
+                <!-- RESTING price labels: de-collided clusters. Hidden for the hovered position (its own
+             two labels replace them). -->
+                <template v-for="(lbl, li) in priceLabels" :key="'pl' + li">
+                    <text v-if="!isClusterMuted(lbl)" :x="BARBELL_X + CAP_HALF + 4" :y="lbl.y + 3" text-anchor="start"
+                        class="ex-bb-price" :class="{ 'bb-dim': hoveredId != null }">{{ lbl.text }}</text>
+                </template>
+                <!-- HOVERED position's own upper & lower price labels, bright -->
+                <template v-if="hoveredBarbellLabels">
+                    <text :x="BARBELL_X + CAP_HALF + 4" :y="hoveredBarbellLabels.hi.y + 3" text-anchor="start"
+                        class="ex-bb-price hot">{{ hoveredBarbellLabels.hi.text }}</text>
+                    <text :x="BARBELL_X + CAP_HALF + 4" :y="hoveredBarbellLabels.lo.y + 3" text-anchor="start"
+                        class="ex-bb-price hot">{{ hoveredBarbellLabels.lo.text }}</text>
+                </template>
+                <!-- TOKENID LEGEND (right slot): evenly spaced rows, no collision. Hover = isolate.
+             Rows stay readable (not dimmed) so you can pick the next one. -->
+                <g v-for="row in tokenLegend" :key="'lg' + row.id" class="ex-lg-row"
+                    :class="{ 'lg-hot': hoveredId === row.id }" @mouseenter="hoveredId = row.id"
+                    @mouseleave="hoveredId = null">
+                    <rect :x="LEGEND_X - 2" :y="row.y - LEGEND_ROW_H / 2" :width="RG_W - LEGEND_X + 2"
+                        :height="LEGEND_ROW_H" class="ex-lg-hit" />
+                    <rect :x="LEGEND_X" :y="row.y - 3" width="6" height="6" class="ex-lg-swatch" />
+                    <text :x="LEGEND_X + 10" :y="row.y + 3" text-anchor="start" class="ex-lg-id">#{{ row.id }}</text>
+                </g>
+            </template>
+        </svg>
+
         <!-- correlation controls (outside the scroll, pinned under the chart) -->
         <div class="ex-corr-ctrl">
             <button v-if="priceAvailable" class="ex-corr-toggle ex-price-toggle" :class="{ on: priceMode }"
                 @click="priceMode = !priceMode">{{ priceToggleLabel }}</button>
-            <button class="ex-corr-toggle" :class="{ on: corrOn && !priceMode }" :disabled="priceMode"
-                @click="corrOn = !corrOn">{{ corrToggleLabel }}</button>
-            <div v-if="corrOn && !priceMode" class="ex-corr-wins">
+            <!-- correlation toggle hidden on child position charts (pair-level metric). Independent
+           of price mode now — both overlays can be enabled at once. -->
+            <button v-if="showCorrelation" class="ex-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">{{
+                corrToggleLabel }}</button>
+            <div v-if="showCorrelation && corrOn" class="ex-corr-wins">
                 <button v-for="w in ([14, 30] as const)" :key="String(w)" class="ex-corr-win"
                     :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
             </div>
@@ -958,6 +1206,18 @@ onMounted(() => { nextTick(centerOnToday) })
     stroke-dasharray: 3 3;
 }
 
+/* hover isolation on the streamed band edges (driven by the tokenId legend) */
+.ex-band-edge.edge-dim {
+    opacity: 0.12;
+}
+
+.ex-band-edge.edge-hot {
+    stroke: #7BE3AD;
+    stroke-width: 1.6;
+    opacity: 0.95;
+    stroke-dasharray: 5 3;
+}
+
 .ex-price-now {
     stroke-width: 1;
     opacity: 0.55;
@@ -1017,6 +1277,135 @@ onMounted(() => { nextTick(centerOnToday) })
 .ex-corr-toggle:disabled {
     opacity: 0.4;
     cursor: default;
+}
+
+/* multi-position (pair) overlap: gradient fill stacks darker where bands overlap;
+   mix-blend lets stacked fills deepen rather than flat-overwrite */
+.ex-band-multi {
+    mix-blend-mode: screen;
+}
+
+.ex-band-tag {
+    font-size: 8.5px;
+    fill: var(--green);
+    opacity: 0.8;
+    font-variant-numeric: tabular-nums;
+}
+
+.ex-band-tag-date {
+    fill: var(--muted);
+    opacity: 0.85;
+}
+
+/* pinned right-gutter depth barbells */
+.ex-rgutter {
+    position: absolute;
+    right: 0;
+    top: 0;
+    z-index: 2;
+    pointer-events: none;
+    background: linear-gradient(to right, transparent, var(--panel) 24%);
+}
+
+.ex-bb-spine {
+    stroke: var(--green);
+    opacity: 0.5;
+    stroke-linecap: round;
+}
+
+.ex-bb-cap {
+    stroke: var(--green);
+    stroke-width: 1.5;
+    opacity: 0.85;
+}
+
+.ex-bb-price {
+    font-size: 8px;
+    fill: #E0A062;
+    opacity: 0.95;
+    font-variant-numeric: tabular-nums;
+}
+
+.ex-bb-price.hot {
+    fill: #F7CE96;
+    opacity: 1;
+    font-weight: 600;
+    font-size: 8.5px;
+}
+
+/* hover isolation: hovered barbell pops, the rest fade back */
+.bb-hot .ex-bb-spine {
+    opacity: 0.95;
+    stroke: #7BE3AD;
+}
+
+.bb-hot .ex-bb-cap {
+    opacity: 1;
+    stroke: #7BE3AD;
+    stroke-width: 2;
+}
+
+.bb-dim {
+    opacity: 0.22;
+    transition: opacity 0.08s;
+}
+
+.ex-bb-hit {
+    fill: transparent;
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.ex-rg-axistitle {
+    font-size: 9px;
+    fill: #85B7EB;
+    opacity: 0.8;
+}
+
+/* tokenId legend (hover source) */
+.ex-lg-row {
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.ex-lg-hit {
+    fill: transparent;
+}
+
+.ex-lg-swatch {
+    fill: var(--green);
+    opacity: 0.7;
+    rx: 1;
+}
+
+.ex-lg-id {
+    font-size: 8.5px;
+    fill: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.ex-lg-row.lg-hot .ex-lg-swatch {
+    fill: #7BE3AD;
+    opacity: 1;
+}
+
+.ex-lg-row.lg-hot .ex-lg-id {
+    fill: #F7CE96;
+    font-weight: 600;
+}
+
+.ex-rg-now {
+    stroke-width: 1;
+    opacity: 0.6;
+    stroke-dasharray: 2 3;
+}
+
+.ex-rg-now.in {
+    stroke: var(--green);
+}
+
+.ex-rg-now.out {
+    stroke: var(--red);
 }
 
 .ex-corr-ctrl {

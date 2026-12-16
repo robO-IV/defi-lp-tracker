@@ -6,7 +6,8 @@ import { useClaimsStore } from '../stores/claimsStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
-import { fmtBreakevenLabel } from '../utils/forecast.ts'
+import { tickToPrice } from '../services/positionCalculator'
+import { fmtBreakevenLabel } from '../utils/forecast'
 
 /**
  * PairHistoryModal — the pair sparkline's "expand". The pair analogue of
@@ -285,6 +286,38 @@ const corrAddrs = computed(() => {
 watch([corrOn, corrWindow, corrAddrs], ([on, win, addrs]) => {
     if (on && addrs) correlation.ensureTrend(addrs.chain, addrs.a, addrs.b, win)
 }, { immediate: true })
+
+// PRICE/NET band for the pair: one band per position in the pair (all same-pool today, so
+// one shared ratio axis). Each carries tokenId, edges, opened date, and $/tick depth inputs.
+// currentP/loP/hiP (the primary) come from the newest position so the net gauge has a focus.
+const pairRangeBand = computed(() => {
+    const list = allPositions.value
+    if (!list.length) return null
+    const base = list[0]
+    const d0 = base.pool.token0.decimals, d1 = base.pool.token1.decimals
+    if (!base.pool.token0.address || !base.pool.token1.address) return null
+    const positions = list
+        .filter((p) => p.tickLower !== p.tickUpper)
+        .map((p) => {
+            const loP = tickToPrice(p.tickLower, d0, d1)
+            const hiP = tickToPrice(p.tickUpper, d0, d1)
+            return {
+                id: p.id,
+                loP, hiP,
+                liquidityUsd: p.principalUsd ?? 0,
+                tickWidth: Math.abs(p.tickUpper - p.tickLower),
+                openedTs: p.createdAtTimestamp,
+            }
+        })
+    if (!positions.length) return null
+    // primary edges + current price from the base position's ticks
+    return {
+        loP: tickToPrice(base.tickLower, d0, d1),
+        hiP: tickToPrice(base.tickUpper, d0, d1),
+        currentP: tickToPrice(base.pool.currentTick, d0, d1),
+        positions,
+    }
+})
 const corrSeries = computed(() =>
     corrAddrs.value ? correlation.trendFor(corrAddrs.value.chain, corrAddrs.value.a, corrAddrs.value.b, corrWindow.value) : null)
 
@@ -482,7 +515,7 @@ const pairBreakeven = computed(() => {
             <!-- expanded zoom-out view: wider today-centered market window (scrollable) -->
             <ExpandedChart v-if="expanded && corrAddrs && expandedSeries.length" :series="expandedSeries"
                 :principal="expandedPrincipal" :tokens="corrAddrs" :claim-ts-usd="claimEntries"
-                :run-rate="expandedRunRate" />
+                :run-rate="expandedRunRate" :range-band="pairRangeBand" />
 
             <template v-else-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"

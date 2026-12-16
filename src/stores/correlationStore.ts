@@ -69,10 +69,16 @@ export const useCorrelationStore = defineStore('correlation', {
             this.inflight[key] = true
             try {
                 const result = await correlationFor(chain, addrA, addrB, window)
-                this.scores[key] = result
+                // a failed (noData) result must NOT overwrite a real score that landed while we
+                // were in flight (e.g. a baked score seeded from history.json). Only write when
+                // we have something real, or there's nothing real already there. (Explicit type
+                // because the early-return guard above makes TS over-narrow this indexed read.)
+                const cur = (this.scores as Record<string, CorrelationResult>)[key] as CorrelationResult | undefined
+                const curIsReal = cur != null && !cur.noData
+                if (!result.noData || !curIsReal) this.scores[key] = result
             } catch {
-                // a thrown fetch is a data failure, not a maturing score.
-                this.scores[key] = { score: null, days: 0, building: false, noData: true, window }
+                const cur = (this.scores as Record<string, CorrelationResult>)[key] as CorrelationResult | undefined
+                if (cur == null || cur.noData) this.scores[key] = { score: null, days: 0, building: false, noData: true, window }
             } finally {
                 this.inflight[key] = false
             }
@@ -84,8 +90,14 @@ export const useCorrelationStore = defineStore('correlation', {
         /**
          * Seed scores computed elsewhere (the Pi fetcher bakes them into history.json, since
          * a non-dev-server browser can't reach CoinGecko). `baked` is keyed "chain:lo:hi"
-         * (lowercased, sorted addresses — NO window). We re-key to the store's pairKey for
-         * the given window. A locally-fetched score for the same key is never overwritten.
+         * (lowercased, sorted addresses — NO window). We re-key to the store's pairKey.
+         *
+         * Overwrite rule: a REAL baked score (has a number, or is a legit "building") wins
+         * over an existing FAILED live score (noData — a failed/empty CoinGecko fetch, which
+         * is exactly what the dev-hosted app gets off the /cg-api proxy). But a genuine live
+         * score (real number or building) is never clobbered — a later successful live fetch
+         * still wins. Without this, a failed live fetch writing noData FIRST would block the
+         * good baked score from ever landing (the race that left correlation at "no data").
          */
         seedScores(baked: Record<string, { score: number | null; days: number; building: boolean; noData?: boolean; window?: number }>, window = 30): void {
             for (const [k, v] of Object.entries(baked)) {
@@ -94,7 +106,11 @@ export const useCorrelationStore = defineStore('correlation', {
                 const chain = parts[0] as ChainKey
                 const lo = parts[1], hi = parts[2]
                 const key = pairKey(chain, lo, hi, v.window ?? window)
-                if (this.scores[key]) continue // don't clobber a live score
+                const existing = this.scores[key]
+                // keep an existing REAL score; replace only when there's nothing, or what's there
+                // is a failed (noData) fetch and the baked one is actually real.
+                const bakedIsReal = !v.noData && (v.score != null || v.building)
+                if (existing && !(existing.noData && bakedIsReal)) continue
                 this.scores[key] = {
                     score: v.score, days: v.days, building: v.building,
                     noData: v.noData ?? false, window: v.window ?? window,

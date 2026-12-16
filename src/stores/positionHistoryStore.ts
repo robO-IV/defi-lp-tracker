@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import type { ChainKey } from '../config/contracts'
 import { useClaimsStore } from './claimsStore'
+import { useCorrelationStore } from './correlationStore'
 import { readEnv } from '../config/env'
 
 /**
@@ -692,15 +693,35 @@ export const usePositionHistoryStore = defineStore('positionHistory', {
             const multi = (readEnv('VITE_HISTORY_URLS') || '')
                 .split(',').map((u) => u.trim()).filter(Boolean)
             const single = readEnv('VITE_HISTORY_URL')
-            const urls = [...new Set([...multi, ...(single ? [single] : [])])]
+            // Fall back to the known Pi endpoints (LAN-first, then Tailscale) when no env
+            // is set — parity with useHistoryRestore / HistoryLightView, which hardcode
+            // the same defaults. Without this, an unset VITE_HISTORY_URL* silently no-ops
+            // and the baked correlations never get seeded on the live path.
+            const defaults = [
+                'http://192.168.0.222:8787/history.json',
+                'http://himbeer4-1:8787/history.json',
+            ]
+            const configured = [...multi, ...(single ? [single] : [])]
+            const urls = [...new Set(configured.length ? configured : defaults)]
             if (urls.length === 0) return 0
 
             for (const url of urls) {
                 try {
                     const res = await fetch(url, { cache: 'no-cache' })
                     if (!res.ok) continue // this endpoint answered but not with 200 — try next
-                    const data = (await res.json()) as { days?: { day: string; items: ObserveItem[] }[] }
+                    const data = (await res.json()) as {
+                        days?: { day: string; items: ObserveItem[] }[]
+                        correlations?: Record<string, { score: number | null; days: number; building: boolean; noData?: boolean; window?: number }>
+                    }
                     if (!Array.isArray(data?.days)) continue // wrong shape (e.g. an SPA index.html) — try next
+                    // Seed the Pi-baked correlation scores into the correlation store. This is
+                    // the NORMAL live-app load path (runs whenever history.json is fetched,
+                    // not just the empty-state restore), so correlation shows immediately
+                    // without a live CoinGecko fetch. seedScores never clobbers a live score,
+                    // so a later refresh's own fetch still wins for a key it resolves.
+                    if (data.correlations && Object.keys(data.correlations).length) {
+                        useCorrelationStore().seedScores(data.correlations)
+                    }
                     return this.ingestHistoricalDays(data.days) // first good endpoint wins
                 } catch {
                     continue // unreachable / parse error — try the next endpoint
