@@ -465,7 +465,9 @@ const LEGEND_X = 128         // left x of the legend swatch within the gutter (r
 const LEGEND_ROW_H = 14      // px per legend row
 const tokenLegend = computed(() => {
     if (!priceMode.value || priceState.value !== 'ready') return []
-    const list = bands.value
+    // sort by highest UPPER tick first, so the legend order mirrors the ranges top→bottom on the
+    // chart — a sensible, stable ordering for the hover list (highest range at the top).
+    const list = [...bands.value].sort((a, b) => b.hiP - a.hiP)
     if (list.length < 2) return [] // single position needs no legend
     // center the stack of rows vertically in the top panel
     const totalH = list.length * LEGEND_ROW_H
@@ -542,6 +544,19 @@ const hoveredEdge = computed(() => {
     if (!id) return null
     const b = bands.value.find((x) => x.id === id)
     return b ? { yTop: b.yTop, yBot: b.yBot } : null
+})
+// ENTRY HINT: since the band edges stream the full width, it's not obvious WHERE the hovered
+// position actually entered. On hover, drop a vertical marker at its opened date (clamped to the
+// visible window) so you can see where its range began. null when the opened ts is unknown or
+// falls outside the back-window.
+const hoveredEntry = computed(() => {
+    const id = hoveredId.value
+    if (!id) return null
+    const b = bands.value.find((x) => x.id === id)
+    if (!b || b.openedTs == null) return null
+    const ts = b.openedTs
+    if (ts < t0 || ts > todayTs) return null // outside the drawable window
+    return { x: xOf(ts), yTop: b.yTop, yBot: b.yBot, label: fmtDay(ts) }
 })
 
 // current price marker line inside the gutter (where "now" sits against the barbells)
@@ -753,6 +768,16 @@ onMounted(() => { nextTick(centerOnToday) })
                             class="ex-band-edge edge-hot" />
                         <line x1="0" :y1="hoveredEdge.yBot" :x2="W - PAD_R" :y2="hoveredEdge.yBot"
                             class="ex-band-edge edge-hot" />
+                    </template>
+                    <!-- ENTRY HINT: vertical marker at the hovered position's opened date, spanning its
+               band, so you can see WHERE its range began (the edges stream the full width). -->
+                    <template v-if="hoveredEntry">
+                        <line :x1="hoveredEntry.x" :y1="hoveredEntry.yTop - 4" :x2="hoveredEntry.x"
+                            :y2="hoveredEntry.yBot + 4" class="ex-entry-mark" />
+                        <circle :cx="hoveredEntry.x" :cy="hoveredEntry.yTop" r="2.4" class="ex-entry-dot" />
+                        <circle :cx="hoveredEntry.x" :cy="hoveredEntry.yBot" r="2.4" class="ex-entry-dot" />
+                        <text :x="hoveredEntry.x + 4" :y="hoveredEntry.yTop - 6" text-anchor="start"
+                            class="ex-entry-label">entry {{ hoveredEntry.label }}</text>
                     </template>
                     <!-- the ratio price line (token1 per token0) across the back-window -->
                     <polyline :points="priceLine" class="ex-line-price" />
@@ -1216,6 +1241,25 @@ onMounted(() => { nextTick(centerOnToday) })
     stroke-width: 1.6;
     opacity: 0.95;
     stroke-dasharray: 5 3;
+}
+
+/* entry-date hint on the hovered position */
+.ex-entry-mark {
+    stroke: #7BE3AD;
+    stroke-width: 1.4;
+    opacity: 0.9;
+}
+
+.ex-entry-dot {
+    fill: #7BE3AD;
+    opacity: 0.95;
+}
+
+.ex-entry-label {
+    font-size: 8px;
+    fill: #7BE3AD;
+    opacity: 0.95;
+    font-weight: 600;
 }
 
 .ex-price-now {

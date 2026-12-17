@@ -6,7 +6,7 @@ import { useClaimsStore } from '../stores/claimsStore'
 import { useRebalanceStore } from '../stores/rebalanceStore'
 import { useCorrelationStore } from '../stores/correlationStore'
 import type { TrendWindow } from '../services/correlationService'
-import { divergenceLossFromPrices, totalPnl } from '../services/rebalanceMath'
+import { divergenceLossFromPrices, totalPnl, classifyPair } from '../services/rebalanceMath'
 import { tickToPrice } from '../services/positionCalculator'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
 import { fmtBreakevenLabel } from '../utils/forecast'
@@ -489,13 +489,19 @@ const expandedRangeBand = computed(() => {
 })
 
 const correlation = useCorrelationStore()
-const corrOn = ref(true) // default-on; still toggleable off for the simplest view
+// correlation is shown only when the PARENT allows it (prop: hidden for a multi-position pair
+// child) AND the pair isn't CASHFLOW (stable/volatile) — correlation is meaningless there, same
+// rule as SummaryPanel's showCorr. This single flag drives every correlation surface + the
+// ExpandedChart prop, so cashflow positions get price/net only.
+const showCorr = computed(() =>
+    props.showCorrelation && classifyPair(p.value.pool.token0.symbol, p.value.pool.token1.symbol) !== 'cashflow')
+const corrOn = ref(true) // default-on (where applicable); still toggleable off
 const corrWindow = ref<TrendWindow>(30)
 const corrAddrs = computed(() => ({
     chain: p.value.chain, a: p.value.pool.token0.address, b: p.value.pool.token1.address,
 }))
-watch([corrOn, corrWindow, corrAddrs], ([on, win, addrs]) => {
-    if (on) correlation.ensureTrend(addrs.chain, addrs.a, addrs.b, win)
+watch([corrOn, corrWindow, corrAddrs, showCorr], ([on, win, addrs, show]) => {
+    if (on && show) correlation.ensureTrend(addrs.chain, addrs.a, addrs.b, win as TrendWindow)
 }, { immediate: true })
 const corrSeries = computed(() =>
     correlation.trendFor(corrAddrs.value.chain, corrAddrs.value.a, corrAddrs.value.b, corrWindow.value))
@@ -593,7 +599,7 @@ const cumIncomeHover = computed(() => {
 //   • "—"            — resolved but no value (flat/undefined series)
 // Returns null when the overlay is toggled off → the row is omitted entirely.
 const corrHover = computed<{ label: string; cls: string } | null>(() => {
-    if (!(props.showCorrelation && corrOn.value)) return null
+    if (!(showCorr.value && corrOn.value)) return null
     const h = hovered.value
     if (!h) return null
     const a = corrAddrs.value
@@ -763,7 +769,7 @@ const lineage = computed(() => {
             <!-- expanded zoom-out view: wider today-centered market window (scrollable) -->
             <ExpandedChart v-if="expanded && expandedSeries.length" :series="expandedSeries"
                 :principal="expandedPrincipal" :tokens="corrAddrs" :claim-ts-usd="claimEntries"
-                :run-rate="expandedRunRate" :show-correlation="showCorrelation" :range-band="expandedRangeBand" />
+                :run-rate="expandedRunRate" :show-correlation="showCorr" :range-band="expandedRangeBand" />
 
             <template v-else-if="chart && facts">
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
@@ -814,7 +820,7 @@ const lineage = computed(() => {
                         :class="d.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="d.label" />
 
                     <!-- correlation overlay + secondary right axis (−1..1, auto-scaled) -->
-                    <template v-if="showCorrelation && corrOn && corrLine">
+                    <template v-if="showCorr && corrOn && corrLine">
                         <line :x1="chart.plotRight" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMinY"
                             class="hm-corr-axis" />
                         <text v-for="(a, ai) in corrAxis" :key="ai" :x="chart.plotRight + 4" :y="a.y + 3"
@@ -894,12 +900,12 @@ const lineage = computed(() => {
                     <span class="hm-key hm-key-fee">Income <em>(cumulative, to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
-                    <span v-if="showCorrelation && corrOn" class="hm-key hm-key-corr">Correlation</span>
+                    <span v-if="showCorr && corrOn" class="hm-key hm-key-corr">Correlation</span>
                     <span class="hm-basis">{{ facts.sourceLabel }}</span>
                 </div>
 
                 <!-- correlation overlay toggle + window selector -->
-                <div v-if="showCorrelation" class="hm-corr-ctrl">
+                <div v-if="showCorr" class="hm-corr-ctrl">
                     <button class="hm-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">{{ corrToggleLabel
                         }}</button>
                     <span v-if="corrOn" class="hm-corr-wins">

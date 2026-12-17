@@ -65,6 +65,7 @@ export interface CategoryPair {
 export interface PositionGroup {
   label: string
   keys: { chain: ChainKey; id: string }[]
+  pairLabels: string[]   // DISTINCT pair labels in this category (e.g. ["PHAR/WAVAX", "WAVAX/WETH.e"])
   principalUsd: number
   currentValueUsd: number
   totalReturnPct: number | null
@@ -857,9 +858,16 @@ export const usePositionsStore = defineStore('positions', {
           if (p.status === 'in-range' || p.status === 'out-of-range') rangeDenom += v
         }
         const totalReturnUsd = valueUsd - principalUsd + income
+        // distinct pair labels making up this category, in first-seen order, for the chart title
+        const pairLabels: string[] = []
+        for (const p of members) {
+          const lbl = `${p.pool.token0.symbol}/${p.pool.token1.symbol}`
+          if (!pairLabels.includes(lbl)) pairLabels.push(lbl)
+        }
         return {
           label: `${CAT_LABEL[type]} category`,
           keys: members.map((p) => ({ chain: p.chain, id: p.id })),
+          pairLabels,
           principalUsd,
           currentValueUsd: valueUsd,
           totalReturnPct: principalUsd > 0 ? (totalReturnUsd / principalUsd) * 100 : null,

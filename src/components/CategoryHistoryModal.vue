@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import type { PositionGroup } from '../stores/positionsStore'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
+import { fmtBreakevenLabel, daysToClose } from '../utils/forecast'
 
 /**
  * CategoryHistoryModal — the CATEGORY analogue of PairHistoryModal. Same two-panel
@@ -190,6 +191,12 @@ function buildReturn(
             incomeLabel: fmtUsd(income[i]),
         })),
         first: d[0], last: d[d.length - 1],
+        // extras for breakeven projection + income-rate windows (summed across the category)
+        tsArr: d.map((x) => x.ts),
+        dayTotals: income.map((v, i) => (i === 0 ? Math.max(0, v) : Math.max(0, v - income[i - 1]))),
+        lastTotalRet: totalRet[totalRet.length - 1],
+        principalUsd: principal,
+        annualRunRateUsd: rr ? rr.annualUsd : null,
     }
 }
 
@@ -242,7 +249,71 @@ const facts = computed(() => {
         uncollectedLabel: fmtUsd(s.value.unclaimedPlusRewardsUsd),
         nowInRangeLabel: fmtPct(s.value.pctInRange),
         positionsLabel: `${s.value.positionCount} position${s.value.positionCount === 1 ? '' : 's'}`,
+        // the distinct pairs making up this category, e.g. "PHAR/WAVAX, WAVAX/WETH.e".
+        // Defensive: tolerate an older PositionGroup without pairLabels (don't crash facts).
+        pairsLabel: (s.value.pairLabels ?? []).join(', '),
     }
+})
+
+// ── BREAKEVEN PROJECTION (summed category) ── the gap from current total-return up to summed
+// principal, closed at the category's current income run-rate. Uniform "~Mon 'YY · ~Nd" label,
+// plus an on-chart ETA at the breakeven line. Null when already profitable or no principal.
+// IMPORTANT: the run-rate is derived from the chart's OWN income deltas (the same source the
+// income-rate row uses, which is reliable), NOT from the store's gated runRateFor(). The store
+// path (annualRunRateUsd / the projection ray) returns null when positions aren't "unlocked",
+// which is why the breakeven was missing even though income is clearly accruing.
+const breakevenAnnualUsd = computed<number | null>(() => {
+    const c = chart.value
+    if (!c) return null
+    // prefer the store run-rate when present (it includes realized harvests); else fall back to
+    // the observed income trend over the best trailing window (30 → 14 → since-active).
+    if (c.annualRunRateUsd != null && c.annualRunRateUsd > 0) return c.annualRunRateUsd
+    const r = rateForWindow(30) ?? rateForWindow(14) ?? rateForWindow(c.dayTotals.length)
+    return r && r.perDay > 0 ? r.perDay * 365 : null
+})
+const categoryBreakeven = computed(() => {
+    const c = chart.value
+    if (!c || c.principalUsd == null) return null
+    const gap = c.principalUsd - c.lastTotalRet       // USD still needed to reach breakeven
+    if (gap <= 0) return { label: 'now', onChartLabel: 'now', days: 0 } // already at/above breakeven
+    const annual = breakevenAnnualUsd.value
+    if (annual == null || annual <= 0) return null
+    const days = daysToClose(gap, annual)
+    if (days == null) return null
+    const anchor = c.tsArr[c.tsArr.length - 1]
+    const label = fmtBreakevenLabel(days, anchor)
+    if (!label) return null
+    return { label, onChartLabel: label, days }
+})
+
+// ── INCOME RATE WINDOWS (14d & 30d, summed category) ── the chart analogue of the category
+// tile's $/mo rate: trailing-window average daily income × 30. Derived from the summed daily
+// income deltas the chart already builds, so it needs no separate fetch. A window shows only
+// when enough history exists for it (so a young category doesn't fake a 30d figure).
+function rateForWindow(w: number): { perDay: number; perMonth: number } | null {
+    const c = chart.value
+    if (!c) return null
+    const totals = c.dayTotals, n = totals.length
+    if (n < Math.min(w, 2)) return null       // need at least a couple days, or the full window soon
+    const start = Math.max(0, n - w)
+    let sum = 0, days = 0
+    for (let i = start; i < n; i++) { sum += totals[i]; days++ }
+    if (days === 0) return null
+    const perDay = sum / days
+    return { perDay, perMonth: perDay * 30 }
+}
+const incomeRates = computed(() => {
+    const c = chart.value
+    if (!c) return []
+    const histDays = c.tsArr.length
+    const out: { label: string; rateLabel: string }[] = []
+    for (const w of [14, 30]) {
+        if (histDays < w) continue              // only show a window once we have its span of history
+        const r = rateForWindow(w)
+        if (!r) continue
+        out.push({ label: `${w}d`, rateLabel: `${fmtUsd(r.perDay)}/d · ${fmtUsd(r.perMonth)}/mo` })
+    }
+    return out
 })
 </script>
 
@@ -253,6 +324,7 @@ const facts = computed(() => {
                 <div>
                     <strong>{{ pairLabel }}</strong>
                     <span class="subtle"> · {{ facts?.positionsLabel }}</span>
+                    <span v-if="facts?.pairsLabel" class="hm-head-pairs"> · {{ facts.pairsLabel }}</span>
                 </div>
                 <button class="hm-close" @click="emit('close')" aria-label="Close">✕</button>
             </header>
@@ -275,6 +347,10 @@ const facts = computed(() => {
                             class="hm-breakeven" />
                         <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
                             class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
+                        <!-- projected breakeven date/ETA (uniform ~Mon 'YY · ~Nd), on the line -->
+                        <text v-if="categoryBreakeven?.onChartLabel" :x="chart.plotLeft" :y="chart.breakevenY + 12"
+                            text-anchor="start" class="hm-breakeven-eta">→ breakeven {{ categoryBreakeven.onChartLabel
+                            }}</text>
                     </template>
                     <polyline :points="chart.valueLine" class="hm-line-value" />
                     <polyline :points="chart.returnLine" class="hm-line-return" />
@@ -298,7 +374,7 @@ const facts = computed(() => {
 
                     <!-- shared UTC x-axis -->
                     <text :x="chart.plotLeft" :y="H - 6" text-anchor="start" class="hm-axis">{{ fmtDay(chart.first.ts)
-                        }}</text>
+                    }}</text>
                     <text :x="W - PAD_R" :y="H - 6" text-anchor="end" class="hm-axis">{{ fmtDay(chart.last.ts) }}
                         (UTC)</text>
 
@@ -315,13 +391,13 @@ const facts = computed(() => {
                                 <div class="hm-tip-date">{{ hovered.dateLabel }}</div>
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-return">Return</span><span
                                         class="hm-tip-v">{{
-                                        hovered.returnLabel }}</span></div>
+                                            hovered.returnLabel }}</span></div>
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-value">Value</span><span
                                         class="hm-tip-v">{{
-                                        hovered.valueLabel }}</span></div>
+                                            hovered.valueLabel }}</span></div>
                                 <div class="hm-tip-row"><span class="hm-tip-k hm-tip-k-income">Income</span><span
                                         class="hm-tip-v">{{
-                                        hovered.incomeLabel }}</span></div>
+                                            hovered.incomeLabel }}</span></div>
                                 <div class="hm-tip-range">{{ hovered.rangeLabel }}</div>
                             </div>
                         </foreignObject>
@@ -334,6 +410,15 @@ const facts = computed(() => {
                     <span class="hm-key hm-key-fee">Income <em>(to {{ chart.incomePeakLabel }})</em></span>
                     <span v-if="chart.hasProj" class="hm-key hm-key-proj">{{ chart.projRateLabel }}</span>
                     <span class="hm-key hm-key-in">● in-range day</span>
+                </div>
+
+                <!-- income rate windows (14d & 30d) — the chart analogue of the category tile's
+                     $/mo, summed across the category's positions -->
+                <div v-if="incomeRates.length" class="hm-inc-row">
+                    <span class="hm-inc-label">Income rate</span>
+                    <span v-for="r in incomeRates" :key="r.label" class="hm-inc-chip">
+                        <em class="hm-inc-win">{{ r.label }}</em> {{ r.rateLabel }}
+                    </span>
                 </div>
 
                 <div class="hm-facts">
@@ -356,6 +441,11 @@ const facts = computed(() => {
                         <span class="hm-fact-label">In range (history)</span>
                         <strong>{{ facts.inRangeLabel }}</strong>
                         <span class="sub">{{ facts.inRangePctLabel }}</span>
+                    </div>
+                    <div v-if="categoryBreakeven" class="hm-fact">
+                        <span class="hm-fact-label">Breakeven</span>
+                        <strong>{{ categoryBreakeven.label }}</strong>
+                        <span class="sub">at current run-rate</span>
                     </div>
                 </div>
                 <p class="subtle hm-note">
@@ -464,6 +554,46 @@ const facts = computed(() => {
     font-size: 9px;
     fill: var(--muted);
     opacity: 0.8;
+}
+
+.hm-breakeven-eta {
+    font-size: 9px;
+    fill: var(--gold);
+    opacity: 0.9;
+    font-weight: 600;
+}
+
+.hm-head-pairs {
+    color: var(--muted);
+    opacity: 0.8;
+}
+
+.hm-inc-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    font-size: 11px;
+}
+
+.hm-inc-label {
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-size: 10px;
+}
+
+.hm-inc-chip {
+    color: var(--green);
+    font-variant-numeric: tabular-nums;
+}
+
+.hm-inc-win {
+    font-style: normal;
+    color: var(--muted);
+    opacity: 0.8;
+    margin-right: 2px;
 }
 
 .hm-line-fee {
