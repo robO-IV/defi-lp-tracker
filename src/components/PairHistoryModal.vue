@@ -8,6 +8,7 @@ import type { TrendWindow } from '../services/correlationService'
 import ExpandedChart, { type ExpandedPoint } from './ExpandedChart.vue'
 import { tickToPrice } from '../services/positionCalculator'
 import { classifyPair } from '../services/rebalanceMath'
+import { usePriceStore } from '../stores/priceStore'
 import { fmtBreakevenLabel } from '../utils/forecast'
 
 /**
@@ -281,7 +282,7 @@ const correlation = useCorrelationStore()
 // pair. For CASHFLOW (stable/volatile) it's meaningless — the legs don't co-move by design — so
 // the whole overlay is suppressed here, matching SummaryPanel's showCorr = type !== 'cashflow'.
 const showCorrelation = computed(() => classifyPair(s.value.token0Symbol, s.value.token1Symbol) !== 'cashflow')
-const corrOn = ref(true) // default-on (where applicable); still toggleable off
+const corrOn = ref(false) // default OFF — correlation adds visual noise; opt in via the toggle
 const corrWindow = ref<TrendWindow>(30)
 const corrAddrs = computed(() => {
     const p = allPositions.value[0]
@@ -323,6 +324,164 @@ const pairRangeBand = computed(() => {
         positions,
     }
 })
+
+// ── SIMPLE-CHART PRICE/RANGE VIEW (Step B) ── the zoomed-IN counterpart to the expanded
+// chart: swap the top panel to the pool's ratio price + range band, scaled TIGHT to the
+// range so the pair strategy's many tick-prices read clearly. INDEX-based (we align the
+// calendar-dated ratio series onto the chart's existing day indices — no calendar remap).
+// Lookback defaults to the last 30 days of history; toggle to full lifetime. P&L is HIDDEN
+// in this mode (not ghosted) for the cleanest range read.
+const DAY_SEC = 86400
+const SIMPLE_LOOKBACK_DAYS = 30
+const priceStore = usePriceStore()
+const simplePriceMode = ref(false)
+const fullLifetime = ref(false)
+const priceModeAvailable = computed(() => pairRangeBand.value != null)
+// fetch both tokens' daily series when price mode turns on (enough back-days to cover lifetime)
+watch([simplePriceMode, corrAddrs], ([on, addrs]) => {
+    if (on && addrs) {
+        void priceStore.ensureSeries(addrs.chain, addrs.a, 90)
+        void priceStore.ensureSeries(addrs.chain, addrs.b, 90)
+    }
+}, { immediate: true })
+// ratio (token1 per token0) per UTC day, from the two USD series — same orientation as tickToPrice
+const ratioByDay = computed<Map<number, number>>(() => {
+    const addrs = corrAddrs.value
+    const m = new Map<number, number>()
+    if (!addrs) return m
+    const s0 = priceStore.seriesFor(addrs.chain, addrs.a, 90)
+    const s1 = priceStore.seriesFor(addrs.chain, addrs.b, 90)
+    if (!s0 || !s1 || !s0.length || !s1.length) return m
+    const m1 = new Map<number, number>()
+    for (const p of s1) m1.set(Math.floor(p.ts / DAY_SEC) * DAY_SEC, p.price)
+    for (const p of s0) {
+        const dayTs = Math.floor(p.ts / DAY_SEC) * DAY_SEC
+        const q = m1.get(dayTs)
+        if (q == null || q === 0 || p.price === 0) continue
+        m.set(dayTs, p.price / q)
+    }
+    return m
+})
+const priceReady = computed(() => ratioByDay.value.size > 0)
+
+// the price-view chart: ratio line + range band(s) over the shown lookback window, scaled tight
+// to the ranges. Reuses the chart's index geometry (xAt/yInPanel). Returns null when price mode
+// is off or there's no price data yet.
+const RATIO_PAD = 0.08
+const BAND_MIN_FRAC = 0.42
+const priceChart = computed(() => {
+    if (!simplePriceMode.value || !priceReady.value) return null
+    const band = pairRangeBand.value
+    if (!band) return null
+    const dAll = series.value
+    if (dAll.length === 0) return null
+    // lookback slice: last 30 days of history unless full-lifetime
+    const d = fullLifetime.value ? dAll : dAll.slice(Math.max(0, dAll.length - SIMPLE_LOOKBACK_DAYS))
+    const n = d.length
+    // ratio value per shown day (aligned by UTC day; carry-forward the last known ratio for gaps)
+    const rbd = ratioByDay.value
+    let lastR: number | null = null
+    const ratioPts: { i: number; v: number }[] = []
+    for (let i = 0; i < n; i++) {
+        const dayTs = Math.floor(d[i].ts / DAY_SEC) * DAY_SEC
+        const r: number | null = rbd.get(dayTs) ?? lastR
+        if (r != null) { lastR = r; ratioPts.push({ i, v: r }) }
+    }
+    // band edges (every position's lo/hi) for the tight vertical scale
+    const edges = band.positions && band.positions.length
+        ? band.positions.flatMap((p) => [p.loP, p.hiP])
+        : [band.loP, band.hiP]
+    // vertical range: band ∪ price excursion, band kept >= BAND_MIN_FRAC of the panel
+    const prices = ratioPts.map((p) => p.v)
+    let lo = Math.min(...edges), hi = Math.max(...edges)
+    if (hi - lo < 1e-12) { const m = (hi + lo) / 2 || 1; lo = m * 0.98; hi = m * 1.02 }
+    const bandSpan = hi - lo, bandMid = (hi + lo) / 2
+    const pLo = prices.length ? Math.min(...prices) : hi
+    const pHi = prices.length ? Math.max(...prices) : lo
+    let uLo = Math.min(lo, pLo), uHi = Math.max(hi, pHi)
+    const maxSpan = bandSpan / BAND_MIN_FRAC
+    if (uHi - uLo > maxSpan) {
+        uLo = Math.min(lo, bandMid - maxSpan / 2); uHi = Math.max(hi, bandMid + maxSpan / 2)
+        if (uHi - uLo > maxSpan) { uLo = bandMid - maxSpan / 2; uHi = bandMid + maxSpan / 2 }
+    }
+    const pad = (uHi - uLo) * RATIO_PAD
+    const r = { min: uLo - pad, max: uHi + pad }
+    const yOf = (v: number) => yInPanel(v, r, TOP_T, TOP_H)
+    // band rects per position, enriched with lo/hi price + $/tick DEPTH + openedTs so the gutter
+    // legend / barbells / hover-isolation (ported from the expanded chart) have what they need.
+    const srcPositions = band.positions && band.positions.length
+        ? band.positions
+        : [{ id: 'self', loP: band.loP, hiP: band.hiP, liquidityUsd: 0, tickWidth: 0, openedTs: undefined as number | undefined }]
+    const depthRaw = srcPositions.map((p) => {
+        const tw = p.tickWidth && p.tickWidth > 0 ? p.tickWidth : 0
+        return tw > 0 ? (p.liquidityUsd ?? 0) / tw : 0
+    })
+    const maxDepth = Math.max(...depthRaw, 0)
+    const bands = srcPositions.map((p, i) => {
+        const loP = Math.min(p.loP, p.hiP), hiP = Math.max(p.loP, p.hiP)
+        const yTop = yOf(hiP), yBot = yOf(loP)
+        return {
+            id: p.id, loP, hiP, yTop, yBot, h: yBot - yTop,
+            depthN: maxDepth > 0 ? depthRaw[i] / maxDepth : 0,
+            openedTs: p.openedTs ?? null,
+        }
+    })
+    const fmtR = (v: number) => {
+        const a = Math.abs(v)
+        return v.toFixed(a >= 100 ? 2 : a >= 1 ? 4 : a >= 0.01 ? 6 : 8)
+    }
+    return {
+        ratioLine: ratioPts.map((p) => `${xAt(p.i, n).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(' '),
+        bands,
+        maxLabel: fmtR(r.max), minLabel: fmtR(r.min),
+        topMaxY: TOP_T + 3, topMinY: TOP_T + TOP_H,
+        plotLeft: PAD_L, plotRight: W - PAD_R,
+        firstTs: d[0].ts, lastTs: d[n - 1].ts,
+        lookbackLabel: fullLifetime.value ? 'full history' : `last ${Math.min(SIMPLE_LOOKBACK_DAYS, dAll.length)}d`,
+    }
+})
+const priceToggleLabel = computed(() => (simplePriceMode.value ? '✓ Price / range' : 'Price / range'))
+
+// ── per-position UI in the price view (ported from ExpandedChart) ── the tokenId LEGEND is the
+// hover source; hovering a row isolates that position (bright band edges + its lo/hi labels),
+// everything else dims. This is where per-position detail lives now (expanded is being redefined
+// into aggregated super/sub-positions). The barbells show $/tick depth in the right gutter.
+const fmtRatioShort = (v: number) => {
+    const a = Math.abs(v)
+    return v.toFixed(a >= 100 ? 1 : a >= 1 ? 3 : a >= 0.01 ? 4 : 6)
+}
+const hoveredId = ref<string | null>(null)
+const priceBands = computed(() => priceChart.value?.bands ?? [])
+const multiBand = computed(() => priceBands.value.length > 1)
+
+// gutter geometry (mirrors ExpandedChart's layout, scaled to this chart's width)
+const PB_SPINE_X = 8, PB_CAP_HALF = 6, PB_MIN_THICK = 1.5, PB_MAX_THICK = 10
+// depth barbells (right gutter), one per position; thickness = $/tick depth
+const priceBarbells = computed(() =>
+    priceBands.value.map((b) => ({
+        id: b.id, yTop: b.yTop, yBot: b.yBot,
+        thick: PB_MIN_THICK + (PB_MAX_THICK - PB_MIN_THICK) * b.depthN,
+    })))
+// tokenId legend drawn IN-CHART at the upper-right of the top panel (attached to the price
+// action it controls, not an HTML row below the chart). Sorted by highest upper tick, stacked
+// down from the top-right corner, collision-free by row.
+const PB_LEGEND_ROW_H = 14
+const PB_LEGEND_RIGHT_PAD = 6   // px gap from plotRight to the chip's right edge
+const PB_LEGEND_TOP = TOP_T + 6
+const priceLegend = computed(() => {
+    const list = [...priceBands.value].sort((a, b) => b.hiP - a.hiP)
+    if (list.length < 2) return []
+    return list.map((b, i) => ({ id: b.id, y: PB_LEGEND_TOP + i * PB_LEGEND_ROW_H }))
+})
+// the hovered position's band edges (redrawn bright on top) + its lo/hi price labels
+const hoveredBand = computed(() => {
+    const id = hoveredId.value
+    if (!id) return null
+    const b = priceBands.value.find((x) => x.id === id)
+    if (!b) return null
+    return { yTop: b.yTop, yBot: b.yBot, hiLabel: fmtRatioShort(b.hiP), loLabel: fmtRatioShort(b.loP) }
+})
+
 const corrSeries = computed(() =>
     corrAddrs.value ? correlation.trendFor(corrAddrs.value.chain, corrAddrs.value.a, corrAddrs.value.b, corrWindow.value) : null)
 
@@ -380,6 +539,9 @@ const corrToggleLabel = computed(() => (corrOn.value ? '✓ Correlation overlay'
 // to the nearest REAL history day; the guide spans both panels.
 const hoverIdx = ref<number | null>(null)
 const hovered = computed(() => {
+    // the crosshair tooltip reports P&L (Return/Value/Earned), so it's meaningless in price mode —
+    // and it blocks the range view. Suppress it entirely when the price/range panel is showing.
+    if (priceChart.value) return null
     const c = chart.value
     if (!c || hoverIdx.value == null) return null
     return c.hoverPts[hoverIdx.value] ?? null
@@ -526,33 +688,93 @@ const pairBreakeven = computed(() => {
                 <svg :viewBox="`0 0 ${W} ${H}`" width="100%" :height="H" class="hm-svg" role="img"
                     :aria-label="`${pairLabel} total return and income over ${facts.totalDays} days`"
                     @mousemove="onChartMove" @mouseleave="onChartLeave">
-                    <!-- ── PRIMARY panel: value, total return, breakeven ── -->
+                    <!-- ── PRIMARY panel ── grid frame (shared by both views) -->
                     <line :x1="chart.plotLeft" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMaxY"
                         class="hm-grid" />
                     <line :x1="chart.plotLeft" :y1="chart.topMinY" :x2="chart.plotRight" :y2="chart.topMinY"
                         class="hm-grid" />
-                    <text :x="chart.plotLeft - 6" :y="chart.topMaxY + 3" text-anchor="end" class="hm-axis-y">{{
-                        chart.topMaxLabel }}</text>
-                    <text :x="chart.plotLeft - 6" :y="chart.topMinY" text-anchor="end" class="hm-axis-y">{{
-                        chart.topMinLabel }}</text>
-                    <template v-if="chart.breakevenY != null">
-                        <line :x1="chart.plotLeft" :y1="chart.breakevenY" :x2="chart.plotRight" :y2="chart.breakevenY"
-                            class="hm-breakeven" />
-                        <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
-                            class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
-                        <!-- projected breakeven date on-chart (when the pair is underwater), matching
-                 the single-position chart's forecast feel. Left-anchored under the line. -->
-                        <text v-if="pairBreakeven?.onChartLabel" :x="chart.plotLeft" :y="chart.breakevenY + 12"
-                            text-anchor="start" class="hm-breakeven-eta">→ breakeven {{ pairBreakeven.onChartLabel
-                            }}</text>
-                    </template>
-                    <polyline :points="chart.valueLine" class="hm-line-value" />
-                    <polyline :points="chart.returnLine" class="hm-line-return" />
-                    <circle v-for="(dot, i) in chart.dots" :key="i" :cx="dot.x" :cy="dot.y" :r="dot.r"
-                        :class="dot.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="dot.label" />
 
-                    <!-- correlation overlay + secondary right axis (−1..1, auto-scaled) -->
-                    <template v-if="showCorrelation && corrOn && corrLine">
+                    <!-- PRICE/RANGE view: ratio price + range band(s), tight vertical scale. Replaces the
+               USD P&L up top (P&L fully hidden in this mode) for a close read of the ranges. -->
+                    <template v-if="priceChart">
+                        <text :x="chart.plotLeft - 6" :y="priceChart.topMaxY + 3" text-anchor="end" class="hm-axis-y">{{
+                            priceChart.maxLabel }}</text>
+                        <text :x="chart.plotLeft - 6" :y="priceChart.topMinY" text-anchor="end" class="hm-axis-y">{{
+                            priceChart.minLabel }}</text>
+                        <!-- band fills -->
+                        <rect v-for="b in priceChart.bands" :key="'pb' + b.id" :x="chart.plotLeft" :y="b.yTop"
+                            :width="chart.plotRight - chart.plotLeft" :height="b.h" class="hm-price-band" />
+                        <!-- band edges: dim the others when a position is hovered (isolation) -->
+                        <template v-for="b in priceChart.bands" :key="'pe' + b.id">
+                            <line :x1="chart.plotLeft" :y1="b.yTop" :x2="chart.plotRight" :y2="b.yTop"
+                                class="hm-price-edge"
+                                :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
+                            <line :x1="chart.plotLeft" :y1="b.yBot" :x2="chart.plotRight" :y2="b.yBot"
+                                class="hm-price-edge"
+                                :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
+                        </template>
+                        <polyline :points="priceChart.ratioLine" class="hm-line-price" />
+                        <!-- hovered position's edges, redrawn bright on top + its lo/hi price labels -->
+                        <template v-if="hoveredBand">
+                            <line :x1="chart.plotLeft" :y1="hoveredBand.yTop" :x2="chart.plotRight"
+                                :y2="hoveredBand.yTop" class="hm-price-edge edge-hot" />
+                            <line :x1="chart.plotLeft" :y1="hoveredBand.yBot" :x2="chart.plotRight"
+                                :y2="hoveredBand.yBot" class="hm-price-edge edge-hot" />
+                            <text :x="chart.plotLeft + 4" :y="hoveredBand.yTop - 2" text-anchor="start"
+                                class="hm-price-hot-label">{{ hoveredBand.hiLabel }}</text>
+                            <text :x="chart.plotLeft + 4" :y="hoveredBand.yBot + 9" text-anchor="start"
+                                class="hm-price-hot-label">{{ hoveredBand.loLabel }}</text>
+                        </template>
+                        <!-- depth barbells in the right gutter (thickness = $/tick depth); hovered pops -->
+                        <g v-for="bb in priceBarbells" :key="'bb' + bb.id"
+                            :class="{ 'bb-hot': hoveredId === bb.id, 'bb-dim': hoveredId != null && hoveredId !== bb.id }">
+                            <line :x1="chart.plotRight + PB_SPINE_X" :y1="bb.yTop" :x2="chart.plotRight + PB_SPINE_X"
+                                :y2="bb.yBot" class="hm-bb-spine" :stroke-width="bb.thick" />
+                            <line :x1="chart.plotRight + PB_SPINE_X - PB_CAP_HALF" :y1="bb.yTop"
+                                :x2="chart.plotRight + PB_SPINE_X + PB_CAP_HALF" :y2="bb.yTop" class="hm-bb-cap" />
+                            <line :x1="chart.plotRight + PB_SPINE_X - PB_CAP_HALF" :y1="bb.yBot"
+                                :x2="chart.plotRight + PB_SPINE_X + PB_CAP_HALF" :y2="bb.yBot" class="hm-bb-cap" />
+                        </g>
+                        <text :x="chart.plotLeft + 2" :y="priceChart.topMaxY + 9" text-anchor="start"
+                            class="hm-price-note">{{
+                            priceChart.lookbackLabel }}</text>
+                        <!-- tokenId LEGEND in-chart, upper-right of the top panel (the hover source).
+                 Hover a #id to isolate that position's range (edges brighten, others dim). -->
+                        <g v-for="row in priceLegend" :key="'tok' + row.id" class="hm-tok-g"
+                            :class="{ hot: hoveredId === row.id }" @mouseenter="hoveredId = row.id"
+                            @mouseleave="hoveredId = null">
+                            <rect :x="chart.plotRight - 56" :y="row.y - PB_LEGEND_ROW_H + 4" width="56"
+                                :height="PB_LEGEND_ROW_H" class="hm-tok-hit" />
+                            <rect :x="chart.plotRight - 54" :y="row.y - 6" width="6" height="6" class="hm-tok-swatch" />
+                            <text :x="chart.plotRight - PB_LEGEND_RIGHT_PAD" :y="row.y" text-anchor="end"
+                                class="hm-tok-id">#{{ row.id }}</text>
+                        </g>
+                    </template>
+
+                    <!-- USD P&L view (default): value, total return, breakeven -->
+                    <template v-else>
+                        <text :x="chart.plotLeft - 6" :y="chart.topMaxY + 3" text-anchor="end" class="hm-axis-y">{{
+                            chart.topMaxLabel }}</text>
+                        <text :x="chart.plotLeft - 6" :y="chart.topMinY" text-anchor="end" class="hm-axis-y">{{
+                            chart.topMinLabel }}</text>
+                        <template v-if="chart.breakevenY != null">
+                            <line :x1="chart.plotLeft" :y1="chart.breakevenY" :x2="chart.plotRight"
+                                :y2="chart.breakevenY" class="hm-breakeven" />
+                            <text :x="chart.plotRight" :y="chart.breakevenY - 4" text-anchor="end"
+                                class="hm-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
+                            <text v-if="pairBreakeven?.onChartLabel" :x="chart.plotLeft" :y="chart.breakevenY + 12"
+                                text-anchor="start" class="hm-breakeven-eta">→ breakeven {{ pairBreakeven.onChartLabel
+                                }}</text>
+                        </template>
+                        <polyline :points="chart.valueLine" class="hm-line-value" />
+                        <polyline :points="chart.returnLine" class="hm-line-return" />
+                        <circle v-for="(dot, i) in chart.dots" :key="i" :cx="dot.x" :cy="dot.y" :r="dot.r"
+                            :class="dot.inRange ? 'hm-dot-in' : 'hm-dot-out'" :aria-label="dot.label" />
+                    </template>
+
+                    <!-- correlation overlay + secondary right axis (−1..1, auto-scaled). Hidden in price
+               mode (the top panel is the ratio-price axis then). -->
+                    <template v-if="!priceChart && showCorrelation && corrOn && corrLine">
                         <line :x1="chart.plotRight" :y1="chart.topMaxY" :x2="chart.plotRight" :y2="chart.topMinY"
                             class="hm-corr-axis" />
                         <text v-for="(a, ai) in corrAxis" :key="ai" :x="chart.plotRight + 4" :y="a.y + 3"
@@ -632,12 +854,22 @@ const pairBreakeven = computed(() => {
                     <span v-if="showCorrelation && corrOn" class="hm-key hm-key-corr">Correlation</span>
                 </div>
 
-                <!-- correlation overlay toggle + window selector (hidden for cashflow pairs) -->
-                <div v-if="showCorrelation" class="hm-corr-ctrl">
-                    <button class="hm-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">
+                <!-- price/range + correlation controls -->
+                <div class="hm-corr-ctrl">
+                    <!-- price/range toggle: tight ratio-price + range view (zoomed-IN counterpart to the
+               expanded chart); with a lookback toggle (last 30d ↔ full lifetime) -->
+                    <button v-if="priceModeAvailable" class="hm-corr-toggle hm-price-toggle"
+                        :class="{ on: simplePriceMode }" @click="simplePriceMode = !simplePriceMode">{{ priceToggleLabel
+                        }}</button>
+                    <button v-if="simplePriceMode" class="hm-corr-toggle" :class="{ on: fullLifetime }"
+                        @click="fullLifetime = !fullLifetime">{{ fullLifetime ? '✓ Full history' : 'Full history'
+                        }}</button>
+                    <!-- correlation toggle hidden in price mode (shares the right axis) and for cashflow -->
+                    <button v-if="showCorrelation && !simplePriceMode" class="hm-corr-toggle" :class="{ on: corrOn }"
+                        @click="corrOn = !corrOn">
                         {{ corrToggleLabel }}
                     </button>
-                    <span v-if="corrOn" class="hm-corr-wins">
+                    <span v-if="showCorrelation && !simplePriceMode && corrOn" class="hm-corr-wins">
                         <button v-for="w in ([14, 30] as const)" :key="String(w)" class="hm-corr-win"
                             :class="{ on: corrWindow === w }" @click="corrWindow = w">{{ corrWindowLabel(w) }}</button>
                     </span>
@@ -908,6 +1140,113 @@ const pairBreakeven = computed(() => {
     stroke-width: 1;
     stroke-dasharray: 2 3;
     opacity: 0.5;
+}
+
+/* simple-chart price/range view */
+.hm-line-price {
+    fill: none;
+    stroke: #E0A062;
+    stroke-width: 1.7;
+}
+
+.hm-price-band {
+    fill: var(--green);
+    opacity: 0.1;
+}
+
+.hm-price-edge {
+    stroke: var(--green);
+    stroke-width: 1;
+    opacity: 0.4;
+    stroke-dasharray: 3 3;
+}
+
+.hm-price-note {
+    font-size: 9px;
+    fill: var(--muted);
+    opacity: 0.8;
+}
+
+.hm-price-toggle.on {
+    color: #E0A062;
+    border-color: #E0A062;
+}
+
+/* hover isolation on the band edges (driven by the tokenId legend) */
+.hm-price-edge.edge-dim {
+    opacity: 0.12;
+}
+
+.hm-price-edge.edge-hot {
+    stroke: #7BE3AD;
+    stroke-width: 1.6;
+    opacity: 0.95;
+    stroke-dasharray: 5 3;
+}
+
+.hm-price-hot-label {
+    font-size: 8px;
+    fill: #F7CE96;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+/* depth barbells in the right gutter */
+.hm-bb-spine {
+    stroke: var(--green);
+    opacity: 0.5;
+    stroke-linecap: round;
+}
+
+.hm-bb-cap {
+    stroke: var(--green);
+    stroke-width: 1.5;
+    opacity: 0.85;
+}
+
+.bb-hot .hm-bb-spine {
+    opacity: 0.95;
+    stroke: #7BE3AD;
+}
+
+.bb-hot .hm-bb-cap {
+    opacity: 1;
+    stroke: #7BE3AD;
+    stroke-width: 2;
+}
+
+.bb-dim {
+    opacity: 0.22;
+}
+
+/* tokenId legend — in-chart, upper-right (hover source) */
+.hm-tok-g {
+    cursor: pointer;
+}
+
+.hm-tok-hit {
+    fill: transparent;
+}
+
+.hm-tok-swatch {
+    fill: var(--green);
+    opacity: 0.7;
+}
+
+.hm-tok-id {
+    font-size: 9.5px;
+    fill: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.hm-tok-g.hot .hm-tok-swatch {
+    fill: #7BE3AD;
+    opacity: 1;
+}
+
+.hm-tok-g.hot .hm-tok-id {
+    fill: #F7CE96;
+    font-weight: 600;
 }
 
 .hm-breakeven-label {

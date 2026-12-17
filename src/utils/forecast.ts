@@ -51,3 +51,48 @@ export function daysToClose(gapUsd: number, annualRunRateUsd: number): number | 
     if (annualRunRateUsd <= 0) return null
     return gapUsd / (annualRunRateUsd / 365)
 }
+
+// ── OBSERVED income rate (the single, ungated rate source) ───────────────────────────────────
+//
+// One place that turns a series of PER-DAY income totals into a rate, so every surface that
+// reports or projects income agrees to the dollar: the breakeven ETA, the income-rate chips,
+// and (coming) the aggregated-APR of merged positions. This is the OBSERVED trend — what the
+// position/pair/category HAS actually earned over the window — and is deliberately UNGATED
+// (unlike the store's runRateFor, which gates on the in-range unlock for forward PROJECTION).
+//
+// The two rates are different ON PURPOSE and that split is now explicit:
+//   • observedIncomeRate()  → "at the rate it has actually earned" → breakeven, APR. Ungated.
+//   • store runRateFor()    → "proven-active positions projected forward" → the projection ray.
+//                             Keep its unlock as a DISPLAY gate; when shown, prefer this source.
+//
+// `dayTotals` is one non-negative number per day (max(0, Δcumulative-income)); `window` is the
+// trailing day count to average (<=0 or >=length means the whole series). Returns null when
+// there isn't enough signal (no days, or a flat/zero trend).
+export interface ObservedRate { perDay: number; perMonth: number; perYear: number; days: number }
+
+export function observedIncomeRate(dayTotals: number[], window = 0): ObservedRate | null {
+    const n = dayTotals.length
+    if (n === 0) return null
+    const w = window > 0 && window < n ? window : n
+    const start = n - w
+    let sum = 0, days = 0
+    for (let i = start; i < n; i++) { sum += dayTotals[i]; days++ }
+    if (days === 0) return null
+    const perDay = sum / days
+    if (!(perDay > 0)) return null
+    return { perDay, perMonth: perDay * 30, perYear: perDay * 365, days }
+}
+
+/**
+ * The observed ANNUAL rate from day totals, trying progressively longer trailing windows and
+ * falling back to the whole series — the exact precedence breakeven/APR should use. Returns
+ * null when no window yields a positive rate. Convenience over observedIncomeRate().
+ */
+export function observedAnnualUsd(dayTotals: number[], windows: number[] = [30, 14]): number | null {
+    for (const w of windows) {
+        const r = observedIncomeRate(dayTotals, w)
+        if (r) return r.perYear
+    }
+    const whole = observedIncomeRate(dayTotals)
+    return whole ? whole.perYear : null
+}

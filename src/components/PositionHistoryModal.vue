@@ -495,7 +495,7 @@ const correlation = useCorrelationStore()
 // ExpandedChart prop, so cashflow positions get price/net only.
 const showCorr = computed(() =>
     props.showCorrelation && classifyPair(p.value.pool.token0.symbol, p.value.pool.token1.symbol) !== 'cashflow')
-const corrOn = ref(true) // default-on (where applicable); still toggleable off
+const corrOn = ref(false) // default OFF — correlation adds visual noise; opt in via the toggle
 const corrWindow = ref<TrendWindow>(30)
 const corrAddrs = computed(() => ({
     chain: p.value.chain, a: p.value.pool.token0.address, b: p.value.pool.token1.address,

@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import type { PositionGroup } from '../stores/positionsStore'
 import { usePositionHistoryStore } from '../stores/positionHistoryStore'
 import { useClaimsStore } from '../stores/claimsStore'
-import { fmtBreakevenLabel, daysToClose } from '../utils/forecast'
+import { fmtBreakevenLabel, daysToClose, observedIncomeRate, observedAnnualUsd } from '../utils/forecast'
 
 /**
  * CategoryHistoryModal — the CATEGORY analogue of PairHistoryModal. Same two-panel
@@ -262,21 +262,18 @@ const facts = computed(() => {
 // income-rate row uses, which is reliable), NOT from the store's gated runRateFor(). The store
 // path (annualRunRateUsd / the projection ray) returns null when positions aren't "unlocked",
 // which is why the breakeven was missing even though income is clearly accruing.
-const breakevenAnnualUsd = computed<number | null>(() => {
-    const c = chart.value
-    if (!c) return null
-    // prefer the store run-rate when present (it includes realized harvests); else fall back to
-    // the observed income trend over the best trailing window (30 → 14 → since-active).
-    if (c.annualRunRateUsd != null && c.annualRunRateUsd > 0) return c.annualRunRateUsd
-    const r = rateForWindow(30) ?? rateForWindow(14) ?? rateForWindow(c.dayTotals.length)
-    return r && r.perDay > 0 ? r.perDay * 365 : null
-})
+// Breakeven uses the SHARED observed-rate source (forecast.ts) — the same number the income-rate
+// chips show, so breakeven and the chips can never disagree. Prefer the store run-rate only when
+// it's actually present (it folds in realized harvests); otherwise the observed trend. This is
+// the project-wide rate unification: one helper, consumed everywhere.
 const categoryBreakeven = computed(() => {
     const c = chart.value
     if (!c || c.principalUsd == null) return null
     const gap = c.principalUsd - c.lastTotalRet       // USD still needed to reach breakeven
     if (gap <= 0) return { label: 'now', onChartLabel: 'now', days: 0 } // already at/above breakeven
-    const annual = breakevenAnnualUsd.value
+    const annual = (c.annualRunRateUsd != null && c.annualRunRateUsd > 0)
+        ? c.annualRunRateUsd
+        : observedAnnualUsd(c.dayTotals)   // shared [30, 14, whole] precedence
     if (annual == null || annual <= 0) return null
     const days = daysToClose(gap, annual)
     if (days == null) return null
@@ -287,21 +284,8 @@ const categoryBreakeven = computed(() => {
 })
 
 // ── INCOME RATE WINDOWS (14d & 30d, summed category) ── the chart analogue of the category
-// tile's $/mo rate: trailing-window average daily income × 30. Derived from the summed daily
-// income deltas the chart already builds, so it needs no separate fetch. A window shows only
-// when enough history exists for it (so a young category doesn't fake a 30d figure).
-function rateForWindow(w: number): { perDay: number; perMonth: number } | null {
-    const c = chart.value
-    if (!c) return null
-    const totals = c.dayTotals, n = totals.length
-    if (n < Math.min(w, 2)) return null       // need at least a couple days, or the full window soon
-    const start = Math.max(0, n - w)
-    let sum = 0, days = 0
-    for (let i = start; i < n; i++) { sum += totals[i]; days++ }
-    if (days === 0) return null
-    const perDay = sum / days
-    return { perDay, perMonth: perDay * 30 }
-}
+// tile's $/mo rate, from the SAME shared observedIncomeRate() helper as the breakeven. A window
+// shows only when enough history exists for it (so a young category doesn't fake a 30d figure).
 const incomeRates = computed(() => {
     const c = chart.value
     if (!c) return []
@@ -309,7 +293,7 @@ const incomeRates = computed(() => {
     const out: { label: string; rateLabel: string }[] = []
     for (const w of [14, 30]) {
         if (histDays < w) continue              // only show a window once we have its span of history
-        const r = rateForWindow(w)
+        const r = observedIncomeRate(c.dayTotals, w)
         if (!r) continue
         out.push({ label: `${w}d`, rateLabel: `${fmtUsd(r.perDay)}/d · ${fmtUsd(r.perMonth)}/mo` })
     }

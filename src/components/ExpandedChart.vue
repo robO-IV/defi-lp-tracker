@@ -222,7 +222,7 @@ const axisTicks = computed(() => {
 
 // ── correlation overlay across the FULL back-window ──────────────────────────
 const correlation = useCorrelationStore()
-const corrOn = ref(true)
+const corrOn = ref(false) // default OFF — correlation adds visual noise; opt in via the toggle
 const corrWindow = ref<TrendWindow>(30)
 watch([corrOn, corrWindow], ([on, win]) => {
     if (on) correlation.ensureTrend(props.tokens.chain, props.tokens.a, props.tokens.b, win)
@@ -275,6 +275,10 @@ const priceAvailable = computed(() => props.rangeBand != null)
 // Default price mode ON whenever a range band is available (both chart types). Price/net is
 // the lead view now; correlation is an independent overlay that can be on at the same time.
 const priceMode = ref(props.rangeBand != null)
+// P&L lifetime lines: ghosted in price mode by default; this hides them entirely (not even
+// ghost) so the price/range view can stand completely alone. Only meaningful in price mode.
+const pnlHidden = ref(false)
+const pnlToggleLabel = computed(() => (pnlHidden.value ? 'Show P&L' : 'Hide P&L'))
 // fetch both tokens' daily series over the back-window when price mode turns on
 watch([priceMode, () => props.tokens], ([on, tk]) => {
     if (on && tk) {
@@ -799,8 +803,10 @@ onMounted(() => { nextTick(centerOnToday) })
                     {{ priceState === 'pending' ? 'loading price…' : 'no price data' }}
                 </text>
 
-                <!-- position lines (post-entry only; they start at entry). Ghosted in price mode. -->
-                <g :class="{ 'ex-ghost': priceMode }">
+                <!-- position lifetime lines (post-entry). In price mode they GHOST by default, and can be
+             turned off ENTIRELY via the P&L toggle (not even the ghost) — three states total:
+             full (not price mode), ghost (price mode, pnlShown), off (pnlHidden). -->
+                <g v-if="!pnlHidden" :class="{ 'ex-ghost': priceMode }">
                     <polyline v-if="chart.hasProjVal" :points="chart.projValLine" class="ex-line-proj-val" />
                     <polyline :points="chart.valueLine" class="ex-line-value" />
                     <polyline :points="chart.returnLine" class="ex-line-return" />
@@ -917,6 +923,11 @@ onMounted(() => { nextTick(centerOnToday) })
         <div class="ex-corr-ctrl">
             <button v-if="priceAvailable" class="ex-corr-toggle ex-price-toggle" :class="{ on: priceMode }"
                 @click="priceMode = !priceMode">{{ priceToggleLabel }}</button>
+            <!-- P&L lifetime toggle — only in price mode, where P&L is secondary. Lets the price/range
+           view stand fully alone (not even the ghost). -->
+            <button v-if="priceMode" class="ex-corr-toggle" :class="{ on: !pnlHidden }"
+                @click="pnlHidden = !pnlHidden">{{
+                pnlToggleLabel }}</button>
             <!-- correlation toggle hidden on child position charts (pair-level metric). Independent
            of price mode now — both overlays can be enabled at once. -->
             <button v-if="showCorrelation" class="ex-corr-toggle" :class="{ on: corrOn }" @click="corrOn = !corrOn">{{
