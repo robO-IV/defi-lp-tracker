@@ -313,6 +313,12 @@ const pairRangeBand = computed(() => {
                 liquidityUsd: p.principalUsd ?? 0,
                 tickWidth: Math.abs(p.tickUpper - p.tickLower),
                 openedTs: p.createdAtTimestamp,
+                // dead = not in range in the last 7 days (heatState.alive === false). Demoted in the
+                // expanded view: excluded from the live super-position merge, drawn dim + labeled.
+                dead: !history.heatState(p.chain, p.id).alive,
+                // per-position annual income (for the aggregate APR = Σincome ÷ Σvalue). Store run-rate,
+                // "since active" window — includes fees + emissions + realized harvests. null if ungated.
+                annualIncomeUsd: history.runRateFor(p.chain, p.id, p.principalUsd ?? null, 0)?.annualUsd ?? null,
             }
         })
     if (!positions.length) return null

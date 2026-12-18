@@ -48,6 +48,8 @@ const props = withDefaults(defineProps<{
         positions?: {
             id: string; loP: number; hiP: number
             liquidityUsd?: number; tickWidth?: number; openedTs?: number
+            dead?: boolean            // not in range in the last 7 days → demoted, excluded from merge
+            annualIncomeUsd?: number | null  // for the aggregate APR (Σincome ÷ Σvalue)
         }[]
     } | null
 }>(), { showCorrelation: true, rangeBand: null })
@@ -277,7 +279,9 @@ const priceAvailable = computed(() => props.rangeBand != null)
 const priceMode = ref(props.rangeBand != null)
 // P&L lifetime lines: ghosted in price mode by default; this hides them entirely (not even
 // ghost) so the price/range view can stand completely alone. Only meaningful in price mode.
-const pnlHidden = ref(false)
+// P&L is HIDDEN by default in price mode (ghosting it under the price/range view is too busy).
+// The toggle surfaces the ghost on demand → reads "Show P&L" when hidden, "Hide P&L" when shown.
+const pnlHidden = ref(props.rangeBand != null)
 const pnlToggleLabel = computed(() => (pnlHidden.value ? 'Show P&L' : 'Hide P&L'))
 // fetch both tokens' daily series over the back-window when price mode turns on
 watch([priceMode, () => props.tokens], ([on, tk]) => {
@@ -417,6 +421,157 @@ const bands = computed<BandRec[]>(() => {
     return recs
 })
 const multiBand = computed(() => bands.value.length > 1)
+
+// ── OVERLAP AGGREGATION (Stage 1) ── collapse overlapping positions into as few SUPER-positions
+// as possible. Transitive chaining: sort by lower price, then sweep — a position joins the
+// current cluster if its lower edge is at/below the cluster's running max upper edge (A∩B, B∩C
+// chain into A-B-C even if A and C don't directly overlap). Each super-position spans the
+// min-lower → max-upper of its members, and carries the members for the label + (Stage 2)
+// sub-aggregation highlighting. A position that doesn't SET the cluster's min or max is
+// "interior" (contained within the span) — flagged for the washed-out streaming + staircase.
+interface AggMember { id: string; loP: number; hiP: number; liquidityUsd: number; annualIncomeUsd: number | null; interior: boolean }
+interface Aggregate {
+    id: string            // 'agg:' + sorted member ids
+    loP: number; hiP: number
+    yTop: number; yBot: number; h: number
+    members: AggMember[]
+    valueUsd: number      // total $ across members
+    aprPct: number | null // aggregate APR = Σ annual income ÷ Σ value × 100 (null if no income data)
+    widthP: number        // price width (maxUpper − minLower)
+    isSingle: boolean     // a lone position (no merge) — render as a plain band
+    dead: boolean         // a demoted dead position (not in range in 7d) — shown dim, not merged
+}
+const aggregates = computed<Aggregate[]>(() => {
+    const bs = bands.value
+    if (bs.length === 0) return []
+    // prop lookups (bands only keeps derived depth, not liquidity/dead/income)
+    const liqById = new Map<string, number>()
+    const deadById = new Map<string, boolean>()
+    const incById = new Map<string, number | null>()
+    for (const p of (props.rangeBand?.positions ?? [])) {
+        liqById.set(p.id, p.liquidityUsd ?? 0)
+        deadById.set(p.id, p.dead ?? false)
+        incById.set(p.id, p.annualIncomeUsd ?? null)
+    }
+    const mkAgg = (cl: BandRec[], dead: boolean): Aggregate => {
+        const loP = Math.min(...cl.map((b) => b.loP))
+        const hiP = Math.max(...cl.map((b) => b.hiP))
+        const members: AggMember[] = cl.map((b) => ({
+            id: b.id, loP: b.loP, hiP: b.hiP,
+            liquidityUsd: liqById.get(b.id) ?? 0,
+            annualIncomeUsd: incById.get(b.id) ?? null,
+            interior: b.loP > loP && b.hiP < hiP, // sets neither the min lower nor max upper boundary
+        }))
+        const valueUsd = members.reduce((s, m) => s + m.liquidityUsd, 0)
+        // aggregate APR: Σ annual income ÷ Σ value. Only counts members that HAVE income data, so a
+        // partial-coverage group still gives an honest blend of what's measured (null if none do).
+        const withInc = members.filter((m) => m.annualIncomeUsd != null)
+        const sumInc = withInc.reduce((s, m) => s + (m.annualIncomeUsd ?? 0), 0)
+        const sumVal = withInc.reduce((s, m) => s + m.liquidityUsd, 0)
+        const aprPct = sumVal > 0 ? (sumInc / sumVal) * 100 : null
+        return {
+            id: (dead ? 'dead:' : 'agg:') + cl.map((b) => b.id).sort().join('-'),
+            loP, hiP,
+            yTop: ratioY(hiP), yBot: ratioY(loP), h: Math.abs(ratioY(loP) - ratioY(hiP)),
+            members, valueUsd, aprPct,
+            widthP: hiP - loP, isSingle: cl.length === 1, dead,
+        }
+    }
+
+    // DEAD positions (not in range in 7d) are EXCLUDED from the live merge — a dead position
+    // shouldn't anchor the active super-position's boundary. They're kept visible as their own
+    // dim standalone aggregates (context, demoted), per Rob: "know it exists, just demoted".
+    const live = bs.filter((b) => !deadById.get(b.id))
+    const dead = bs.filter((b) => deadById.get(b.id))
+
+    // transitive-chain merge over LIVE positions only
+    const sorted = [...live].sort((a, b) => a.loP - b.loP)
+    const clusters: BandRec[][] = []
+    let cur: BandRec[] = []
+    let curMaxHi = -Infinity
+    for (const b of sorted) {
+        if (cur.length === 0 || b.loP <= curMaxHi) { cur.push(b); curMaxHi = Math.max(curMaxHi, b.hiP) }
+        else { clusters.push(cur); cur = [b]; curMaxHi = b.hiP }
+    }
+    if (cur.length) clusters.push(cur)
+
+    return [
+        ...clusters.map((cl) => mkAgg(cl, false)),
+        ...dead.map((b) => mkAgg([b], true)), // each dead position stands alone, dimmed
+    ]
+})
+// compact $ formatter for the aggregate label
+const fmtUsdK = (n: number) => {
+    if (!Number.isFinite(n)) return '—'
+    if (n >= 1000) return '$' + (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k'
+    return '$' + Math.round(n)
+}
+// aggregate label. Merged: "#id+#id · $value · range lo–hi" (the actual combined price band,
+// clearer than a raw delta). Dead: "#id · not active in 7 days" (the rule, not the days-out).
+// ON-CHART label = lightweight geometry only (#ids · range). The rich $value · APR lives in the
+// HTML hover legend (out of the scrolling SVG), per Rob.
+function aggLabel(a: Aggregate): string {
+    const ids = a.members.map((m) => '#' + m.id).join('+')
+    if (a.dead) return `${ids} · not active in 7 days`
+    return `${ids} · range ${fmtRatioShort(a.loP)}–${fmtRatioShort(a.hiP)}`
+}
+// HTML legend rows UNDER the chart: one per super-position (+ dead), full detail (ids · $ · APR ·
+// range). Always visible (no collision — it's flowed HTML, not SVG), and each row hover-links to
+// its staircase + sub-group highlight via hoveredAggId. This replaces the cramped in-gutter text.
+const aggRows = computed(() =>
+    aggregates.value.map((a) => ({
+        id: a.id,
+        ids: a.members.map((m) => '#' + m.id).join(' + '),
+        value: a.dead ? '' : fmtUsdK(a.valueUsd),
+        apr: a.dead ? '' : (a.aprPct != null ? `${a.aprPct.toFixed(0)}% APR` : ''),
+        range: `${fmtRatioShort(a.loP)}–${fmtRatioShort(a.hiP)}`,
+        dead: a.dead,
+    })))
+const showAggRows = computed(() => priceMode.value && priceState.value === 'ready' && multiBand.value)
+// ── STAIRCASE + SUB-AGGREGATIONS (Stage 2) ── the pinned right gutter shows each super-position
+// as a staircase: the super-position's outer caps in the rightmost column, and its MEMBERS
+// stepped LEFT one column each, so an interior position isn't lost behind the super-position.
+// Hovering a super-position (its staircase or band) reveals the real overlapping SUB-GROUPS
+// (adjacent members that directly overlap — A/B, B/C — the honest decomposition of an ambiguous
+// transitive chain), highlighted on the chart.
+const hoveredAggId = ref<string | null>(null)
+// staircase layout constants are declared AFTER RG_W (below) to avoid a use-before-init TDZ;
+// they're referenced only inside lazy computeds, which run after setup completes.
+// staircase columns for every (non-dead) aggregate: col 0 = the super-position (outer caps),
+// col 1..n = each member stepped left. A single live position is just one column.
+const staircases = computed(() => {
+    return aggregates.value
+        .filter((a) => !a.dead)
+        .map((a) => {
+            const superCol = { x: STAIR_RIGHT_X, yTop: a.yTop, yBot: a.yBot, kind: 'super' as const }
+            // members ordered by upper price desc so the staircase reads top-anchored
+            const mem = [...a.members].sort((m1, m2) => m2.hiP - m1.hiP)
+            const memberCols = mem.map((m, i) => ({
+                id: m.id, x: STAIR_RIGHT_X - (i + 1) * STAIR_COL_W,
+                yTop: ratioY(m.hiP), yBot: ratioY(m.loP), interior: m.interior, kind: 'member' as const,
+            }))
+            return { id: a.id, superCol, memberCols, isSingle: a.isSingle }
+        })
+})
+// adjacent-overlap sub-groups within the hovered super-position (A/B, B/C). Members sorted by
+// lower price; a consecutive pair that overlaps forms a sub-group. Highlighted on the chart.
+const hoveredSubGroups = computed(() => {
+    const id = hoveredAggId.value
+    if (!id) return []
+    const agg = aggregates.value.find((a) => a.id === id)
+    if (!agg || agg.members.length < 2) return []
+    const mem = [...agg.members].sort((m1, m2) => m1.loP - m2.loP)
+    const groups: { ids: string[]; loP: number; hiP: number; yTop: number; yBot: number }[] = []
+    for (let i = 0; i < mem.length - 1; i++) {
+        const a = mem[i], b = mem[i + 1]
+        if (a.hiP >= b.loP) { // direct overlap
+            const loP = Math.max(a.loP, b.loP), hiP = Math.min(a.hiP, b.hiP) // the shared overlap band
+            groups.push({ ids: [a.id, b.id], loP, hiP, yTop: ratioY(hiP), yBot: ratioY(loP) })
+        }
+    }
+    return groups
+})
+
 // current price marker + in/out state (against the primary/self band).
 const priceNow = computed(() => {
     const band = props.rangeBand
@@ -441,7 +596,13 @@ const netGauge = computed(() => {
 // right so the tick prices stay visible from any horizontal scroll. Thickness encodes
 // $/tick DEPTH (liquidityUsd ÷ tickWidth); overlapping barbells sit at the same x so the
 // eye reads stacked thickness = overlap depth. Only in multi-position (pair) mode.
-const RG_W = 188             // pinned right-gutter width (px): corr axis + barbells + labels + legend
+const RG_W = 72              // pinned right-gutter width (px): just the compact staircase/barbell
+// visual now — all text labels moved to the HTML legend under the chart,
+// so the gutter tightens toward the plot (no wasteful forward-right fade)
+// staircase layout (needs RG_W, so declared here — see note above where they used to sit)
+const STAIR_COL_W = 13        // px per staircase column (stepping left)
+const STAIR_RIGHT_X = RG_W - 10
+const STAIR_CAP_HALF = 5
 // gutter layout, left→right: [corr ±1 axis] [barbell spine + caps] [price labels] [tokenId legend].
 const CORR_AXIS_X = 24       // x of the correlation axis within the gutter (left slot)
 const BARBELL_X = 46         // x of the barbell spine (shifted right to clear the corr axis)
@@ -677,13 +838,46 @@ function onChartLeave() { hoverIdx.value = null }
 
 // ── scroll: center on today on open ──────────────────────────────────────────
 const scroller = ref<HTMLElement | null>(null)
+// reactive scroll position so follow-scroll labels can sit just inside the visible left edge
+// (aggregate labels anchored at the plot's absolute x=6 scroll off-screen when today-centered).
+const scrollX = ref(0)
+const viewW = ref(0)
+function onScroll() { const el = scroller.value; if (el) scrollX.value = el.scrollLeft }
 function centerOnToday() {
     const el = scroller.value
     if (!el) return
     // put today ~center of the visible viewport
     el.scrollLeft = Math.max(0, todayX - el.clientWidth / 2)
+    scrollX.value = el.scrollLeft
+    viewW.value = el.clientWidth
 }
 onMounted(() => { nextTick(centerOnToday) })
+
+// LEFT-EDGE LABELS all follow the scroll (sit just inside the visible left edge) and are
+// de-collided in Y together — the breakeven line label AND the aggregate super-position labels
+// share this edge, so they must not pile up. Each carries a kind for styling.
+const AGG_LABEL_X_PAD = 6     // px inside the visible left edge
+const AGG_LABEL_MIN_GAP = 12  // px minimum vertical gap between labels
+interface LeftLabel { id: string; text: string; y: number; kind: 'breakeven' | 'agg' | 'dead' }
+const leftLabels = computed<(LeftLabel & { x: number })[]>(() => {
+    const rows: LeftLabel[] = []
+    // breakeven label (only in price mode do we follow-scroll it; the P&L view keeps its own)
+    if (priceMode.value && chart.value?.breakevenY != null) {
+        rows.push({ id: 'breakeven', text: `breakeven ${chart.value.breakevenLabel}`, y: chart.value.breakevenY - 4, kind: 'breakeven' })
+    }
+    for (const a of aggregates.value) {
+        if (a.isSingle && !a.dead) continue
+        rows.push({ id: a.id, text: aggLabel(a), y: Math.max(TOP_T + 9, a.yTop + 10), kind: a.dead ? 'dead' : 'agg' })
+    }
+    rows.sort((r1, r2) => r1.y - r2.y)
+    for (let i = 1; i < rows.length; i++) {
+        if (rows[i].y - rows[i - 1].y < AGG_LABEL_MIN_GAP) rows[i].y = rows[i - 1].y + AGG_LABEL_MIN_GAP
+    }
+    const x = scrollX.value + AGG_LABEL_X_PAD
+    return rows.map((r) => ({ ...r, x }))
+})
+// rough label-background width from char count (9px tabular-ish font ≈ 5px/char)
+const labelW = (text: string) => text.length * 5 + 6
 </script>
 
 <template>
@@ -698,7 +892,7 @@ onMounted(() => { nextTick(centerOnToday) })
             </template>
         </svg>
 
-        <div ref="scroller" class="ex-scroll">
+        <div ref="scroller" class="ex-scroll" @scroll="onScroll">
             <svg v-if="chart" :viewBox="`0 0 ${W} ${H}`" :width="W" :height="H" class="ex-svg" role="img"
                 aria-label="Expanded position history across the market window" @mousemove="onChartMove"
                 @mouseleave="onChartLeave">
@@ -738,8 +932,10 @@ onMounted(() => { nextTick(centerOnToday) })
                 <!-- breakeven -->
                 <template v-if="chart.breakevenY != null">
                     <line x1="0" :y1="chart.breakevenY" :x2="W - PAD_R" :y2="chart.breakevenY" class="ex-breakeven" />
-                    <text :x="4" :y="chart.breakevenY - 4" text-anchor="start" class="ex-breakeven-label">breakeven {{
-                        chart.breakevenLabel }}</text>
+                    <!-- in price mode the breakeven label follows the scroll with the aggregate labels (see
+               leftLabels); in P&L mode it keeps its plain left-anchored label. -->
+                    <text v-if="!priceMode" :x="4" :y="chart.breakevenY - 4" text-anchor="start"
+                        class="ex-breakeven-label">breakeven {{ chart.breakevenLabel }}</text>
                 </template>
 
                 <!-- correlation overlay LINE — independent of price mode; both can be on at once.
@@ -751,37 +947,50 @@ onMounted(() => { nextTick(centerOnToday) })
 
                 <!-- PRICE / NET MODE: range band(s), ratio price line, ratio axis, right net gauge -->
                 <template v-if="priceMode && priceState === 'ready'">
-                    <!-- horizontal range band(s). Single position = flat faint fill. Multi (pair) =
-               additive opacity via the right-fading gradient: overlaps stack darker, and the
-               whole thing is faint at center/today, stronger toward the forward right edge. -->
-                    <rect v-for="b in bands" :key="b.id" x="0" :y="b.y" :width="W - PAD_R" :height="b.h"
-                        :class="multiBand ? 'ex-band-multi' : 'ex-band'"
-                        :fill="multiBand ? 'url(#ex-band-grad)' : undefined" />
-                    <!-- band edges stream across the full width. On hover (via the legend) the others dim;
-               the hovered position's upper + lower edges are then redrawn ON TOP, bright, so you
-               can follow its range horizontally. -->
-                    <template v-for="b in bands" :key="b.id + '-edges'">
-                        <line x1="0" :y1="b.yTop" :x2="W - PAD_R" :y2="b.yTop" class="ex-band-edge"
-                            :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
-                        <line x1="0" :y1="b.yBot" :x2="W - PAD_R" :y2="b.yBot" class="ex-band-edge"
-                            :class="{ 'edge-dim': hoveredId != null && hoveredId !== b.id }" />
+                    <!-- AGGREGATED view (Stage 1): overlapping positions collapse into SUPER-positions.
+               Each aggregate is one filled band spanning its members' min-lower → max-upper; only
+               the super-position's boundary lines stream full-width. Interior members (contained,
+               setting no boundary) are WASHED OUT so the view reads as few shapes. -->
+                    <rect v-for="a in aggregates" :key="a.id" x="0" :y="a.yTop" :width="W - PAD_R" :height="a.h"
+                        :class="[a.isSingle && !a.dead ? 'ex-band' : 'ex-band-agg', { 'ex-dead': a.dead }]"
+                        :fill="a.isSingle && !a.dead ? undefined : 'url(#ex-band-grad)'" />
+                    <template v-for="a in aggregates" :key="a.id + '-edges'">
+                        <line x1="0" :y1="a.yTop" :x2="W - PAD_R" :y2="a.yTop" class="ex-band-edge ex-agg-edge"
+                            :class="{ 'ex-dead': a.dead }" />
+                        <line x1="0" :y1="a.yBot" :x2="W - PAD_R" :y2="a.yBot" class="ex-band-edge ex-agg-edge"
+                            :class="{ 'ex-dead': a.dead }" />
                     </template>
-                    <!-- hovered position's edges, redrawn on top and highlighted -->
-                    <template v-if="hoveredEdge">
-                        <line x1="0" :y1="hoveredEdge.yTop" :x2="W - PAD_R" :y2="hoveredEdge.yTop"
-                            class="ex-band-edge edge-hot" />
-                        <line x1="0" :y1="hoveredEdge.yBot" :x2="W - PAD_R" :y2="hoveredEdge.yBot"
-                            class="ex-band-edge edge-hot" />
+                    <!-- interior members: washed-out edges (they set no boundary; they're "inside") -->
+                    <template v-for="a in aggregates" :key="a.id + '-interior'">
+                        <template v-for="m in a.members" :key="m.id + '-int'">
+                            <template v-if="m.interior">
+                                <line x1="0" :y1="ratioY(m.hiP)" :x2="W - PAD_R" :y2="ratioY(m.hiP)"
+                                    class="ex-interior-edge" />
+                                <line x1="0" :y1="ratioY(m.loP)" :x2="W - PAD_R" :y2="ratioY(m.loP)"
+                                    class="ex-interior-edge" />
+                            </template>
+                        </template>
                     </template>
-                    <!-- ENTRY HINT: vertical marker at the hovered position's opened date, spanning its
-               band, so you can see WHERE its range began (the edges stream the full width). -->
-                    <template v-if="hoveredEntry">
-                        <line :x1="hoveredEntry.x" :y1="hoveredEntry.yTop - 4" :x2="hoveredEntry.x"
-                            :y2="hoveredEntry.yBot + 4" class="ex-entry-mark" />
-                        <circle :cx="hoveredEntry.x" :cy="hoveredEntry.yTop" r="2.4" class="ex-entry-dot" />
-                        <circle :cx="hoveredEntry.x" :cy="hoveredEntry.yBot" r="2.4" class="ex-entry-dot" />
-                        <text :x="hoveredEntry.x + 4" :y="hoveredEntry.yTop - 6" text-anchor="start"
-                            class="ex-entry-label">entry {{ hoveredEntry.label }}</text>
+                    <!-- labels FOLLOW the scroll (sit just inside the visible left edge) + are de-collided
+               in Y, so they're always readable and don't pile up when ranges stack. A small
+               backing rect keeps them legible over the band fills. -->
+                    <g v-for="lbl in leftLabels" :key="lbl.id + '-label'">
+                        <rect :x="lbl.x - 2" :y="lbl.y - 9" :width="labelW(lbl.text)" height="12"
+                            class="ex-agg-label-bg" />
+                        <text :x="lbl.x" :y="lbl.y" text-anchor="start"
+                            :class="['ex-agg-label', { 'ex-dead': lbl.kind === 'dead', 'ex-be-label': lbl.kind === 'breakeven' }]">{{
+                            lbl.text }}</text>
+                    </g>
+                    <!-- SUB-AGGREGATION highlight: hovering a super-position (its staircase) reveals the
+               real overlapping sub-groups (A/B, B/C) as shaded shared-overlap bands on the chart —
+               the honest decomposition of an ambiguous transitive chain. -->
+                    <template v-for="(sg, gi) in hoveredSubGroups" :key="'sg' + gi">
+                        <rect x="0" :y="sg.yTop" :width="W - PAD_R" :height="Math.max(1, sg.yBot - sg.yTop)"
+                            class="ex-subgroup" />
+                        <line x1="0" :y1="sg.yTop" :x2="W - PAD_R" :y2="sg.yTop" class="ex-subgroup-edge" />
+                        <line x1="0" :y1="sg.yBot" :x2="W - PAD_R" :y2="sg.yBot" class="ex-subgroup-edge" />
+                        <text :x="scrollX + 6" :y="(sg.yTop + sg.yBot) / 2 + 3" text-anchor="start"
+                            class="ex-subgroup-label">{{sg.ids.map(i => '#' + i).join('∩')}}</text>
                     </template>
                     <!-- the ratio price line (token1 per token0) across the back-window -->
                     <polyline :points="priceLine" class="ex-line-price" />
@@ -829,26 +1038,31 @@ onMounted(() => { nextTick(centerOnToday) })
                 <polyline :points="chart.incomeLine" class="ex-line-fee" />
 
                 <!-- crosshair -->
-                <g v-if="hovered" class="ex-cross" aria-hidden="true">
+                <!-- crosshair: the P&L parts (dots + Return/Value/Earned rows) are suppressed when P&L is
+             hidden, so price mode isn't blocked by a P&L tooltip. The guide + Price/Corr rows stay.
+             When nothing would remain in the tip (P&L hidden and no price/corr row), skip it. -->
+                <g v-if="hovered && (!pnlHidden || corrHover || priceHover)" class="ex-cross" aria-hidden="true">
                     <line :x1="hovered.x" :y1="chart.topMaxY" :x2="hovered.x" :y2="chart.botBottom"
                         class="ex-cross-guide" />
-                    <circle :cx="hovered.x" :cy="hovered.returnY" r="3.2" class="ex-cross-dot ex-dot-return" />
-                    <circle :cx="hovered.x" :cy="hovered.valueY" r="3.2" class="ex-cross-dot ex-dot-value" />
-                    <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.2" class="ex-cross-dot ex-dot-income" />
-                    <text v-if="cumIncomeHover" :x="hovered.x" :y="hovered.incomeY - 6"
-                        :text-anchor="hovered.x > (W - PAD_R - 60) ? 'end' : 'start'" class="ex-cum-label">{{
-                        cumIncomeHover
-                        }}</text>
+                    <template v-if="!pnlHidden">
+                        <circle :cx="hovered.x" :cy="hovered.returnY" r="3.2" class="ex-cross-dot ex-dot-return" />
+                        <circle :cx="hovered.x" :cy="hovered.valueY" r="3.2" class="ex-cross-dot ex-dot-value" />
+                        <circle :cx="hovered.x" :cy="hovered.incomeY" r="3.2" class="ex-cross-dot ex-dot-income" />
+                        <text v-if="cumIncomeHover" :x="hovered.x" :y="hovered.incomeY - 6"
+                            :text-anchor="hovered.x > (W - PAD_R - 60) ? 'end' : 'start'" class="ex-cum-label">{{
+                            cumIncomeHover }}</text>
+                    </template>
                     <foreignObject :x="tipX" :y="TOP_T" :width="TIP_W" height="128" style="overflow: visible">
                         <div xmlns="http://www.w3.org/1999/xhtml" class="ex-tip">
                             <div class="ex-tip-date">{{ hovered.dateLabel }}</div>
-                            <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-return">Return</span><span
-                                    class="ex-tip-v">{{ hovered.returnLabel }}</span></div>
-                            <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-value">Value</span><span
-                                    class="ex-tip-v">{{
-                                    hovered.valueLabel }}</span></div>
-                            <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-earned">Earned</span><span
-                                    class="ex-tip-v ex-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
+                            <template v-if="!pnlHidden">
+                                <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-return">Return</span><span
+                                        class="ex-tip-v">{{ hovered.returnLabel }}</span></div>
+                                <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-value">Value</span><span
+                                        class="ex-tip-v">{{ hovered.valueLabel }}</span></div>
+                                <div class="ex-tip-row"><span class="ex-tip-k ex-tip-k-earned">Earned</span><span
+                                        class="ex-tip-v ex-tip-earned-v">{{ hovered.earnedLabel }}</span></div>
+                            </template>
                             <div v-if="corrHover" class="ex-tip-row"><span
                                     class="ex-tip-k ex-tip-k-corr">Corr</span><span class="ex-tip-v"
                                     :class="corrHover.cls">{{ corrHover.label }}</span></div>
@@ -883,41 +1097,77 @@ onMounted(() => { nextTick(centerOnToday) })
                 <!-- current-price reference line across the price side -->
                 <line v-if="barbellNowY != null" :x1="BARBELL_X - CAP_HALF" :y1="barbellNowY" :x2="RG_W"
                     :y2="barbellNowY" :class="barbellNowIn ? 'ex-rg-now in' : 'ex-rg-now out'" />
-                <!-- spines + caps. hovered position brightens; others dim when something is hovered. -->
-                <g v-for="b in barbells" :key="'bb' + b.id"
-                    :class="{ 'bb-hot': hoveredId === b.id, 'bb-dim': hoveredId != null && hoveredId !== b.id }">
-                    <line :x1="BARBELL_X" :y1="b.yTop" :x2="BARBELL_X" :y2="b.yBot" class="ex-bb-spine"
-                        :stroke-width="b.thick" />
-                    <line :x1="BARBELL_X - CAP_HALF" :y1="b.yTop" :x2="BARBELL_X + CAP_HALF" :y2="b.yTop"
-                        class="ex-bb-cap" />
-                    <line :x1="BARBELL_X - CAP_HALF" :y1="b.yBot" :x2="BARBELL_X + CAP_HALF" :y2="b.yBot"
-                        class="ex-bb-cap" />
-                </g>
-                <!-- RESTING price labels: de-collided clusters. Hidden for the hovered position (its own
-             two labels replace them). -->
-                <template v-for="(lbl, li) in priceLabels" :key="'pl' + li">
-                    <text v-if="!isClusterMuted(lbl)" :x="BARBELL_X + CAP_HALF + 4" :y="lbl.y + 3" text-anchor="start"
-                        class="ex-bb-price" :class="{ 'bb-dim': hoveredId != null }">{{ lbl.text }}</text>
+                <!-- SINGLE-position gutter (barbells + labels + legend). For MULTI-position the view
+             aggregates (super-positions) instead, so these per-position elements are hidden here
+             in Stage 1 — Stage 2 brings the aggregate staircase into this gutter. -->
+                <template v-if="!multiBand">
+                    <g v-for="b in barbells" :key="'bb' + b.id">
+                        <line :x1="BARBELL_X" :y1="b.yTop" :x2="BARBELL_X" :y2="b.yBot" class="ex-bb-spine"
+                            :stroke-width="b.thick" />
+                        <line :x1="BARBELL_X - CAP_HALF" :y1="b.yTop" :x2="BARBELL_X + CAP_HALF" :y2="b.yTop"
+                            class="ex-bb-cap" />
+                        <line :x1="BARBELL_X - CAP_HALF" :y1="b.yBot" :x2="BARBELL_X + CAP_HALF" :y2="b.yBot"
+                            class="ex-bb-cap" />
+                    </g>
+                    <template v-for="(lbl, li) in priceLabels" :key="'pl' + li">
+                        <text v-if="!isClusterMuted(lbl)" :x="BARBELL_X + CAP_HALF + 4" :y="lbl.y + 3"
+                            text-anchor="start" class="ex-bb-price">{{ lbl.text }}</text>
+                    </template>
                 </template>
-                <!-- HOVERED position's own upper & lower price labels, bright -->
-                <template v-if="hoveredBarbellLabels">
-                    <text :x="BARBELL_X + CAP_HALF + 4" :y="hoveredBarbellLabels.hi.y + 3" text-anchor="start"
-                        class="ex-bb-price hot">{{ hoveredBarbellLabels.hi.text }}</text>
-                    <text :x="BARBELL_X + CAP_HALF + 4" :y="hoveredBarbellLabels.lo.y + 3" text-anchor="start"
-                        class="ex-bb-price hot">{{ hoveredBarbellLabels.lo.text }}</text>
+
+                <!-- MULTI-position STAIRCASE: super-position caps in the rightmost column; each member
+             stepped LEFT so an interior position isn't lost. Hover a staircase → highlight that
+             super-position's overlapping sub-groups on the chart. -->
+                <template v-if="multiBand">
+                    <g v-for="sc in staircases" :key="'sc' + sc.id" class="ex-stair"
+                        :class="{ hot: hoveredAggId === sc.id }" @mouseenter="hoveredAggId = sc.id"
+                        @mouseleave="hoveredAggId = null">
+                        <!-- hit area spanning the staircase's columns + height (fill attr, not CSS, so an SVG
+                 rect never defaults to black). Width = from leftmost column to the gutter edge. -->
+                        <rect fill="transparent"
+                            :x="sc.memberCols.length ? sc.memberCols[sc.memberCols.length - 1].x - STAIR_CAP_HALF - 2 : sc.superCol.x - STAIR_CAP_HALF - 2"
+                            :y="sc.superCol.yTop - 4"
+                            :width="(STAIR_RIGHT_X + STAIR_CAP_HALF + 2) - (sc.memberCols.length ? sc.memberCols[sc.memberCols.length - 1].x - STAIR_CAP_HALF - 2 : sc.superCol.x - STAIR_CAP_HALF - 2)"
+                            :height="Math.max(8, sc.superCol.yBot - sc.superCol.yTop + 8)" class="ex-stair-hit" />
+                        <!-- super-position column: spine + outer caps (rightmost) + its boundary PRICES to
+                 the right, so the gutter's empty space labels the actual range edges. -->
+                        <line :x1="sc.superCol.x" :y1="sc.superCol.yTop" :x2="sc.superCol.x" :y2="sc.superCol.yBot"
+                            class="ex-stair-super-spine" />
+                        <line :x1="sc.superCol.x - STAIR_CAP_HALF" :y1="sc.superCol.yTop"
+                            :x2="sc.superCol.x + STAIR_CAP_HALF" :y2="sc.superCol.yTop" class="ex-stair-super-cap" />
+                        <line :x1="sc.superCol.x - STAIR_CAP_HALF" :y1="sc.superCol.yBot"
+                            :x2="sc.superCol.x + STAIR_CAP_HALF" :y2="sc.superCol.yBot" class="ex-stair-super-cap" />
+                        <!-- member columns stepped left: each a thin spine + caps (interior = fainter). All
+                 text labels (ids, prices, $, APR) live in the HTML legend under the chart now. -->
+                        <g v-for="mc in sc.memberCols" :key="'mc' + mc.id" :class="{ 'stair-interior': mc.interior }">
+                            <line :x1="mc.x" :y1="mc.yTop" :x2="mc.x" :y2="mc.yBot" class="ex-stair-mem-spine" />
+                            <line :x1="mc.x - STAIR_CAP_HALF" :y1="mc.yTop" :x2="mc.x + STAIR_CAP_HALF" :y2="mc.yTop"
+                                class="ex-stair-mem-cap" />
+                            <line :x1="mc.x - STAIR_CAP_HALF" :y1="mc.yBot" :x2="mc.x + STAIR_CAP_HALF" :y2="mc.yBot"
+                                class="ex-stair-mem-cap" />
+                        </g>
+                    </g>
                 </template>
-                <!-- TOKENID LEGEND (right slot): evenly spaced rows, no collision. Hover = isolate.
-             Rows stay readable (not dimmed) so you can pick the next one. -->
-                <g v-for="row in tokenLegend" :key="'lg' + row.id" class="ex-lg-row"
-                    :class="{ 'lg-hot': hoveredId === row.id }" @mouseenter="hoveredId = row.id"
-                    @mouseleave="hoveredId = null">
-                    <rect :x="LEGEND_X - 2" :y="row.y - LEGEND_ROW_H / 2" :width="RG_W - LEGEND_X + 2"
-                        :height="LEGEND_ROW_H" class="ex-lg-hit" />
-                    <rect :x="LEGEND_X" :y="row.y - 3" width="6" height="6" class="ex-lg-swatch" />
-                    <text :x="LEGEND_X + 10" :y="row.y + 3" text-anchor="start" class="ex-lg-id">#{{ row.id }}</text>
-                </g>
             </template>
         </svg>
+
+        <!-- HTML legend UNDER the chart: one row per super-position (+ dead), full detail, always
+         visible and collision-free (flowed HTML). Hover a row → highlights its staircase + the
+         sub-group overlaps on the chart (shared hoveredAggId). High detail, no SVG crowding. -->
+        <div v-if="showAggRows" class="ex-agg-rows">
+            <div v-for="r in aggRows" :key="r.id" class="ex-agg-rowline"
+                :class="{ hot: hoveredAggId === r.id, dead: r.dead }" @mouseenter="hoveredAggId = r.id"
+                @mouseleave="hoveredAggId = null">
+                <span class="ex-agg-sw" :class="{ dead: r.dead }"></span>
+                <span class="ex-agg-row-ids">{{ r.ids }}</span>
+                <template v-if="r.dead"><span class="ex-agg-row-dead">not active in 7 days</span></template>
+                <template v-else>
+                    <span class="ex-agg-row-v">{{ r.value }}</span>
+                    <span v-if="r.apr" class="ex-agg-row-apr">{{ r.apr }}</span>
+                    <span class="ex-agg-row-range">range {{ r.range }}</span>
+                </template>
+            </div>
+        </div>
 
         <!-- correlation controls (outside the scroll, pinned under the chart) -->
         <div class="ex-corr-ctrl">
@@ -1273,6 +1523,137 @@ onMounted(() => { nextTick(centerOnToday) })
     font-weight: 600;
 }
 
+/* aggregated (super-position) view — Stage 1 */
+.ex-band-agg {
+    mix-blend-mode: screen;
+}
+
+.ex-agg-edge {
+    stroke: var(--green);
+    stroke-width: 1.4;
+    opacity: 0.85;
+    stroke-dasharray: none;
+}
+
+.ex-interior-edge {
+    stroke: var(--green);
+    stroke-width: 1;
+    opacity: 0.14;
+    stroke-dasharray: 2 4;
+}
+
+.ex-agg-label {
+    font-size: 9px;
+    fill: #7BE3AD;
+    opacity: 0.9;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
+/* dead position (not active in 7 days): demoted — dim band, muted edges + label */
+.ex-band-agg.ex-dead {
+    opacity: 0.35;
+}
+
+.ex-agg-edge.ex-dead {
+    stroke: var(--muted);
+    opacity: 0.3;
+    stroke-dasharray: 4 4;
+}
+
+.ex-agg-label.ex-dead {
+    fill: var(--muted);
+    opacity: 0.7;
+    font-weight: 500;
+}
+
+.ex-agg-label-bg {
+    fill: var(--panel);
+    opacity: 0.72;
+    rx: 2;
+}
+
+.ex-be-label {
+    fill: var(--muted);
+    opacity: 0.85;
+    font-weight: 500;
+}
+
+/* staircase (gutter): super-position column + stepped member columns */
+.ex-stair {
+    cursor: pointer;
+}
+
+.ex-stair-hit {
+    fill: transparent;
+    pointer-events: auto;
+}
+
+.ex-stair-super-spine {
+    stroke: var(--green);
+    stroke-width: 2.4;
+    opacity: 0.6;
+    stroke-linecap: round;
+}
+
+.ex-stair-super-cap {
+    stroke: var(--green);
+    stroke-width: 1.6;
+    opacity: 0.85;
+}
+
+.ex-stair-mem-spine {
+    stroke: var(--green);
+    stroke-width: 1.4;
+    opacity: 0.45;
+    stroke-linecap: round;
+}
+
+.ex-stair-mem-cap {
+    stroke: var(--green);
+    stroke-width: 1.2;
+    opacity: 0.6;
+}
+
+.stair-interior .ex-stair-mem-spine,
+.stair-interior .ex-stair-mem-cap {
+    opacity: 0.28;
+    stroke-dasharray: 2 2;
+}
+
+.ex-stair.hot .ex-stair-super-spine {
+    opacity: 0.95;
+    stroke: #7BE3AD;
+}
+
+.ex-stair.hot .ex-stair-super-cap,
+.ex-stair.hot .ex-stair-mem-cap,
+.ex-stair.hot .ex-stair-mem-spine {
+    opacity: 0.9;
+    stroke: #7BE3AD;
+}
+
+/* sub-group overlap highlight on the chart (on staircase hover) */
+.ex-subgroup {
+    fill: #7BE3AD;
+    opacity: 0.12;
+}
+
+.ex-subgroup-edge {
+    stroke: #7BE3AD;
+    stroke-width: 1.2;
+    opacity: 0.7;
+    stroke-dasharray: 4 2;
+}
+
+.ex-subgroup-label {
+    font-size: 8px;
+    fill: #7BE3AD;
+    opacity: 0.95;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
 .ex-price-now {
     stroke-width: 1;
     opacity: 0.55;
@@ -1359,7 +1740,7 @@ onMounted(() => { nextTick(centerOnToday) })
     top: 0;
     z-index: 2;
     pointer-events: none;
-    background: linear-gradient(to right, transparent, var(--panel) 24%);
+    background: linear-gradient(to right, transparent, color-mix(in srgb, var(--panel) 55%, transparent) 55%);
 }
 
 .ex-bb-spine {
@@ -1461,6 +1842,75 @@ onMounted(() => { nextTick(centerOnToday) })
 
 .ex-rg-now.out {
     stroke: var(--red);
+}
+
+/* HTML legend rows under the chart — one per super-position, hover-linked to the staircase */
+.ex-agg-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 8px;
+}
+
+.ex-agg-rowline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    border: 1px solid transparent;
+}
+
+.ex-agg-rowline:hover,
+.ex-agg-rowline.hot {
+    background: var(--panel-2);
+    border-color: color-mix(in srgb, #7BE3AD 40%, var(--line));
+}
+
+.ex-agg-rowline.dead {
+    opacity: 0.6;
+}
+
+.ex-agg-sw {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    background: var(--green);
+    flex: none;
+}
+
+.ex-agg-sw.dead {
+    background: var(--muted);
+}
+
+.ex-agg-row-ids {
+    color: #7BE3AD;
+    font-weight: 600;
+}
+
+.ex-agg-rowline.dead .ex-agg-row-ids {
+    color: var(--muted);
+}
+
+.ex-agg-row-v {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.ex-agg-row-apr {
+    color: var(--green);
+}
+
+.ex-agg-row-range {
+    color: var(--muted);
+}
+
+.ex-agg-row-dead {
+    color: var(--muted);
+    font-style: italic;
 }
 
 .ex-corr-ctrl {
